@@ -1638,6 +1638,69 @@ class SkillSyncTests(unittest.TestCase):
             )
         self.assertEqual(self._current("snapshot-runner"), before)
 
+    def test_sources_uses_agent_toolchain_catalog_independently_of_git_finalizer(self) -> None:
+        # Move toolchain_compatibility.json and sibling manifests into agent-toolchain.
+        catalog = self.sources_root / "agent-toolchain"
+        catalog.mkdir()
+        gf_repo = self.sources_root / "git-finalizer"
+        compat = sync.read_json(gf_repo / "toolchain_compatibility.json")
+        (gf_repo / "toolchain_compatibility.json").unlink()
+        for sibling in ("context-loader", "snapshot-runner"):
+            sib_repo = self.sources_root / sibling
+            dst = catalog / "manifests" / sibling / "tool_skill_manifest.json"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(sib_repo / "tool_skill_manifest.json"), str(dst))
+            compat["tools"][sibling]["skill_manifest"] = (
+                f"manifests/{sibling}/tool_skill_manifest.json"
+            )
+            subprocess.run(["git", "-C", str(sib_repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(sib_repo), "commit", "-qm", "drop local manifest"], check=True)
+        write_json(catalog / "toolchain_compatibility.json", compat)
+        for repo_dir in (catalog, gf_repo):
+            if not (repo_dir / ".git").exists():
+                subprocess.run(["git", "-C", str(repo_dir), "init", "-q", "-b", "main"], check=True)
+                subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-qm", "converge catalog"], check=True)
+
+        self.assertFalse((gf_repo / "toolchain_compatibility.json").exists())
+        self.assertFalse((gf_repo / "manifests").exists())
+
+        converged = sync.Sources(self.sources_root)
+        self.assertEqual(converged.catalog_repo, catalog.resolve())
+        self.assertEqual(converged.owner_repo, gf_repo.resolve())
+        self.assertEqual(converged.skill_root, gf_repo.resolve() / "skills" / sync.SKILL_NAME)
+        self.assertEqual(
+            converged.manifest_path("snapshot-runner"),
+            (catalog / "manifests" / "snapshot-runner" / "tool_skill_manifest.json").resolve(),
+        )
+        self.assertEqual(
+            converged.manifest_path("git-finalizer"),
+            (gf_repo / "tool_skill_manifest.json").resolve(),
+        )
+        for tool in ("context-loader", "snapshot-runner", "git-finalizer"):
+            with self.subTest(tool=tool):
+                res = sync.check_tool(converged, tool)
+                self.assertEqual(res["status"], "PASS", res)
+
+        # Explicit --source-repo agent-toolchain=<path> and --catalog-repo select catalog cleanly.
+        alt_catalog = self.root / "alt-catalog"
+        shutil.copytree(catalog, alt_catalog)
+        via_source_repo = sync.Sources(
+            self.sources_root, source_repos={"agent-toolchain": alt_catalog}
+        )
+        self.assertEqual(via_source_repo.catalog_repo, alt_catalog.resolve())
+        via_flag = sync.Sources(self.sources_root, catalog_repo=alt_catalog)
+        self.assertEqual(via_flag.catalog_repo, alt_catalog.resolve())
+
+        # Dirty catalog_repo blocks production bundle build unless --allow-dirty-source.
+        (catalog / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+        with self.assertRaisesRegex(sync.SyncError, "dirty"):
+            sync.build_bundle(
+                converged, "snapshot-runner", self.install_root, allow_dirty_source=False
+            )
+
 
 class MultiClientSkillSyncTests(unittest.TestCase):
     """Isolated tests for B1/B2/B3 multi-client skill-check and skill-install behavior."""

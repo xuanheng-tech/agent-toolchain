@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import hashlib
 import json
 import os
@@ -262,6 +263,9 @@ def _check_per_skill_client_exposure(
     client_skills_dir: Path,
     shared_skills_dir: Path,
     warnings: list[str],
+    *,
+    expected_skills: Sequence[str] | None = None,
+    native_shared_root: bool = False,
 ) -> None:
     if client_skills_dir.is_symlink() and not client_skills_dir.exists():
         warnings.append(f"{client_label} personal skills link is broken")
@@ -271,6 +275,29 @@ def _check_per_skill_client_exposure(
     if client_skills_dir.resolve() == shared_skills_dir.resolve():
         if (shared_skills_dir / "synced").exists():
             warnings.append(f"{client_label}-synced skills leak into the shared personal skills root")
+        return
+    if native_shared_root:
+        # Native clients (Cursor, Qoder) discover ~/.agents/skills directly without per-skill symlinks.
+        # Only report broken or invalid entries that could shadow shared skills.
+        if client_skills_dir.is_dir():
+            for entry in sorted(client_skills_dir.iterdir()):
+                if entry.is_symlink() and not entry.exists():
+                    warnings.append(f"{client_label} personal skill link is broken: {entry.name}")
+        return
+    if expected_skills is not None:
+        # Narrowly scoped link clients (e.g. QoderCN) intentionally expose only managed workflow skills,
+        # never bulk-exposing every personal skill from ~/.agents/skills.
+        if client_skills_dir.is_dir():
+            for entry in sorted(client_skills_dir.iterdir()):
+                if entry.is_symlink() and not entry.exists():
+                    warnings.append(f"{client_label} personal skill link is broken: {entry.name}")
+        for skill_name in expected_skills:
+            shared_doc = shared_skills_dir / skill_name / "SKILL.md"
+            if not shared_doc.is_file():
+                continue
+            exposed = client_skills_dir / skill_name / "SKILL.md"
+            if not exposed.is_file() or exposed.resolve() != shared_doc.resolve():
+                warnings.append(f"{client_label} skills do not expose managed skill {skill_name}")
         return
     for path in sorted(shared_skills_dir.glob("*/SKILL.md")):
         exposed = client_skills_dir / path.parent.name / "SKILL.md"
@@ -295,17 +322,25 @@ def _inspect_optional_clients(
         if gemini_skills_cfg.is_file():
             references.append(file_identity(gemini_skills_cfg))
 
-    # Cursor (~/.cursor/skills or ~/.cursor/rules) & Qoder (~/.qoder / ~/.qoder-cn)
-    for label, client_dir in (
-        ("Cursor", home_dir / ".cursor"),
-        ("Qoder", home_dir / ".qoder"),
-        ("QoderCN", home_dir / ".qoder-cn"),
+    # Native shared-root clients (Cursor, Qoder) read ~/.agents/skills directly;
+    # QoderCN uses per-skill links restricted to managed workflow skills.
+    for label, client_dir, native_shared, scoped_skills in (
+        ("Cursor", home_dir / ".cursor", True, None),
+        ("Qoder", home_dir / ".qoder", True, None),
+        ("QoderCN", home_dir / ".qoder-cn", False, sync.MANAGED_SKILL_NAMES),
     ):
         if client_dir.is_dir():
             agent_file = client_dir / "AGENTS.md"
             if agent_file.is_file():
                 references.append(file_identity(agent_file))
-            _check_per_skill_client_exposure(label, client_dir / "skills", shared_skills, warnings)
+            _check_per_skill_client_exposure(
+                label,
+                client_dir / "skills",
+                shared_skills,
+                warnings,
+                expected_skills=scoped_skills,
+                native_shared_root=native_shared,
+            )
 
 
 def instruction_state(

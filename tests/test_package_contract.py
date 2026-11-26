@@ -116,7 +116,7 @@ class PackageAndCliContractTests(unittest.TestCase):
 
         expected_versions = {
             "context-loader": "1.4.0",
-            "snapshot-runner": "2.7.0",
+            "snapshot-runner": "2.7.1",
             "git-finalizer": "2.0.1",
         }
         skill_hashes: set[str] = set()
@@ -130,6 +130,9 @@ class PackageAndCliContractTests(unittest.TestCase):
             self.assertEqual(manifest["tool_commit"], "@release")
             self.assertEqual(manifest["compatible_toolchain_contract_version"], 6)
             self.assertEqual(manifest["skill_contract_version"], 2)
+            if tool == "git-finalizer":
+                self.assertEqual(manifest["executable"]["entrypoints"], ["git-finalize"])
+                self.assertEqual(manifest["install_targets"]["stable_entries"], ["git-finalize"])
             sync.validate_manifest_static_fields(manifest)
             sync.validate_install_targets(manifest)
             skill_hashes.add(manifest["canonical_skill_sha256"])

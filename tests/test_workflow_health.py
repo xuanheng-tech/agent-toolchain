@@ -121,6 +121,48 @@ class WorkflowHealthTests(unittest.TestCase):
         result = health.instruction_state(self.repo, self.agents, self.codex)
         self.assertEqual(result["warnings"], ["Claude skills do not expose shared skill new-skill"])
 
+    def test_qoder_cn_scopes_to_managed_skills_and_native_clients_skip_per_skill_warnings(self) -> None:
+        for name in (*sync.MANAGED_SKILL_NAMES, "personal-alpha", "personal-beta"):
+            sdir = self.agents / "skills" / name
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+
+        # QoderCN exposes ONLY managed workflow skills (never bulk-exposing personal skills).
+        qcn_skills = self.root / ".qoder-cn" / "skills"
+        qcn_skills.mkdir(parents=True)
+        for managed in sync.MANAGED_SKILL_NAMES:
+            (qcn_skills / managed).symlink_to(
+                self.agents / "skills" / managed, target_is_directory=True
+            )
+        # Native clients Cursor and Qoder read ~/.agents/skills natively without per-skill links.
+        (self.root / ".cursor" / "skills").mkdir(parents=True)
+        (self.root / ".qoder" / "skills").mkdir(parents=True)
+
+        clean = health.instruction_state(self.repo, self.agents, self.codex)
+        self.assertEqual(clean["status"], "PASS")
+        self.assertEqual(clean["warnings"], [])
+
+        # Missing managed skill in QoderCN MUST warn.
+        (qcn_skills / "three-tool-git-workflow").unlink()
+        missing = health.instruction_state(self.repo, self.agents, self.codex)
+        self.assertIn(
+            "QoderCN skills do not expose managed skill three-tool-git-workflow",
+            missing["warnings"],
+        )
+
+        # Broken symlink in QoderCN or native Cursor MUST warn.
+        (qcn_skills / "three-tool-git-workflow").symlink_to(self.root / "missing-target")
+        (self.root / ".cursor" / "skills" / "stale").symlink_to(self.root / "missing-cursor-target")
+        broken = health.instruction_state(self.repo, self.agents, self.codex)
+        self.assertTrue(
+            any("QoderCN personal skill link is broken: three-tool-git-workflow" in w for w in broken["warnings"]),
+            broken["warnings"],
+        )
+        self.assertTrue(
+            any("Cursor personal skill link is broken: stale" in w for w in broken["warnings"]),
+            broken["warnings"],
+        )
+
     def test_custom_shared_root_does_not_move_claude_home(self) -> None:
         shared = self.root / "custom-shared"
         shared.mkdir()

@@ -76,6 +76,8 @@ RELEASED_CANONICAL_SKILL_SHA256 = frozenset(
         "d1525f9aeb9dcdda18fc9a5e8914ba3ba7c7ed26d9ec5463ca1359b428940bf1",
         # Published canonical payload at git-finalizer v2.0.1 (9737979).
         "9e4790e58bd9677e06d9b5e95ff2d071874e744baf243d245fbabbc88b5ba9eb",
+        # Published canonical payload at git-finalizer main (44147aa).
+        "846e9fc974b14ccddf6ee8f91913237fd18dcb5804ebfd69ef350b01c9710e75",
     }
 )
 
@@ -268,17 +270,31 @@ class Sources:
     def __init__(
         self, source_root: Path, source_repos: dict[str, Path] | None = None,
         source_refs: dict[str, str] | None = None,
+        catalog_repo: Path | None = None,
     ) -> None:
         self.source_root = source_root.resolve()
         self.source_refs = dict(source_refs or {})
-        self.source_repos = {
+        raw_repos = {
             name: path.resolve() for name, path in (source_repos or {}).items()
         }
-        self.owner_repo = self.source_repos.get(
-            "git-finalizer", self.source_root / "git-finalizer"
-        )
-        require_owned_directory(self.owner_repo)
-        self.compatibility_path = self.owner_repo / "toolchain_compatibility.json"
+        explicit_catalog = raw_repos.pop("agent-toolchain", None)
+        if catalog_repo is not None:
+            explicit_catalog = catalog_repo.resolve()
+        self.source_repos = raw_repos
+        if explicit_catalog is not None:
+            self.catalog_repo = explicit_catalog
+        elif (self.source_root / "agent-toolchain" / "toolchain_compatibility.json").is_file():
+            self.catalog_repo = (self.source_root / "agent-toolchain").resolve()
+        else:
+            legacy_gf = self.source_repos.get(
+                "git-finalizer", self.source_root / "git-finalizer"
+            )
+            if (legacy_gf / "toolchain_compatibility.json").is_file():
+                self.catalog_repo = legacy_gf
+            else:
+                self.catalog_repo = (self.source_root / "agent-toolchain").resolve()
+        require_owned_directory(self.catalog_repo)
+        self.compatibility_path = self.catalog_repo / "toolchain_compatibility.json"
         self.compatibility = read_json(self.compatibility_path)
         if self.compatibility.get("schema_version") != SCHEMA_VERSION:
             raise SyncError("unsupported toolchain compatibility schema_version")
@@ -299,6 +315,8 @@ class Sources:
         self.tool_config = tools
         if (set(self.source_repos) | set(self.source_refs)) - set(tools):
             raise SyncError("source-repo names an unknown tool")
+        skill_owner = workflow_skill["canonical_owner"]
+        self.owner_repo = self.repo(skill_owner)
         self.skill_root = self.owner_repo / "skills" / SKILL_NAME
         self.compatibility_skill_root = (
             self.owner_repo / "skills" / COMPATIBILITY_SKILL_NAME
@@ -364,13 +382,13 @@ class Sources:
         config = self.tool_config.get(tool, {})
         manifest_rel = config.get("skill_manifest")
         if manifest_rel:
-            return (self.owner_repo / manifest_rel).resolve()
+            return (self.catalog_repo / manifest_rel).resolve()
         repo = self.repo(tool)
         repo_manifest = repo / "tool_skill_manifest.json"
         if repo_manifest.exists():
             return repo_manifest
         internal_manifest = (
-            self.owner_repo / "manifests" / tool / "tool_skill_manifest.json"
+            self.catalog_repo / "manifests" / tool / "tool_skill_manifest.json"
         )
         if internal_manifest.exists():
             return internal_manifest
@@ -2217,7 +2235,11 @@ def build_bundle(
         raise SyncError("canonical check failed: " + "; ".join(checked["errors"]))
     repo = sources.repo(tool)
     head = sources.head(tool)
-    dirty = sources.dirty(tool) or git_dirty(sources.owner_repo)
+    dirty = (
+        sources.dirty(tool)
+        or git_dirty(sources.owner_repo)
+        or (sources.catalog_repo != sources.owner_repo and git_dirty(sources.catalog_repo))
+    )
     if dirty and not allow_dirty_source:
         raise SyncError(
             "source repositories are dirty; release bundle requires committed sources"
@@ -3038,6 +3060,8 @@ def _default_source_root(repo: Path | None = None) -> Path:
             if (parent / "toolchain_compatibility.json").is_file():
                 return parent.parent
     projects_root = Path.home() / "projects"
+    if (projects_root / "agent-toolchain" / "toolchain_compatibility.json").is_file():
+        return projects_root
     if (projects_root / "git-finalizer" / "toolchain_compatibility.json").is_file():
         return projects_root
     cwd = Path.cwd().resolve(strict=False)
@@ -3051,6 +3075,11 @@ def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(prog="tool-skill-sync")
     result.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     result.add_argument("--source-root", type=Path, default=_default_source_root())
+    result.add_argument(
+        "--catalog-repo",
+        type=Path,
+        help="explicit toolchain compatibility/manifests catalog repository (default: <source-root>/agent-toolchain)",
+    )
     result.add_argument(
         "--source-repo", action="append", default=[], metavar="TOOL=PATH",
         help="explicit source checkout; repeat for independently allocated worktrees",
@@ -3155,6 +3184,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     if (
         not explicit_source_root
         and getattr(args, "repo", None) is not None
+        and not (source_root / "agent-toolchain" / "toolchain_compatibility.json").is_file()
         and not (source_root / "git-finalizer" / "toolchain_compatibility.json").is_file()
     ):
         source_root = _default_source_root(repo=args.repo)
@@ -3175,7 +3205,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             if name in source_refs:
                 raise SyncError("source-ref contains a duplicate tool")
             source_refs[name] = oid
-        sources = Sources(source_root, source_repos, source_refs)
+        sources = Sources(source_root, source_repos, source_refs, catalog_repo=args.catalog_repo)
         if args.command in {"skill-check", "skill-install"}:
             homes = _default_client_homes()
             for key, attr in (

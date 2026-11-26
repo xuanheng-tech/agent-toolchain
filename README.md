@@ -77,7 +77,7 @@ The repository carries `toolchain_compatibility.json` (`toolchain_contract_versi
 | Tool | Pinned Version | Contract Version |
 | --- | --- | --- |
 | `context-loader` | `1.4.0` | `4` |
-| `snapshot-runner` | `2.7.0` | `5` |
+| `snapshot-runner` | `2.7.1` | `5` |
 | `git-finalizer` | `2.0.1` | `10` |
 | `worktree-controller` | external runtime | CLI `37..62`, storage `4..5`, adapter `3` |
 
