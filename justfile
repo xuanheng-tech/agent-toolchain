@@ -12,3 +12,4 @@ check:
     just test
     ./tool-skill-sync --version
     ./tool-temp-dir --version
+    ./wc-deliver --version

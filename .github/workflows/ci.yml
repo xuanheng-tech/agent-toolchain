@@ -49,4 +49,5 @@ jobs:
             uv pip install --no-deps --python "$venv/bin/python" "$artifact"
             "$venv/bin/tool-skill-sync" --version
             "$venv/bin/tool-temp-dir" --version
+            "$venv/bin/wc-deliver" --version
           done

@@ -4,8 +4,8 @@ build-backend = "uv_build"
 
 [project]
 name = "coding-agent-toolchain"
-version = "1.0.1"
-description = "Standalone toolchain compatibility, skill synchronization, and safe task temp-directory CLIs for coding agents"
+version = "1.1.0"
+description = "Standalone toolchain compatibility, skill synchronization, governed delivery, and safe task temp-directory CLIs for coding agents"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -15,6 +15,7 @@ dependencies = []
 [project.scripts]
 tool-skill-sync = "agent_toolchain.tool_skill_sync:main"
 tool-temp-dir = "agent_toolchain.tool_temp_dir:main"
+wc-deliver = "agent_toolchain.wc_deliver:main"
 
 [project.urls]
 Repository = "https://github.com/xuanheng-tech/agent-toolchain"
@@ -33,6 +34,7 @@ source-include = [
     ".python-version",
     "tool-skill-sync",
     "tool-temp-dir",
+    "wc-deliver",
     "tests/**",
 ]
 

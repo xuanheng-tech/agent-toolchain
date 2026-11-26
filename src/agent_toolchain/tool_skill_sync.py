@@ -25,7 +25,7 @@ import time
 import tomllib
 from typing import Any
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 SCHEMA_VERSION = 1
 TOOL_SKILL_MANIFEST_SCHEMA_VERSION = 2
 SKILL_NAME = "git-change-delivery"
@@ -76,7 +76,7 @@ RELEASED_CANONICAL_SKILL_SHA256 = frozenset(
         "d1525f9aeb9dcdda18fc9a5e8914ba3ba7c7ed26d9ec5463ca1359b428940bf1",
         # Published canonical payload at git-finalizer v2.0.1 (9737979).
         "9e4790e58bd9677e06d9b5e95ff2d071874e744baf243d245fbabbc88b5ba9eb",
-        # Published canonical payload at git-finalizer main (44147aa).
+        # Published canonical payload at git-finalizer 2.0.2 (44147aa+).
         "846e9fc974b14ccddf6ee8f91913237fd18dcb5804ebfd69ef350b01c9710e75",
     }
 )

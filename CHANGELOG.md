@@ -4,6 +4,12 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.1.0 - 2026-11-26
+
+- Added: formal `wc-deliver` CLI (`src/agent_toolchain/wc_deliver.py`, console script entrypoint `wc-deliver`, executable repository-root wrapper `./wc-deliver`, `--version` bound to `coding-agent-toolchain`) orchestrating `worktree-controller`, `snapshot-runner`, and `git-finalize` with 4-stage closeout verification (`0/1/3/4/5`), fast-forward `--resume-publish`, strict mainline baseline alignment, default refusal of `bounded`/truncated snapshots with explicit `--reviewed-bounded-snapshot`, and opt-in `--register-reproducible-venv` pre-checked against Git status and Worktree Controller evidence gates.
+- Changed: pinned `manifests/git-finalizer/tool_skill_manifest.json` to `git-finalizer` `2.0.2` (updated `public_cli_contract_sha256` `3937c410...` and `canonical_skill_sha256` `846e9fc9...`), retaining `snapshot-runner` `2.7.1` and `context-loader` `1.4.0` pins and full `RELEASED_CANONICAL_SKILL_SHA256` upgrade lineage.
+- Changed: converged single-authority compatibility catalog and cross-tool manifest resolution in `tool_skill_sync.py` and aligned `workflow_health.py` per-client exposure checks with each client's native discovery contract (preserving minimal managed links for `qoder-cn`).
+
 ## 1.0.1 - 2026-11-22
 
 - Changed: synced `toolchain_compatibility.json` (`snapshot_runner_contract_version` 5) and `manifests/{context-loader,snapshot-runner,git-finalizer}/tool_skill_manifest.json` with `snapshot-runner` `2.7.0` (contract 5), `git-finalizer` `2.0.1` (contract 10), and the updated `git-change-delivery` Skill payload digest (`9e4790e5...`).
