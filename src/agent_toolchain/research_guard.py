@@ -53,11 +53,15 @@ import sys
 from typing import IO, Any
 
 from agent_toolchain import __version__
+from agent_toolchain.artifact_delivery import is_protected_or_sensitive_path
 from agent_toolchain.research_workspace import (
     FORBIDDEN_WORKSPACE_DIRS,
     StorageConfig,
     WorkspaceError,
+    _assert_no_symlink_components,
     _file_lock,
+    _has_git_checkout_marker,
+    _is_unbounded_home_scope,
     _workspace_paths,
     find_matching_ancestor_session,
     is_process_identity_alive,
@@ -605,6 +609,762 @@ def _extract_and_validate_write_paths(
     return {key: norm_str for key, raw_val, norm_str in normalized_pairs if raw_val != norm_str}
 
 
+# Strictly allowlisted read-only inspection commands & flags for Canonical Read-only mode.
+# Every admitted command is rewritten via shlex.join into canonical form (zero globs, zero
+# shell operators, zero path-qualified executables, zero unknown flags, zero host escapes).
+_CANONICAL_GIT_READONLY_SUBCMDS = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "show",
+        "rev-parse",
+        "ls-files",
+        "ls-tree",
+        "cat-file",
+        "describe",
+        "blame",
+        "grep",
+        "merge-base",
+        "rev-list",
+        "for-each-ref",
+        "name-rev",
+        "version",
+    }
+)
+# Reject shell operators, redirects, pipelines, command substitution, globs, tilde, backslashes, comments.
+_CANONICAL_FORBIDDEN_SHELL_CHARS = re.compile(r"[;&|<>\x60$(){}*?\[\]~\\#\n\r\x00]")
+_POSITIVE_INT_RE = re.compile(r"^[0-9]{1,6}$")
+_SAFE_RG_TYPE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+_SAFE_RG_GLOB_RE = re.compile(r"^!?[a-zA-Z0-9_.*?{}\[\]-]{1,64}$")
+
+_LS_ALLOWED_FLAGS = frozenset({"-l", "-a", "-la", "-al", "-1", "-h", "-lh", "-d"})
+_WC_ALLOWED_FLAGS = frozenset({"-l", "-c", "-w", "-m", "-lc", "-cl", "--lines", "--bytes", "--words", "--chars"})
+_CAT_ALLOWED_FLAGS = frozenset({"-n"})
+_RG_BOOL_FLAGS = frozenset(
+    {
+        "-n",
+        "-i",
+        "-F",
+        "-l",
+        "-c",
+        "-S",
+        "-w",
+        "-H",
+        "-I",
+        "--files",
+        "--no-heading",
+        "--line-number",
+        "--fixed-strings",
+        "--ignore-case",
+        "--files-with-matches",
+        "--smart-case",
+        "--word-regexp",
+        "--count",
+        "--color=never",
+    }
+)
+_RG_INT_VALUE_FLAGS = frozenset({"-A", "-B", "-C", "-m", "--max-count", "--max-depth"})
+_GREP_BOOL_FLAGS = frozenset({"-n", "-i", "-F", "-E", "-l", "-c", "-w", "-H", "-h", "-o", "-q"})
+
+_GIT_ALLOWED_SUBCMD_FLAGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    # subcmd -> (exact boolean flags, value-taking flags accepting safe non-path scalars)
+    "status": (frozenset({"-s", "--short", "-b", "--branch", "--porcelain", "--porcelain=v1", "--porcelain=v2", "--untracked-files=no", "--untracked-files=normal", "--untracked-files=all"}), frozenset()),
+    "diff": (frozenset({"--stat", "--numstat", "--name-only", "--name-status", "--cached", "--staged", "--check", "--summary", "--no-color", "--shortstat", "--raw"}), frozenset({"-U"})),
+    "log": (frozenset({"--oneline", "--stat", "--name-only", "--name-status", "--decorate", "--no-decorate", "--no-merges", "--first-parent", "--graph", "--all", "--no-color"}), frozenset({"-n", "--max-count", "--format", "--pretty"})),
+    "show": (frozenset({"--stat", "--name-only", "--name-status", "--no-patch", "-s", "--no-color"}), frozenset({"--format", "--pretty"})),
+    "rev-parse": (frozenset({"--verify", "--short", "--abbrev-ref", "--show-toplevel", "--git-dir", "--git-common-dir", "--is-inside-work-tree", "--symbolic-full-name"}), frozenset()),
+    "ls-files": (frozenset({"--cached", "--others", "--modified", "--deleted", "--stage", "-z"}), frozenset()),
+    "ls-tree": (frozenset({"-r", "-d", "-l", "--name-only", "--full-tree"}), frozenset()),
+    "cat-file": (frozenset({"-t", "-s", "-p", "-e"}), frozenset()),
+    "describe": (frozenset({"--tags", "--always", "--dirty", "--long", "--abbrev=0"}), frozenset()),
+    "blame": (frozenset({"--line-porcelain", "-e", "-n", "-s"}), frozenset({"-L"})),
+    "grep": (frozenset({"-n", "-i", "-F", "-E", "-l", "-c", "-w", "--line-number", "--name-only", "--count", "--no-color"}), frozenset({"-e"})),
+    "merge-base": (frozenset({"--is-ancestor"}), frozenset()),
+    "rev-list": (frozenset({"--count", "--first-parent", "--max-parents=0", "--reverse"}), frozenset({"-n", "--max-count"})),
+    "for-each-ref": (frozenset(), frozenset({"--format", "--sort"})),
+    "name-rev": (frozenset({"--name-only", "--tags"}), frozenset()),
+    "version": (frozenset(), frozenset()),
+}
+
+
+def _scan_canonical_dir_safe(
+    dir_path: Path,
+    *,
+    allowed_roots: tuple[Path, ...],
+    forbidden_roots: tuple[Path, ...],
+    max_entries: int = 20_000,
+) -> None:
+    """Verify a directory inside Canonical Read-only roots contains no escaping symlinks or hardlinks."""
+    visited = [0]
+
+    def _walk(cur_fd: int, cur_host: Path, root_dev: int) -> None:
+        for name in sorted(os.listdir(cur_fd)):
+            if name == ".git":
+                continue
+            visited[0] += 1
+            if visited[0] > max_entries:
+                return
+            child_host = cur_host / name
+            st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                resolved = child_host.resolve(strict=False)
+                if not any(resolved == r or resolved.is_relative_to(r) for r in allowed_roots):
+                    raise ValueError(f"escaping symlink inside directory refused: {child_host}")
+                if is_protected_or_sensitive_path(resolved, extra_forbidden_roots=forbidden_roots):
+                    raise ValueError(f"symlink to protected/sensitive path refused: {child_host}")
+                continue
+            if st.st_dev != root_dev:
+                raise ValueError(f"cross-device entry inside directory refused: {child_host}")
+            if stat.S_ISREG(st.st_mode):
+                if st.st_nlink > 1:
+                    raise ValueError(f"hardlinked file inside directory refused: {child_host}")
+                if is_protected_or_sensitive_path(child_host, extra_forbidden_roots=forbidden_roots):
+                    raise ValueError(f"protected/sensitive file inside scanned directory refused: {child_host}")
+            elif stat.S_ISDIR(st.st_mode):
+                if is_protected_or_sensitive_path(child_host, extra_forbidden_roots=forbidden_roots):
+                    raise ValueError(f"protected/sensitive directory inside scanned directory refused: {child_host}")
+                sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+                try:
+                    sub_st = os.fstat(sub_fd)
+                    if (sub_st.st_dev, sub_st.st_ino) != (st.st_dev, st.st_ino):
+                        raise ValueError(f"directory inode changed during scan: {child_host}")
+                    _walk(sub_fd, child_host, root_dev)
+                finally:
+                    os.close(sub_fd)
+
+    root_fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        root_dev = os.fstat(root_fd).st_dev
+        _walk(root_fd, dir_path, root_dev)
+    finally:
+        os.close(root_fd)
+
+
+def _validate_canonical_read_path(
+    raw_path: str,
+    *,
+    base_dir: Path,
+    allowed_roots: tuple[Path, ...],
+    forbidden_roots: tuple[Path, ...],
+    require_regular_file: bool = False,
+    scan_dir: bool = False,
+) -> Path:
+    norm = _normalize_target_lexical(raw_path, base_dir)
+    if not any(norm == root or norm.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"path {str(norm)!r} is outside allowed Canonical Read-only roots")
+    resolved = norm.resolve(strict=False)
+    if not any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"symlink escape outside Canonical Read-only roots refused: {raw_path!r}")
+    if is_protected_or_sensitive_path(resolved, extra_forbidden_roots=forbidden_roots):
+        raise ValueError(f"protected/sensitive path refused in Canonical Read-only mode: {raw_path!r}")
+
+    try:
+        lst = norm.lstat()
+    except FileNotFoundError:
+        if require_regular_file:
+            raise ValueError(f"target file does not exist: {raw_path!r}") from None
+        return resolved
+    except OSError as exc:
+        raise ValueError(f"cannot inspect path {raw_path!r}: {exc}") from exc
+
+    if stat.S_ISLNK(lst.st_mode):
+        # Symlink already verified to resolve inside allowed_roots & non-sensitive; check final target.
+        try:
+            tst = resolved.lstat()
+        except OSError as exc:
+            raise ValueError(f"dangling or unreadable symlink refused: {raw_path!r}") from exc
+        if stat.S_ISREG(tst.st_mode) and tst.st_nlink > 1:
+            raise ValueError(f"hardlinked target refused: {raw_path!r}")
+        if require_regular_file and not stat.S_ISREG(tst.st_mode):
+            raise ValueError(f"target is not a regular file: {raw_path!r}")
+        if scan_dir and stat.S_ISDIR(tst.st_mode):
+            _scan_canonical_dir_safe(resolved, allowed_roots=allowed_roots, forbidden_roots=forbidden_roots)
+        return resolved
+
+    if stat.S_ISREG(lst.st_mode):
+        if lst.st_nlink > 1:
+            raise ValueError(f"hardlinked file refused (st_nlink={lst.st_nlink}): {raw_path!r}")
+        return resolved
+    if stat.S_ISDIR(lst.st_mode):
+        if require_regular_file:
+            raise ValueError(f"directory cannot be used where regular file is required: {raw_path!r}")
+        if scan_dir:
+            _scan_canonical_dir_safe(resolved, allowed_roots=allowed_roots, forbidden_roots=forbidden_roots)
+        return resolved
+    raise ValueError(f"unsupported file type refused: {raw_path!r}")
+
+
+def _validate_outbox_safe_for_canonical(outbox_path: Path, canonical_root: Path, forbidden_roots: tuple[Path, ...]) -> Path:
+    """Defense-in-depth validation ensuring outbox_dir is strictly outside repos, $HOME, and sensitive trees."""
+    try:
+        _assert_no_symlink_components(outbox_path)
+    except WorkspaceError as exc:
+        raise ValueError(exc.reason) from exc
+    ost = outbox_path.lstat()
+    if stat.S_ISLNK(ost.st_mode) or not stat.S_ISDIR(ost.st_mode) or ost.st_uid != os.getuid():
+        raise ValueError("canonical-readonly outbox_dir must be a real UID-owned directory")
+    resolved_outbox = outbox_path.resolve(strict=True)
+    if (
+        resolved_outbox == canonical_root
+        or resolved_outbox.is_relative_to(canonical_root)
+        or canonical_root.is_relative_to(resolved_outbox)
+    ):
+        raise ValueError("outbox_dir overlaps canonical_root")
+    if _is_unbounded_home_scope(resolved_outbox):
+        raise ValueError("outbox_dir cannot be $HOME or an ancestor")
+    if _has_git_checkout_marker(resolved_outbox):
+        raise ValueError("outbox_dir cannot reside inside any Git checkout")
+    if is_protected_or_sensitive_path(resolved_outbox, extra_forbidden_roots=forbidden_roots):
+        raise ValueError("outbox_dir cannot reside inside a protected/sensitive host path")
+    verify_workspace_no_customization_dirs(resolved_outbox, resolved_outbox)
+    return resolved_outbox
+
+
+def _validate_and_rewrite_canonical_command(
+    cmd: str,
+    *,
+    canonical_root: Path,
+    base_dir: Path,
+    allowed_roots: tuple[Path, ...],
+    forbidden_roots: tuple[Path, ...],
+) -> tuple[bool, str, str | None]:
+    """Strictly validate one Canonical Read-only command using allowlist-only flag parsing.
+
+    Returns ``(ok, error_reason, canonical_rewritten_command)``.
+    """
+    if not cmd or not cmd.strip() or _CANONICAL_FORBIDDEN_SHELL_CHARS.search(cmd):
+        return (
+            False,
+            "shell operators, redirects, pipelines, globs, tilde, backslashes, and substitutions are forbidden in Canonical Read-only mode",
+            None,
+        )
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError as exc:
+        return False, f"invalid shell syntax: {exc}", None
+    if not tokens:
+        return False, "empty command", None
+
+    raw_prog = tokens[0]
+    if "/" in raw_prog or "\\" in raw_prog or raw_prog in {".", ".."}:
+        return False, f"path-qualified executable {raw_prog!r} is forbidden in Canonical Read-only mode", None
+    args = tokens[1:]
+
+    try:
+        if raw_prog in {"pwd", "true", "false"}:
+            if args:
+                return False, f"{raw_prog!r} accepts no arguments in Canonical Read-only mode", None
+            return True, "", shlex.join([raw_prog])
+
+        if raw_prog == "ls":
+            flags: list[str] = []
+            paths: list[str] = []
+            after_dd = False
+            for a in args:
+                if not after_dd and a == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and a.startswith("-"):
+                    if a not in _LS_ALLOWED_FLAGS:
+                        return False, f"disallowed ls flag {a!r}", None
+                    flags.append(a)
+                else:
+                    p = _validate_canonical_read_path(
+                        a, base_dir=base_dir, allowed_roots=allowed_roots, forbidden_roots=forbidden_roots, scan_dir=True
+                    )
+                    paths.append(str(p))
+            if not paths:
+                p = _validate_canonical_read_path(
+                    str(base_dir), base_dir=base_dir, allowed_roots=allowed_roots, forbidden_roots=forbidden_roots, scan_dir=True
+                )
+                paths.append(str(p))
+            return True, "", shlex.join(["ls", *flags, "--", *paths])
+
+        if raw_prog == "stat":
+            paths = []
+            after_dd = False
+            for a in args:
+                if not after_dd and a == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and a.startswith("-"):
+                    return False, f"disallowed stat flag {a!r}", None
+                p = _validate_canonical_read_path(
+                    a, base_dir=base_dir, allowed_roots=allowed_roots, forbidden_roots=forbidden_roots
+                )
+                paths.append(str(p))
+            if not paths:
+                return False, "stat requires at least one path inside allowed roots", None
+            return True, "", shlex.join(["stat", "--", *paths])
+
+        if raw_prog in {"wc", "cat", "sha256sum", "md5sum"}:
+            allowed_f = {
+                "wc": _WC_ALLOWED_FLAGS,
+                "cat": _CAT_ALLOWED_FLAGS,
+                "sha256sum": frozenset(),
+                "md5sum": frozenset(),
+            }[raw_prog]
+            flags = []
+            paths = []
+            after_dd = False
+            for a in args:
+                if not after_dd and a == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and a.startswith("-"):
+                    if a not in allowed_f:
+                        return False, f"disallowed {raw_prog} flag {a!r}", None
+                    flags.append(a)
+                else:
+                    p = _validate_canonical_read_path(
+                        a,
+                        base_dir=base_dir,
+                        allowed_roots=allowed_roots,
+                        forbidden_roots=forbidden_roots,
+                        require_regular_file=True,
+                    )
+                    paths.append(str(p))
+            if not paths:
+                return False, f"{raw_prog} requires at least one regular file inside allowed roots", None
+            return True, "", shlex.join([raw_prog, *flags, "--", *paths])
+
+        if raw_prog in {"head", "tail"}:
+            flags = []
+            paths = []
+            i = 0
+            after_dd = False
+            while i < len(args):
+                a = args[i]
+                if not after_dd and a == "--":
+                    after_dd = True
+                    i += 1
+                    continue
+                if not after_dd and a == "-n":
+                    if i + 1 >= len(args) or not _POSITIVE_INT_RE.fullmatch(args[i + 1]):
+                        return False, f"{raw_prog} -n requires a positive integer", None
+                    flags.extend(["-n", args[i + 1]])
+                    i += 2
+                    continue
+                if not after_dd and a.startswith("-"):
+                    return False, f"disallowed {raw_prog} flag {a!r}", None
+                p = _validate_canonical_read_path(
+                    a,
+                    base_dir=base_dir,
+                    allowed_roots=allowed_roots,
+                    forbidden_roots=forbidden_roots,
+                    require_regular_file=True,
+                )
+                paths.append(str(p))
+                i += 1
+            if not paths:
+                return False, f"{raw_prog} requires at least one regular file inside allowed roots", None
+            return True, "", shlex.join([raw_prog, *flags, "--", *paths])
+
+        if raw_prog == "grep":
+            flags = []
+            positional: list[str] = []
+            after_dd = False
+            for a in args:
+                if not after_dd and a == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and a.startswith("-"):
+                    if a not in _GREP_BOOL_FLAGS:
+                        return False, f"disallowed grep flag {a!r}", None
+                    flags.append(a)
+                else:
+                    positional.append(a)
+            if len(positional) < 2:
+                return False, "grep requires a pattern and at least one explicit file inside allowed roots", None
+            pattern = positional[0]
+            validated_files = [
+                str(
+                    _validate_canonical_read_path(
+                        fp,
+                        base_dir=base_dir,
+                        allowed_roots=allowed_roots,
+                        forbidden_roots=forbidden_roots,
+                        require_regular_file=True,
+                    )
+                )
+                for fp in positional[1:]
+            ]
+            return True, "", shlex.join(["grep", *flags, "-e", pattern, "--", *validated_files])
+
+        if raw_prog == "rg":
+            flags = []
+            positional = []
+            files_mode = False
+            after_dd = False
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if not after_dd and a == "--":
+                    after_dd = True
+                    i += 1
+                    continue
+                if not after_dd and a.startswith("-"):
+                    if a in _RG_BOOL_FLAGS:
+                        if a == "--files":
+                            files_mode = True
+                        flags.append(a)
+                        i += 1
+                        continue
+                    if a in _RG_INT_VALUE_FLAGS:
+                        if i + 1 >= len(args) or not _POSITIVE_INT_RE.fullmatch(args[i + 1]):
+                            return False, f"rg {a} requires a positive integer", None
+                        flags.extend([a, args[i + 1]])
+                        i += 2
+                        continue
+                    if a in {"-t", "--type"}:
+                        if i + 1 >= len(args) or not _SAFE_RG_TYPE_RE.fullmatch(args[i + 1]):
+                            return False, "invalid rg --type value", None
+                        flags.extend([a, args[i + 1]])
+                        i += 2
+                        continue
+                    if a in {"-g", "--glob"}:
+                        if i + 1 >= len(args) or "/" in args[i + 1] or not _SAFE_RG_GLOB_RE.fullmatch(args[i + 1]):
+                            return False, f"disallowed rg --glob value: {args[i + 1] if i + 1 < len(args) else ''!r}", None
+                        flags.extend([a, args[i + 1]])
+                        i += 2
+                        continue
+                    return False, f"disallowed rg flag {a!r} (only explicit safe read-only flags permitted)", None
+                positional.append(a)
+                i += 1
+
+            if files_mode:
+                raw_targets = positional if positional else [str(base_dir)]
+                validated_targets = [
+                    str(
+                        _validate_canonical_read_path(
+                            tp, base_dir=base_dir, allowed_roots=allowed_roots, forbidden_roots=forbidden_roots, scan_dir=True
+                        )
+                    )
+                    for tp in raw_targets
+                ]
+                return True, "", shlex.join(["rg", "--no-config", *flags, "--", *validated_targets])
+
+            if not positional:
+                return False, "rg requires a search pattern", None
+            pattern = positional[0]
+            raw_targets = positional[1:] if len(positional) > 1 else [str(base_dir)]
+            validated_targets = [
+                str(
+                    _validate_canonical_read_path(
+                        tp, base_dir=base_dir, allowed_roots=allowed_roots, forbidden_roots=forbidden_roots, scan_dir=True
+                    )
+                )
+                for tp in raw_targets
+            ]
+            return True, "", shlex.join(["rg", "--no-config", *flags, "-e", pattern, "--", *validated_targets])
+
+        if raw_prog == "git":
+            i = 0
+            git_dir_target = canonical_root
+            subcmd: str | None = None
+            sub_args: list[str] = []
+            while i < len(args):
+                a = args[i]
+                if a == "-C":
+                    if i + 1 >= len(args):
+                        return False, "missing git -C argument", None
+                    git_dir_target = _validate_canonical_read_path(
+                        args[i + 1],
+                        base_dir=base_dir,
+                        allowed_roots=(canonical_root,),
+                        forbidden_roots=forbidden_roots,
+                    )
+                    if not git_dir_target.is_dir():
+                        return False, "git -C target must be a directory inside canonical_root", None
+                    i += 2
+                    continue
+                if a in ("--no-pager", "--no-optional-locks"):
+                    i += 1
+                    continue
+                if a.startswith("-"):
+                    return False, f"disallowed git global flag {a!r} in Canonical Read-only mode", None
+                subcmd = a
+                sub_args = args[i + 1 :]
+                break
+            if subcmd not in _CANONICAL_GIT_READONLY_SUBCMDS:
+                return False, f"git subcommand {subcmd!r} is forbidden in Canonical Read-only mode", None
+
+            allowed_bool, allowed_val = _GIT_ALLOWED_SUBCMD_FLAGS[subcmd]
+            clean_sub_args: list[str] = []
+            j = 0
+            after_dd = False
+            while j < len(sub_args):
+                sa = sub_args[j]
+                if not after_dd and sa == "--":
+                    after_dd = True
+                    clean_sub_args.append("--")
+                    j += 1
+                    continue
+                if not after_dd and sa.startswith("-"):
+                    # Handle `--flag=val` only if flag is in allowed_val!
+                    if "=" in sa:
+                        fk, fv = sa.split("=", 1)
+                        if fk not in allowed_val or not fv or any(ch in fv for ch in ("\x00", "\n", "\r")):
+                            return False, f"disallowed git {subcmd} flag {sa!r}", None
+                        clean_sub_args.append(sa)
+                        j += 1
+                        continue
+                    if sa in allowed_bool:
+                        clean_sub_args.append(sa)
+                        j += 1
+                        continue
+                    if sa in allowed_val:
+                        if j + 1 >= len(sub_args) or not sub_args[j + 1]:
+                            return False, f"missing value for git {subcmd} flag {sa!r}", None
+                        val = sub_args[j + 1]
+                        if sa in {"-n", "--max-count", "-U"} and not _POSITIVE_INT_RE.fullmatch(val):
+                            return False, f"git {subcmd} {sa} requires a positive integer", None
+                        clean_sub_args.extend([sa, val])
+                        j += 2
+                        continue
+                    return False, f"disallowed git {subcmd} flag {sa!r} in Canonical Read-only mode", None
+                # Positional / ref / pathspec validation: strictly forbid absolute/home/traversal/sensitive paths!
+                if sa.startswith(("/", "~")) or ".." in sa.split("/"):
+                    return False, f"git {subcmd} argument outside canonical_root refused: {sa!r}", None
+                if ":" in sa:
+                    _rev_part, path_part = sa.split(":", 1)
+                    if path_part.startswith(("/", "~")) or ".." in path_part.split("/"):
+                        return False, f"git {subcmd} ref:path traversal refused: {sa!r}", None
+                    if path_part and is_protected_or_sensitive_path(canonical_root / path_part, extra_forbidden_roots=forbidden_roots):
+                        return False, f"git {subcmd} protected/sensitive path refused: {sa!r}", None
+                else:
+                    if is_protected_or_sensitive_path(git_dir_target / sa, extra_forbidden_roots=forbidden_roots):
+                        return False, f"git {subcmd} protected/sensitive path refused: {sa!r}", None
+                    cand_fs = git_dir_target / sa
+                    if cand_fs.exists() or cand_fs.is_symlink():
+                        _validate_canonical_read_path(
+                            str(cand_fs),
+                            base_dir=git_dir_target,
+                            allowed_roots=(canonical_root,),
+                            forbidden_roots=forbidden_roots,
+                        )
+                clean_sub_args.append(sa)
+                j += 1
+
+            rewritten = [
+                "git",
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "diff.external=",
+                "-c",
+                "core.pager=cat",
+                "-C",
+                str(git_dir_target),
+                subcmd,
+                *clean_sub_args,
+            ]
+            return True, "", shlex.join(rewritten)
+
+        return (
+            False,
+            f"command {raw_prog!r} is forbidden in Canonical Read-only mode (no arbitrary host commands or rclone)",
+            None,
+        )
+    except ValueError as exc:
+        return False, str(exc), None
+
+
+def _evaluate_canonical_readonly_hook(
+    session: dict[str, Any],
+    payload: Any,
+    cfg: GuardConfig,
+) -> dict[str, Any]:
+    """Enforce fail-closed Canonical Read-only session fence (read repo, write outbox only, no host exec)."""
+    forbidden_roots = (cfg.storage.state_root,)
+    try:
+        can_raw = session.get("canonical_root")
+        if not isinstance(can_raw, str) or not can_raw:
+            return _deny("canonical-readonly session missing canonical_root binding")
+        canonical_root = Path(can_raw).resolve(strict=True)
+        if not canonical_root.is_dir():
+            return _deny("canonical_root is not a directory")
+
+        outbox_raw = session.get("outbox_dir")
+        outbox_dir: Path | None = None
+        if outbox_raw is not None:
+            if not isinstance(outbox_raw, str) or not outbox_raw:
+                return _deny("canonical-readonly session has malformed outbox_dir")
+            outbox_dir = _validate_outbox_safe_for_canonical(
+                Path(outbox_raw), canonical_root, forbidden_roots
+            )
+
+        expected_hook_fp = session.get("hook_fingerprint")
+        if expected_hook_fp is not None:
+            hooks_path = cfg.agy_hooks_path or (Path.home() / ".gemini" / "config" / "hooks.json")
+            hook_exe_raw = session.get("hook_exe_realpath")
+            hook_exe = Path(str(hook_exe_raw)) if hook_exe_raw else Path(_resolve_rw_exec_prefix(cfg)[0])
+            actual_hook_fp = compute_agy_hook_fingerprint(hooks_path, hook_exe)
+            if actual_hook_fp != expected_hook_fp:
+                return _deny("AGY hook configuration or guard binary changed mid-session")
+    except Exception as exc:
+        return _deny(f"canonical-readonly session verification error: {exc}")
+
+    if not isinstance(payload, dict) or payload.get("hookEventName") != "PreToolUse":
+        return _deny("invalid hook payload in Canonical Read-only mode")
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return _deny("missing toolCall object")
+    tool_name = tool_call.get("name")
+    if not isinstance(tool_name, str) or not tool_name:
+        return _deny("missing toolCall.name")
+    tool_args = tool_call.get("args")
+    if tool_args is None:
+        tool_args = {}
+    if not isinstance(tool_args, dict):
+        return _deny("toolCall.args must be a JSON object")
+
+    if tool_name in UI_ONLY_TOOLS:
+        return _allow()
+
+    allowed_read_roots = (canonical_root, outbox_dir) if outbox_dir is not None else (canonical_root,)
+
+    raw_cwd = payload.get("cwd")
+    cwd_valid = False
+    base_dir = canonical_root
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        try:
+            base_dir = _validate_canonical_read_path(
+                raw_cwd,
+                base_dir=canonical_root,
+                allowed_roots=allowed_read_roots,
+                forbidden_roots=forbidden_roots,
+            )
+            cwd_valid = True
+        except ValueError:
+            cwd_valid = False
+            base_dir = canonical_root
+
+    if tool_name in READ_TOOLS:
+        try:
+            _reject_unexpected_path_keys(tool_args, set(READ_PATH_KEYS), tool_name)
+            found_any = False
+            overwrites: dict[str, Any] = {}
+            want_scan = tool_name in READ_DIR_TOOLS
+            for key in READ_PATH_KEYS:
+                if key not in tool_args or tool_args[key] is None:
+                    continue
+                val = tool_args[key]
+                if isinstance(val, str):
+                    resolved = _validate_canonical_read_path(
+                        val,
+                        base_dir=base_dir,
+                        allowed_roots=allowed_read_roots,
+                        forbidden_roots=forbidden_roots,
+                        scan_dir=want_scan,
+                    )
+                    found_any = True
+                    if val != str(resolved):
+                        overwrites[key] = str(resolved)
+                elif isinstance(val, list) and all(isinstance(it, str) and it.strip() for it in val):
+                    out_list: list[str] = []
+                    changed = False
+                    for it in val:
+                        resolved = _validate_canonical_read_path(
+                            it,
+                            base_dir=base_dir,
+                            allowed_roots=allowed_read_roots,
+                            forbidden_roots=forbidden_roots,
+                            scan_dir=want_scan,
+                        )
+                        out_list.append(str(resolved))
+                        if it != str(resolved):
+                            changed = True
+                    found_any = True
+                    if changed:
+                        overwrites[key] = out_list
+                else:
+                    raise ValueError(f"invalid path argument type for {key!r}")
+            if not found_any:
+                if tool_name in READ_DIR_TOOLS and cwd_valid:
+                    _scan_canonical_dir_safe(
+                        base_dir, allowed_roots=allowed_read_roots, forbidden_roots=forbidden_roots
+                    )
+                else:
+                    raise ValueError(
+                        f"read tool {tool_name!r} missing required path argument (or payload cwd is outside allowed roots)"
+                    )
+        except ValueError as exc:
+            return _deny(str(exc))
+        return _allow(overwrite=overwrites or None)
+
+    if tool_name in WRITE_TOOLS:
+        if outbox_dir is None:
+            return _deny("write tools are forbidden in Canonical Read-only mode without an admitted outbox")
+        try:
+            overwrites = _extract_and_validate_write_paths(
+                tool_name,
+                tool_args,
+                work_dir=outbox_dir,
+                readonly_dir=canonical_root,
+            )
+        except ValueError as exc:
+            return _deny(f"canonical-readonly write refused (writes permitted only in admitted outbox): {exc}")
+        return _allow(overwrite=overwrites or None)
+
+    if tool_name in SHELL_TOOLS:
+        if tool_args.get("IsDaemon") is True or tool_args.get("isDaemon") is True:
+            return _deny("IsDaemon is forbidden in Canonical Read-only mode")
+        try:
+            _reject_unexpected_path_keys(tool_args, {"Cwd", "cwd"}, tool_name)
+        except ValueError as exc:
+            return _deny(str(exc))
+        if "CommandLine" in tool_args and "command" in tool_args:
+            return _deny("ambiguous run_command arguments: both CommandLine and command provided")
+        if "Cwd" in tool_args and "cwd" in tool_args:
+            return _deny("ambiguous run_command arguments: both Cwd and cwd provided")
+        cmd_key = "CommandLine" if "CommandLine" in tool_args else ("command" if "command" in tool_args else None)
+        cmd_val = tool_args.get(cmd_key) if cmd_key else None
+        if not isinstance(cmd_val, str) or not cmd_val.strip():
+            return _deny("run_command requires a non-empty CommandLine string")
+        cwd_key = "Cwd" if "Cwd" in tool_args else ("cwd" if "cwd" in tool_args else None)
+        override_cwd = tool_args.get(cwd_key) if cwd_key else None
+        overwrites = {}
+        if override_cwd is not None:
+            if not isinstance(override_cwd, str) or not override_cwd.strip():
+                return _deny("invalid Cwd in run_command")
+            try:
+                eff_base = _validate_canonical_read_path(
+                    override_cwd,
+                    base_dir=canonical_root,
+                    allowed_roots=allowed_read_roots,
+                    forbidden_roots=forbidden_roots,
+                )
+            except ValueError as exc:
+                return _deny(f"run_command Cwd refused: {exc}")
+            if not eff_base.is_dir():
+                return _deny("run_command Cwd must be a directory")
+            if cwd_key and override_cwd != str(eff_base):
+                overwrites[cwd_key] = str(eff_base)
+        else:
+            if not cwd_valid:
+                return _deny("run_command without explicit Cwd refused when session payload cwd is outside allowed roots")
+            eff_base = base_dir
+
+        ok_cmd, err_reason, rewritten_cmd = _validate_and_rewrite_canonical_command(
+            cmd_val,
+            canonical_root=canonical_root,
+            base_dir=eff_base,
+            allowed_roots=allowed_read_roots,
+            forbidden_roots=forbidden_roots,
+        )
+        if not ok_cmd or rewritten_cmd is None:
+            return _deny(err_reason)
+        if cmd_key and rewritten_cmd != cmd_val:
+            overwrites[cmd_key] = rewritten_cmd
+        return _allow(overwrite=overwrites or None)
+
+    return _deny(f"tool {tool_name!r} is forbidden in Canonical Read-only mode")
+
+
 def evaluate_pretool_hook(
     payload: Any,
     *,
@@ -619,9 +1379,12 @@ def evaluate_pretool_hook(
     except Exception as exc:
         return _deny(f"unexpected session lookup failure: {exc}")
 
-    # Genuine non-research session -> zero interference.
+    # Genuine non-guarded session -> zero interference.
     if session is None:
         return _allow()
+
+    if session.get("session_mode") == "canonical-readonly":
+        return _evaluate_canonical_readonly_hook(session, payload, cfg)
 
     # Inside an active Research Workspace session -> strictly fail-closed default-deny!
     has_active_op = False

@@ -62,6 +62,8 @@ ALLOWED_CLIENTS = frozenset({"agy", "codex", "claude", "grok"})
 FORBIDDEN_CLIENTS = frozenset({"qoder-cn"})
 FORBIDDEN_WORKSPACE_DIRS = frozenset({".agents", ".gemini", ".agent", "_agents", "_agent", ".git"})
 SESSION_SETTINGS_PREFIX = "rws-settings-"
+CANONICAL_SETTINGS_PREFIX = "crs-settings-"
+ALL_GUARDED_SETTINGS_PREFIXES = (SESSION_SETTINGS_PREFIX, CANONICAL_SETTINGS_PREFIX)
 NETWORK_PROFILES = ("offline", "public-data")
 LIFECYCLE_STATES = ("REGISTERED", "ACTIVE", "RETAINED", "RESUMED", "DELIVERED", "ARCHIVED")
 DEFAULT_MEMORY_BYTES = 2 * 1024**3
@@ -139,7 +141,40 @@ SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     (
         "dotenv_secret",
         re.compile(
-            rb"(?im)^(?:API_KEY|SECRET_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|PASSWORD|TOKEN)\s*=\s*\S{6,}"
+            rb"(?im)^\s*(?:export\s+)?['\"]?(?:API_KEY|SECRET_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|PASSWORD|TOKEN)['\"]?\s*[:=]\s*['\"]?\S{6,}"
+        ),
+    ),
+    (
+        "bearer_auth_token",
+        re.compile(rb"(?i)Authorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+    ),
+    ("google_api_key", re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b")),
+    (
+        "database_uri_with_password",
+        re.compile(
+            rb"\b(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|clickhouse)://[^:\s/@]+:[^@\s]{4,}@"
+        ),
+    ),
+    (
+        "trading_or_account_secret",
+        re.compile(
+            rb"(?im)^\s*(?:export\s+)?['\"]?(?:BROKER_PASSWORD|ACCOUNT_PASSWORD|TRADING_TOKEN|TRADING_SECRET|"
+            rb"FUND_ACCOUNT_PASSWORD|TRADE_ACCOUNT_SECRET|CLIENT_SECRET|OAUTH_TOKEN|"
+            rb"ACCESS_TOKEN|REFRESH_TOKEN)['\"]?\s*[:=]\s*['\"]?\S{6,}"
+        ),
+    ),
+    (
+        "holdout_sealed_export_marker",
+        re.compile(
+            rb"(?im)(?:^#?\s*(?:HOLDOUT_SEALED_DATA|SEALED_HOLDOUT_EXPORT|"
+            rb"DO_NOT_EXPORT_HOLDOUT|CONFIDENTIAL_ACCOUNT_CREDENTIALS)\b|"
+            rb"\bholdout_(?:raw_export|sealed_dataset|ground_truth)\b)"
+        ),
+    ),
+    (
+        "protected_account_pii",
+        re.compile(
+            rb"(?im)^\s*(?:export\s+)?['\"]?(?:BANK_CARD_NUMBER|ID_CARD_NUMBER|BROKER_ACCOUNT_PIN)['\"]?\s*[:=]\s*['\"]?\S{6,}"
         ),
     ),
 )
@@ -696,10 +731,17 @@ def _sessions_dir(state_root: Path) -> Path:
     return state_root / "sessions"
 
 
-def session_settings_path_for_id(state_root: Path, session_id: str) -> Path:
+def session_settings_path_for_id(
+    state_root: Path,
+    session_id: str,
+    *,
+    prefix: str = SESSION_SETTINGS_PREFIX,
+) -> Path:
     if not _VALID_SESSION_ID_RE.fullmatch(session_id):
         raise WorkspaceError("INVALID_SESSION_ID", f"invalid session_id: {session_id!r}")
-    return _sessions_dir(state_root) / f"{SESSION_SETTINGS_PREFIX}{session_id}.json"
+    if prefix not in ALL_GUARDED_SETTINGS_PREFIXES:
+        raise WorkspaceError("INVALID_SESSION_ID", f"unsupported settings prefix: {prefix!r}")
+    return _sessions_dir(state_root) / f"{prefix}{session_id}.json"
 
 
 def _extract_settings_arg_from_cmdline(cmdline: Sequence[str]) -> str | None:
@@ -715,10 +757,10 @@ def _detect_research_session_indicator(
     lineage: list[dict[str, Any]],
     state_root: Path,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    """Detect whether any ancestor carries a kernel-cmdline Research Workspace `--settings` marker.
+    """Detect whether any ancestor carries a kernel-cmdline guarded session ``--settings`` marker.
 
-    Returns ``(ancestor, indicated_session_id, raw_settings_arg)`` when an ancestor was launched
-    in Research Workspace mode. Raises ``SESSION_AUTH_AMBIGUOUS`` if multiple ancestors match.
+    Covers both Research Workspace (``rws-settings-*``) and governed Canonical Read-only
+    (``crs-settings-*``) sessions. Raises ``SESSION_AUTH_AMBIGUOUS`` if multiple ancestors match.
     """
     sessions_dir_norm = os.path.normpath(str(_sessions_dir(state_root)))
     matches: list[tuple[dict[str, Any], str | None, str]] = []
@@ -730,19 +772,23 @@ def _detect_research_session_indicator(
         norm_arg = os.path.normpath(settings_arg)
         base_name = os.path.basename(norm_arg)
         in_sessions_dir = norm_arg.startswith(sessions_dir_norm + os.sep)
-        has_rws_settings_name = base_name.startswith(SESSION_SETTINGS_PREFIX) and base_name.endswith(".json")
+        matched_prefix = next(
+            (pref for pref in ALL_GUARDED_SETTINGS_PREFIXES if base_name.startswith(pref)),
+            None,
+        )
+        has_guarded_settings_name = matched_prefix is not None and base_name.endswith(".json")
         has_legacy_rws_dir = "rws-agy-settings-" in norm_arg
-        if in_sessions_dir or has_rws_settings_name or has_legacy_rws_dir:
+        if in_sessions_dir or has_guarded_settings_name or has_legacy_rws_dir:
             indicated_sid: str | None = None
-            if has_rws_settings_name:
-                cand_sid = base_name.removeprefix(SESSION_SETTINGS_PREFIX).removesuffix(".json")
+            if has_guarded_settings_name and matched_prefix is not None:
+                cand_sid = base_name.removeprefix(matched_prefix).removesuffix(".json")
                 if _VALID_SESSION_ID_RE.fullmatch(cand_sid):
                     indicated_sid = cand_sid
             matches.append((anc, indicated_sid, norm_arg))
     if not matches:
         return None, None, None
     if len(matches) > 1:
-        raise WorkspaceError("SESSION_AUTH_AMBIGUOUS", "multiple research-session cmdline indicators in ancestor lineage")
+        raise WorkspaceError("SESSION_AUTH_AMBIGUOUS", "multiple guarded-session cmdline indicators in ancestor lineage")
     return matches[0]
 
 
@@ -804,7 +850,10 @@ def remove_session_record(config: StorageConfig, session_id: str) -> None:
     if not _VALID_SESSION_ID_RE.fullmatch(session_id):
         return
     sdir = _sessions_dir(config.state_root)
-    for target in (sdir / f"{session_id}.json", sdir / f"{SESSION_SETTINGS_PREFIX}{session_id}.json"):
+    targets = [sdir / f"{session_id}.json"] + [
+        sdir / f"{pref}{session_id}.json" for pref in ALL_GUARDED_SETTINGS_PREFIXES
+    ]
+    for target in targets:
         with suppress(OSError):
             if target.exists() and not target.is_symlink():
                 os.chmod(target, 0o600)
@@ -945,7 +994,7 @@ def find_matching_ancestor_session(
     for entry in sorted(sdir.iterdir()):
         if entry.name.startswith(".") and ".tmp." in entry.name:
             continue
-        if entry.name.startswith(SESSION_SETTINGS_PREFIX):
+        if any(entry.name.startswith(pref) for pref in ALL_GUARDED_SETTINGS_PREFIXES):
             continue
         if not entry.name.endswith(".json"):
             continue
@@ -1840,7 +1889,10 @@ def _run_rclone(args: list[str], config: StorageConfig) -> tuple[int, str, str]:
     if config.rclone_runner is not None:
         return config.rclone_runner(args)
     cmd = [_rclone_bin(config), *args]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise WorkspaceError("RCLONE_UNAVAILABLE", f"failed executing rclone: {exc}") from exc
     return proc.returncode, proc.stdout, proc.stderr
 
 
@@ -2652,7 +2704,15 @@ def _list_remote_files(
     by_path: dict[str, dict[str, Any]] = {}
     for item in items:
         if isinstance(item, dict) and not item.get("IsDir") and isinstance(item.get("Path"), str):
-            by_path[item["Path"]] = item
+            p = item["Path"]
+            if p in by_path:
+                by_path[p] = {
+                    "Path": p,
+                    "_duplicate_remote_path": True,
+                    "duplicate_count": int(by_path[p].get("duplicate_count", 1)) + 1,
+                }
+            else:
+                by_path[p] = item
     return by_path
 
 
@@ -3430,6 +3490,7 @@ def recover_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
             )
         if active_deliv is not None:
             cur["active_delivery"] = None
+            interrupted_phase = str(active_deliv.get("phase") or "STAGING")
             cur["deliveries"].append(
                 {
                     "receipt_id": active_deliv.get("delivery_id", f"dlv-{secrets.token_hex(6)}"),
@@ -3438,6 +3499,9 @@ def recover_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
                     "destination": active_deliv.get("destination"),
                     "dry_run": bool(active_deliv.get("dry_run", False)),
                     "status": "PARTIAL_INTERRUPTED",
+                    "phase_at_interrupt": interrupted_phase,
+                    "recoverable_idempotent": interrupted_phase == "UPLOADING",
+                    "files": list(active_deliv.get("files") or []),
                     "grant_sha256": cur["grant_sha256"],
                     "note": "delivery interrupted before completion; never marked DELIVERED",
                 }
@@ -3603,24 +3667,145 @@ def deliver_from_workspace(
                 remote_target,
                 target_folder_id,
                 config,
-                with_hash=False,
+                with_hash=True,
                 allow_missing_dir=True,
             )
+            ambiguous = sorted(
+                item["relative_path"]
+                for item in staged_files
+                if isinstance(existing_remote.get(item["relative_path"]), dict)
+                and existing_remote[item["relative_path"]].get("_duplicate_remote_path") is True
+            )
+            if ambiguous:
+                raise WorkspaceError(
+                    "DRIVE_REMOTE_AMBIGUOUS",
+                    f"duplicate remote files with identical path exist on Drive: {', '.join(ambiguous[:10])}",
+                )
             conflicts = sorted(
                 item["relative_path"]
                 for item in staged_files
                 if item["relative_path"] in existing_remote
             )
             if conflicts:
-                raise WorkspaceError(
-                    "DRIVE_OVERWRITE_REFUSED",
-                    f"refusing unauthorized overwrite of existing remote files: {', '.join(conflicts[:10])}",
+                # Allow idempotent recovery/resume ONLY when the MOST RECENT non-dry-run delivery for
+                # this exact (source, norm_dest) was a recoverable interrupted/partial real upload
+                # whose recorded file manifest matches every staged file AND every existing remote
+                # conflict matches exact Size + MD5!
+                matching_real = [
+                    d
+                    for d in (record.get("deliveries") or [])
+                    if isinstance(d, dict)
+                    and not d.get("dry_run")
+                    and d.get("source") == source
+                    and d.get("destination") == norm_dest
+                ]
+                last_real = matching_real[-1] if matching_real else None
+                last_status = last_real.get("status") if isinstance(last_real, dict) else None
+                last_has_files = isinstance(last_real, dict) and isinstance(last_real.get("files"), list) and bool(last_real.get("files"))
+                last_recoverable = (
+                    not dry_run
+                    and last_has_files
+                    and (
+                        (last_status == "PARTIAL_INTERRUPTED" and last_real.get("recoverable_idempotent") is True)
+                        or last_status == "PARTIAL_FAILED"
+                    )
                 )
+                if last_recoverable and isinstance(last_real, dict):
+                    prev_map = {
+                        str(f.get("relative_path")): (f.get("bytes"), f.get("sha256"), f.get("md5"))
+                        for f in last_real["files"]
+                        if isinstance(f, dict)
+                    }
+                    cur_map = {
+                        item["relative_path"]: (item["bytes"], item["sha256"], item["md5"])
+                        for item in staged_files
+                    }
+                    if prev_map != cur_map:
+                        last_recoverable = False
+
+                if last_recoverable:
+                    reconciled_ok: list[dict[str, Any]] = []
+                    missing_rels: list[str] = []
+                    conflict_mismatch = False
+                    for item in staged_files:
+                        rel = item["relative_path"]
+                        rem_entry = existing_remote.get(rel)
+                        if rem_entry is None:
+                            missing_rels.append(rel)
+                            continue
+                        if rem_entry.get("_duplicate_remote_path") is True:
+                            conflict_mismatch = True
+                            break
+                        rem_hashes = rem_entry.get("Hashes") or {}
+                        rem_md5 = str(rem_hashes.get("md5") or rem_hashes.get("MD5") or "").strip().lower()
+                        if rem_entry.get("Size") != item["bytes"] or not rem_md5 or rem_md5 != item["md5"]:
+                            conflict_mismatch = True
+                            break
+                        reconciled_ok.append(
+                            {**item, "remote_id": rem_entry.get("ID"), "remote_md5": rem_md5}
+                        )
+                    if not conflict_mismatch and not missing_rels and len(reconciled_ok) == len(staged_files):
+                        finished_at = _now_iso()
+                        receipt = {
+                            "receipt_id": delivery_id,
+                            "at": finished_at,
+                            "status": "VERIFIED_DELIVERED",
+                            "recovered_idempotently": True,
+                            "source": source,
+                            "destination": norm_dest,
+                            "target_folder_id": target_folder_id,
+                            "dry_run": False,
+                            "copy_returncode": 0,
+                            "files": staged_files,
+                            "verified_files": reconciled_ok,
+                            "unverified_files": [],
+                            "grant_sha256": grant_sha,
+                            "rclone_stderr_summary": "reconciled existing remote file matching exact Size and MD5 after interrupted delivery",
+                        }
+                        with _file_lock(lock_path):
+                            cur, key_l, mpath_l, apath_l, _lp = load_and_verify_workspace(
+                                config, workspace_id, verify_readonly_snapshot=False
+                            )
+                            cur["active_delivery"] = None
+                            cur["deliveries"].append(receipt)
+                            cur["state"] = "DELIVERED"
+                            cur["updated_at"] = finished_at
+                            _sign_and_write_manifest(mpath_l, cur, key_l)
+                            _append_audit_chained(
+                                apath_l,
+                                key_l,
+                                {
+                                    "at": finished_at,
+                                    "event": "deliver_idempotent_reconciled",
+                                    "workspace_id": workspace_id,
+                                    "state": "DELIVERED",
+                                    "receipt_id": delivery_id,
+                                    "destination": norm_dest,
+                                    "target_folder_id": target_folder_id,
+                                    "verified_count": len(reconciled_ok),
+                                },
+                            )
+                        return {"ok": True, "command": "deliver", "state": "DELIVERED", "receipt": receipt}
+                    if not conflict_mismatch and missing_rels:
+                        # Partial multi-file resume: remove already-verified files from staging_root
+                        # so rclone uploads ONLY the missing files, then full readback verifies all.
+                        for already_ok in reconciled_ok:
+                            (staging_root / already_ok["relative_path"]).unlink(missing_ok=True)
+                    else:
+                        raise WorkspaceError(
+                            "DRIVE_OVERWRITE_REFUSED",
+                            f"refusing unauthorized overwrite of existing remote files: {', '.join(conflicts[:10])}",
+                        )
+                else:
+                    raise WorkspaceError(
+                        "DRIVE_OVERWRITE_REFUSED",
+                        f"refusing unauthorized overwrite of existing remote files: {', '.join(conflicts[:10])}",
+                    )
         except WorkspaceError as exc:
             _clear_delivery_claim_on_refusal(exc)
             raise
 
-        # Update phase to UPLOADING (for real upload) under lock.
+        # Update phase to UPLOADING (with staged_files hash list!) under lock BEFORE rclone copy.
         if not dry_run:
             with _file_lock(lock_path):
                 cur, key_l, mpath_l, _ap, _lp = load_and_verify_workspace(
@@ -3628,6 +3813,7 @@ def deliver_from_workspace(
                 )
                 if (cur.get("active_delivery") or {}).get("delivery_id") == delivery_id:
                     cur["active_delivery"]["phase"] = "UPLOADING"
+                    cur["active_delivery"]["files"] = staged_files
                     cur["updated_at"] = _now_iso()
                     _sign_and_write_manifest(mpath_l, cur, key_l)
 
@@ -3719,6 +3905,9 @@ def deliver_from_workspace(
             remote_entry = remote_after.get(rel)
             if remote_entry is None:
                 unverified_files.append({**item, "verify_error": readback_error or "missing_on_remote"})
+                continue
+            if remote_entry.get("_duplicate_remote_path") is True:
+                unverified_files.append({**item, "verify_error": "duplicate_remote_path_ambiguous"})
                 continue
             remote_size = remote_entry.get("Size")
             hashes = remote_entry.get("Hashes") or {}

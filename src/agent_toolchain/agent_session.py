@@ -53,6 +53,7 @@ import threading
 from typing import Any
 
 from agent_toolchain import __version__
+from agent_toolchain import artifact_delivery as delivery
 from agent_toolchain.research_egress import (
     DEFAULT_UPSTREAM_MODEL_PROXY,
     EphemeralModelConnectProxy,
@@ -60,23 +61,31 @@ from agent_toolchain.research_egress import (
 from agent_toolchain.research_guard import (
     GUARD_HOOK_PROTOCOL,
     GUARD_HOOK_PROTOCOL_VERSION,
+    _validate_outbox_safe_for_canonical,
     compute_agy_hook_fingerprint,
     is_safe_owner_and_mode,
 )
 from agent_toolchain.research_workspace import (
+    CANONICAL_SETTINGS_PREFIX,
     FORBIDDEN_CLIENTS,
     StorageConfig,
     WorkspaceError,
+    _file_lock,
+    _read_json_safe,
     bind_workspace_session_client,
     claim_workspace_session,
     current_process_identity,
+    ensure_authority_key,
     find_matching_ancestor_session,
+    is_process_identity_alive,
     load_and_verify_workspace,
     process_identity_for_pid,
     release_workspace_session,
+    remove_session_record,
     session_settings_path_for_id,
     verify_bwrap,
     verify_workspace_no_customization_dirs,
+    write_session_record,
 )
 
 TOOL_VERSION = __version__
@@ -227,9 +236,10 @@ def _ensure_not_upgrading_from_research(config: SessionLaunchConfig) -> None:
     except WorkspaceError as exc:
         raise SessionError("MODE_UPGRADE_FORBIDDEN", f"session lineage check failed: {exc.reason}") from exc
     if active is not None:
+        active_mode = str(active.get("session_mode") or "research-workspace")
         raise SessionError(
             "MODE_UPGRADE_FORBIDDEN",
-            f"cannot switch or launch another session mode from inside active Research Workspace session {active.get('session_id')!r}",
+            f"cannot switch or launch another session mode from inside active {active_mode!r} session {active.get('session_id')!r}",
         )
 
 
@@ -482,8 +492,8 @@ def _extract_valid_guard_hook_exe(hooks_data: dict[str, Any]) -> Path:
 def verify_agy_research_preflight(
     config: SessionLaunchConfig,
     *,
-    work_dir: Path,
-    readonly_dir: Path,
+    work_dir: Path | None = None,
+    readonly_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Fail-closed preflight verifying AGY version, live hooks.json, guard identity, and clean workspace."""
     # 1. Verify AGY binary safety and supported SemVer range.
@@ -632,7 +642,12 @@ def verify_agy_research_preflight(
 
     # 5. Verify workspace contains no pre-existing customization or Git dirs (.agents/.gemini/.git).
     try:
-        verify_workspace_no_customization_dirs(work_dir, readonly_dir)
+        if work_dir is not None and readonly_dir is not None:
+            verify_workspace_no_customization_dirs(work_dir, readonly_dir)
+        elif work_dir is not None:
+            verify_workspace_no_customization_dirs(work_dir, work_dir)
+        elif readonly_dir is not None:
+            verify_workspace_no_customization_dirs(readonly_dir, readonly_dir)
         hook_fingerprint = compute_agy_hook_fingerprint(hooks_path, hook_exe_real)
     except (WorkspaceError, ValueError) as exc:
         code = exc.code if isinstance(exc, WorkspaceError) else "RESEARCH_HOOK_UNVERIFIED"
@@ -649,7 +664,11 @@ def verify_agy_research_preflight(
 
 
 def _write_locked_settings_file(settings_path: Path) -> None:
-    settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    old_umask = os.umask(0o077)
+    try:
+        settings_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    finally:
+        os.umask(old_umask)
     os.chmod(settings_path.parent, 0o700)
     payload = json.dumps(
         {"allowNonWorkspaceAccess": False, "statusLine": {"enabled": False}},
@@ -905,6 +924,376 @@ def _launch_research_workspace(
             model_proxy.stop()
 
 
+def _launch_governed_canonical_readonly(
+    *,
+    client: str,
+    target_path: Path,
+    outbox_dir: Path | None,
+    task_id: str | None,
+    session_id: str | None,
+    client_args: list[str],
+    config: SessionLaunchConfig,
+) -> int:
+    """Launch a guarded Canonical Read-only AGY session with /proc-lineage HMAC session binding."""
+    resolved = target_path.expanduser().resolve(strict=True)
+    if not resolved.is_dir():
+        raise SessionError("INVALID_PATH", f"target path must be a directory: {resolved}")
+    if client != "agy":
+        raise SessionError(
+            "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH",
+            f"client {client!r} canonical-readonly launch is not wired in agent-session yet",
+            extra={"client": client, "status": "pending_acceptance"},
+        )
+    _validate_canonical_client_args(client_args)
+    _validate_research_agy_args(client_args)
+
+    resolved_outbox: Path | None = None
+    if outbox_dir is not None:
+        try:
+            resolved_outbox = _validate_outbox_safe_for_canonical(
+                outbox_dir,
+                resolved,
+                (config.storage.state_root,),
+            )
+        except (OSError, ValueError, WorkspaceError) as exc:
+            reason = exc.reason if isinstance(exc, WorkspaceError) else str(exc)
+            raise SessionError("OUTBOX_UNSAFE", f"unsafe canonical-readonly outbox_dir: {reason}") from exc
+
+    # Mandatory fail-closed AGY hook, protocol, binary identity, and client version preflight.
+    preflight = verify_agy_research_preflight(
+        config,
+        work_dir=resolved_outbox,
+        readonly_dir=resolved_outbox,
+    )
+    agy_realpath = config.expected_exe_realpath or preflight["agy_realpath"]
+
+    sid = session_id or f"crs-agy-{secrets.token_hex(8)}"
+    try:
+        ensure_authority_key(config.storage.state_root)
+        settings_path = session_settings_path_for_id(
+            config.storage.state_root, sid, prefix=CANONICAL_SETTINGS_PREFIX
+        )
+    except WorkspaceError as exc:
+        raise SessionError(exc.code, exc.reason, exit_code=exc.exit_code) from exc
+
+    sessions_lock = config.storage.state_root / "sessions" / "sessions.lock"
+    session_file_path = config.storage.state_root / "sessions" / f"{sid}.json"
+    with _file_lock(sessions_lock):
+        if session_file_path.exists() and not session_file_path.is_symlink():
+            try:
+                existing_sess = _read_json_safe(session_file_path)
+            except WorkspaceError:
+                existing_sess = {}
+            if is_process_identity_alive(
+                {
+                    "pid": existing_sess.get("pid"),
+                    "boot_id": existing_sess.get("boot_id"),
+                    "start_ticks": existing_sess.get("start_ticks"),
+                }
+            ):
+                raise SessionError(
+                    "SESSION_ACTIVE_CONFLICT",
+                    f"session_id {sid!r} is already bound to live PID {existing_sess.get('pid')}",
+                )
+
+    model_proxy: EphemeralModelConnectProxy | None = None
+    proc: subprocess.Popen[bytes] | None = None
+    bound_proc_ident: dict[str, Any] | None = None
+    wrote_settings = False
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if in_main_thread else None
+    prev_sigint = signal.getsignal(signal.SIGINT) if in_main_thread else None
+
+    def _has_live_session_record() -> dict[str, Any] | None:
+        if not (session_file_path.exists() and not session_file_path.is_symlink()):
+            return None
+        try:
+            existing = _read_json_safe(session_file_path)
+        except WorkspaceError:
+            return None
+        if is_process_identity_alive(
+            {
+                "pid": existing.get("pid"),
+                "boot_id": existing.get("boot_id"),
+                "start_ticks": existing.get("start_ticks"),
+            }
+        ):
+            return existing
+        return None
+
+    try:
+        with _file_lock(sessions_lock):
+            live_existing = _has_live_session_record()
+            if live_existing is not None:
+                raise SessionError(
+                    "SESSION_ACTIVE_CONFLICT",
+                    f"session_id {sid!r} is already bound to live PID {live_existing.get('pid')}",
+                )
+            _write_locked_settings_file(settings_path)
+            wrote_settings = True
+        model_proxy = EphemeralModelConnectProxy(upstream_proxy=config.upstream_model_proxy)
+        model_proxy.start()
+        proxy_url = model_proxy.proxy_url
+
+        child_env = dict(os.environ)
+        for drop_key in (
+            "AGY_BIN",
+            "GEMINI_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_DATA_HOME",
+            "CONTROLLER_WRITER_MODE",
+            "CONTROLLER_WRITER_CONTEXT",
+            "AGENT_SESSION_MODE",
+            "RESEARCH_WORKSPACE_ID",
+            "RESEARCH_WS_STATE_DIR",
+            "RESEARCH_WS_DATA_DIR",
+            "RESEARCH_WS_BWRAP_BIN",
+        ):
+            child_env.pop(drop_key, None)
+        child_env.update(
+            {
+                "HOME": str(Path.home()),
+                "HTTP_PROXY": proxy_url,
+                "HTTPS_PROXY": proxy_url,
+                "ALL_PROXY": proxy_url,
+                "http_proxy": proxy_url,
+                "https_proxy": proxy_url,
+                "all_proxy": proxy_url,
+                "NO_PROXY": "localhost,127.0.0.1,::1",
+                "no_proxy": "localhost,127.0.0.1,::1",
+            }
+        )
+
+        agy_argv = [
+            str(config.agy_bin),
+            "--settings",
+            str(settings_path),
+        ]
+        if resolved_outbox is not None:
+            agy_argv.extend(["--add-dir", str(resolved_outbox)])
+        agy_argv.extend(client_args)
+
+        ready_r, ready_w = os.pipe()
+        go_r, go_w = os.pipe()
+        os.set_inheritable(ready_r, False)
+        os.set_inheritable(ready_w, True)
+        os.set_inheritable(go_r, True)
+        os.set_inheritable(go_w, False)
+        trampoline = (
+            "import ctypes, json, os, signal, sys\n"
+            "ready_w = int(sys.argv[1])\n"
+            "go_r = int(sys.argv[2])\n"
+            "expected_ppid = int(sys.argv[3])\n"
+            "argv = json.loads(sys.argv[4])\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:\n"
+            "    raise SystemExit(124)\n"
+            "if os.getppid() != expected_ppid:\n"
+            "    raise SystemExit(125)\n"
+            "os.write(ready_w, b'R')\n"
+            "os.close(ready_w)\n"
+            "token = os.read(go_r, 1)\n"
+            "os.close(go_r)\n"
+            "if token != b'G':\n"
+            "    raise SystemExit(125)\n"
+            "os.execv(argv[0], argv)\n"
+        )
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    trampoline,
+                    str(ready_w),
+                    str(go_r),
+                    str(os.getpid()),
+                    json.dumps(agy_argv),
+                ],
+                cwd=str(resolved),
+                env=child_env,
+                pass_fds=(ready_w, go_r),
+                start_new_session=True,
+            )
+        finally:
+            with suppress(OSError):
+                os.close(ready_w)
+            with suppress(OSError):
+                os.close(go_r)
+
+        try:
+            ready_tok = os.read(ready_r, 1)
+            if ready_tok != b"R":
+                raise SessionError("SESSION_BIND_FAILED", "child trampoline failed before PR_SET_PDEATHSIG ready")
+            proc_ident = process_identity_for_pid(proc.pid)
+            if proc_ident is None:
+                raise SessionError("SESSION_BIND_FAILED", "failed reading child /proc identity")
+            with _file_lock(sessions_lock):
+                live_race = _has_live_session_record()
+                if live_race is not None:
+                    raise SessionError(
+                        "SESSION_ACTIVE_CONFLICT",
+                        f"session_id {sid!r} is already bound to live PID {live_race.get('pid')}",
+                    )
+                write_session_record(
+                    config.storage,
+                    {
+                        "session_id": sid,
+                        "session_mode": "canonical-readonly",
+                        "task_id": task_id,
+                        "client_id": "agy",
+                        "pid": proc_ident["pid"],
+                        "boot_id": proc_ident["boot_id"],
+                        "start_ticks": proc_ident["start_ticks"],
+                        "exe_realpath": agy_realpath,
+                        "canonical_root": str(resolved),
+                        "outbox_dir": str(resolved_outbox) if resolved_outbox is not None else None,
+                        "settings_path": str(settings_path),
+                        "hook_fingerprint": preflight["hook_fingerprint"],
+                        "hook_exe_realpath": preflight["hook_exe_realpath"],
+                    },
+                )
+                bound_proc_ident = proc_ident
+            os.write(go_w, b"G")
+        except Exception:
+            with suppress(OSError):
+                os.write(go_w, b"X")
+            _terminate_process_group_until_dead(proc)
+            raise
+        finally:
+            with suppress(OSError):
+                os.close(ready_r)
+            with suppress(OSError):
+                os.close(go_w)
+
+        def _forward_signal(signum: int, _frame: Any) -> None:
+            if proc is not None and proc.poll() is None:
+                with suppress(OSError):
+                    os.killpg(proc.pid, signum)
+
+        if in_main_thread:
+            signal.signal(signal.SIGTERM, _forward_signal)
+            signal.signal(signal.SIGINT, _forward_signal)
+        return proc.wait()
+    finally:
+        if in_main_thread:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+        if proc is not None and proc.poll() is None:
+            _terminate_process_group_until_dead(proc)
+        with _file_lock(sessions_lock):
+            if bound_proc_ident is not None:
+                should_remove = False
+                if session_file_path.exists() and not session_file_path.is_symlink():
+                    try:
+                        cur_rec = _read_json_safe(session_file_path)
+                        should_remove = (
+                            cur_rec.get("pid") == bound_proc_ident["pid"]
+                            and cur_rec.get("boot_id") == bound_proc_ident["boot_id"]
+                            and cur_rec.get("start_ticks") == bound_proc_ident["start_ticks"]
+                        )
+                    except WorkspaceError:
+                        should_remove = False
+                if should_remove:
+                    remove_session_record(config.storage, sid)
+            elif wrote_settings and _has_live_session_record() is None:
+                with suppress(OSError):
+                    if settings_path.exists() and not settings_path.is_symlink():
+                        os.chmod(settings_path, 0o600)
+                        settings_path.unlink(missing_ok=True)
+        if model_proxy is not None:
+            model_proxy.stop()
+
+
+def launch_admitted_task(
+    *,
+    task_id: str,
+    client_args: list[str] | None = None,
+    deliver_source: str | None = None,
+    deliver_destination: str | None = None,
+    dry_run_delivery: bool = False,
+    session_config: SessionLaunchConfig | None = None,
+    gov_config: delivery.GovernanceConfig | None = None,
+) -> tuple[int, dict[str, Any] | None]:
+    """Launch an HMAC-verified admitted task in its fixed mode, with optional host-side post-session delivery."""
+    scfg = session_config if session_config is not None else SessionLaunchConfig()
+    gcfg = gov_config if gov_config is not None else delivery.GovernanceConfig(storage=scfg.storage)
+    _ensure_not_upgrading_from_research(scfg)
+
+    task = delivery.load_and_verify_task(gcfg, task_id)
+    if task.get("state") == "HANDED_OFF":
+        raise SessionError(
+            "TASK_HANDED_OFF",
+            f"task {task_id!r} was handed off to {task.get('handed_off_to_task_id')!r} and cannot be launched",
+        )
+    mode = str(task["task_mode"])
+    client = str(task["client_id"])
+    sid = str(task["session_id"])
+    extra_args = list(client_args or [])
+    if extra_args[:1] == ["--"]:
+        extra_args = extra_args[1:]
+
+    if mode == "research-workspace":
+        ws_scope = task.get("research_workspace_scope") or {}
+        wid = ws_scope.get("workspace_id")
+        if not isinstance(wid, str) or not wid:
+            raise SessionError("TASK_AUTH_INVALID", f"task {task_id!r} missing workspace_id")
+        rc = _launch_research_workspace(
+            client=client,
+            workspace_id=wid,
+            session_id=sid,
+            client_args=extra_args,
+            config=scfg,
+        )
+    elif mode == "canonical-readonly":
+        repo_raw = (task.get("repository_scope") or {}).get("repo_path")
+        if not isinstance(repo_raw, str) or not repo_raw:
+            raise SessionError("TASK_AUTH_INVALID", f"task {task_id!r} missing repository_scope.repo_path")
+        outbox_raw = (task.get("write_scope") or {}).get("outbox_dir")
+        outbox_path = Path(outbox_raw) if isinstance(outbox_raw, str) and outbox_raw else None
+        rc = _launch_governed_canonical_readonly(
+            client=client,
+            target_path=Path(repo_raw),
+            outbox_dir=outbox_path,
+            task_id=task_id,
+            session_id=sid,
+            client_args=extra_args,
+            config=scfg,
+        )
+    elif mode == "managed-worktree":
+        wt_raw = (task.get("repository_scope") or {}).get("worktree_path")
+        if not isinstance(wt_raw, str) or not wt_raw:
+            raise SessionError("TASK_AUTH_INVALID", f"task {task_id!r} missing repository_scope.worktree_path")
+        rc = _launch_managed_worktree(
+            client=client,
+            target_path=Path(wt_raw),
+            session_id=sid,
+            run_id=None,
+            client_args=extra_args,
+            config=scfg,
+        )
+    else:
+        raise SessionError("INVALID_MODE", f"unsupported admitted task mode: {mode!r}")
+
+    delivery_result: dict[str, Any] | None = None
+    if rc == 0 and deliver_source:
+        sub = delivery.submit_task_artifact(
+            gcfg,
+            task_id=task_id,
+            source=deliver_source,
+            destination=deliver_destination,
+        )
+        did = str(sub["delivery"]["delivery_id"])
+        delivery_result = delivery.execute_delivery(
+            gcfg,
+            delivery_id=did,
+            dry_run=dry_run_delivery,
+        )
+    return rc, delivery_result
+
+
 def run_session(
     *,
     mode: str,
@@ -913,6 +1302,7 @@ def run_session(
     workspace_id: str | None = None,
     session_id: str | None = None,
     run_id: str | None = None,
+    outbox_dir: Path | None = None,
     client_args: list[str] | None = None,
     config: SessionLaunchConfig | None = None,
 ) -> int:
@@ -924,6 +1314,16 @@ def run_session(
         extra_args = extra_args[1:]
 
     if mode == "canonical-readonly":
+        if outbox_dir is not None:
+            return _launch_governed_canonical_readonly(
+                client=client,
+                target_path=path or Path.cwd(),
+                outbox_dir=outbox_dir,
+                task_id=None,
+                session_id=session_id,
+                client_args=extra_args,
+                config=cfg,
+            )
         return _launch_canonical_readonly(
             client=client,
             target_path=path or Path.cwd(),
@@ -950,6 +1350,149 @@ def run_session(
     raise SessionError("INVALID_MODE", f"unsupported mode: {mode!r}")
 
 
+_SUBCOMMAND_VERBS = frozenset({"readiness", "admit", "launch", "task", "grant", "deliver", "clients"})
+
+
+def _add_admission_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--client", default="agy")
+    p.add_argument("--mode", choices=SESSION_MODES, default=None)
+    p.add_argument("--needs-repo-write", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--needs-compute", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--needs-public-data", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--needs-repo-read", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--needs-report-output", action="store_true", default=False)
+    p.add_argument("--repo", type=Path, default=None)
+    p.add_argument("--repo-ref", default="HEAD")
+    p.add_argument("--repo-subpath", default="")
+    p.add_argument("--path", type=Path, default=None)
+    p.add_argument("--workspace-id", default=None)
+    p.add_argument("--network-profile", choices=("offline", "public-data"), default="offline")
+    p.add_argument("--allow-domain", action="append", default=[])
+    p.add_argument("--delivery-required", action="store_true", default=False)
+    p.add_argument("--drive-grant-id", default=None)
+    p.add_argument("--drive-grant-prefix", default=None)
+    p.add_argument("--drive-folder-id", default=None)
+    p.add_argument("--destination", default=None)
+    p.add_argument("--memory-bytes", type=int, default=2 * 1024**3)
+
+
+def build_subcommand_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agent-session", allow_abbrev=False)
+    parser.add_argument("--version", action="version", version=f"agent-session {TOOL_VERSION}")
+    sub = parser.add_subparsers(dest="verb", required=True)
+
+    p_ready = sub.add_parser("readiness", help="read-only end-to-end admission & delivery readiness check")
+    _add_admission_flags(p_ready)
+    p_ready.add_argument("--skip-live-drive", action="store_true", default=False)
+
+    p_admit = sub.add_parser("admit", help="unified task admission, workspace/outbox setup, and signed task envelope")
+    p_admit.add_argument("--task-id", default=None)
+    p_admit.add_argument("--session-id", default=None)
+    p_admit.add_argument("--repo-alias", default="repo")
+    p_admit.add_argument("--readonly-file", action="append", default=[])
+    p_admit.add_argument("--readonly-dir", action="append", default=[])
+    p_admit.add_argument("--require-delivery-ready", action="store_true", default=False)
+    p_admit.add_argument("--note", default="")
+    _add_admission_flags(p_admit)
+
+    p_launch = sub.add_parser("launch", help="launch a verified admitted task in its immutable mode")
+    p_launch.add_argument("--task-id", required=True)
+    p_launch.add_argument("--deliver-source", default=None)
+    p_launch.add_argument("--deliver-destination", default=None)
+    p_launch.add_argument("--dry-run-delivery", action="store_true", default=False)
+    p_launch.add_argument("client_args", nargs=argparse.REMAINDER)
+
+    p_task = sub.add_parser("task", help="inspect, list, or formally hand off admitted tasks")
+    task_sub = p_task.add_subparsers(dest="task_action", required=True)
+    p_ti = task_sub.add_parser("inspect")
+    p_ti.add_argument("--task-id", required=True)
+    task_sub.add_parser("list")
+    p_th = task_sub.add_parser("handoff")
+    p_th.add_argument("--from-task-id", default=None)
+    p_th.add_argument("--from-session-id", default=None)
+    p_th.add_argument("--new-task-id", default=None)
+    p_th.add_argument("--to-mode", required=True, choices=SESSION_MODES)
+    p_th.add_argument("--client", default="agy")
+    p_th.add_argument("--repo", type=Path, default=None)
+    p_th.add_argument("--repo-ref", default="HEAD")
+    p_th.add_argument("--repo-subpath", default="")
+    p_th.add_argument("--path", type=Path, default=None)
+    p_th.add_argument("--workspace-id", default=None)
+    p_th.add_argument("--readonly-file", action="append", default=[])
+    p_th.add_argument("--readonly-dir", action="append", default=[])
+    p_th.add_argument("--network-profile", choices=("offline", "public-data"), default="offline")
+    p_th.add_argument("--allow-domain", action="append", default=[])
+    p_th.add_argument("--delivery-required", action="store_true", default=False)
+    p_th.add_argument("--drive-grant-id", default=None)
+    p_th.add_argument("--drive-grant-prefix", default=None)
+    p_th.add_argument("--drive-folder-id", default=None)
+    p_th.add_argument("--destination", default=None)
+    p_th.add_argument("--note", default="")
+
+    p_grant = sub.add_parser("grant", help="manage reusable scoped Google Drive target grants")
+    grant_sub = p_grant.add_subparsers(dest="grant_action", required=True)
+    p_gr = grant_sub.add_parser("register")
+    p_gr.add_argument("--grant-id", required=True)
+    p_gr.add_argument("--prefix", required=True)
+    p_gr.add_argument("--folder-id", required=True)
+    p_gr.add_argument("--allow-mode", action="append", choices=delivery.DELIVERY_SOURCE_MODES, default=None)
+    p_gr.add_argument("--max-file-bytes", type=int, default=50 * 1024 * 1024)
+    p_gr.add_argument("--max-total-bytes", type=int, default=200 * 1024 * 1024)
+    p_gr.add_argument("--note", default="")
+    grant_sub.add_parser("list")
+    p_gi = grant_sub.add_parser("inspect")
+    p_gi.add_argument("--grant-id", required=True)
+    p_gv = grant_sub.add_parser("revoke")
+    p_gv.add_argument("--grant-id", required=True)
+    p_gv.add_argument("--reason", default="")
+
+    p_dlv = sub.add_parser("deliver", help="host-trusted unified artifact delivery & legacy recovery")
+    dlv_sub = p_dlv.add_subparsers(dest="deliver_action", required=True)
+    p_ds = dlv_sub.add_parser("submit")
+    p_ds.add_argument("--task-id", required=True)
+    p_ds.add_argument("--source", required=True)
+    p_ds.add_argument("--source-root", choices=("auto", "worktree", "outbox"), default="auto")
+    p_ds.add_argument("--destination", default=None)
+    p_ds.add_argument("--drive-grant-id", default=None)
+    p_ds.add_argument("--drive-grant-prefix", default=None)
+    p_ds.add_argument("--drive-folder-id", default=None)
+    p_ds.add_argument("--delivery-id", default=None)
+    p_ds.add_argument("--note", default="")
+
+    p_da = dlv_sub.add_parser("adopt")
+    p_da.add_argument("--source-file", type=Path, required=True)
+    p_da.add_argument("--expected-bytes", type=int, required=True)
+    p_da.add_argument("--expected-sha256", required=True)
+    p_da.add_argument("--expected-md5", default=None)
+    p_da.add_argument("--origin-task-id", required=True)
+    p_da.add_argument("--origin-session-id", required=True)
+    p_da.add_argument("--origin-client-id", default="agy")
+    p_da.add_argument("--origin-mode", default="legacy-canonical-readonly")
+    p_da.add_argument("--origin-source", default="")
+    p_da.add_argument("--drive-grant-id", default=None)
+    p_da.add_argument("--drive-grant-prefix", default=None)
+    p_da.add_argument("--drive-folder-id", default=None)
+    p_da.add_argument("--destination", default=None)
+    p_da.add_argument("--delivery-id", default=None)
+    p_da.add_argument("--note", default="")
+
+    p_de = dlv_sub.add_parser("execute")
+    p_de.add_argument("--delivery-id", required=True)
+    p_de.add_argument("--dry-run", action="store_true", default=False)
+    p_de.add_argument("--allow-deleted-source", action="store_true", default=False)
+
+    p_dr = dlv_sub.add_parser("recover")
+    p_dr.add_argument("--delivery-id", required=True)
+
+    p_di = dlv_sub.add_parser("inspect")
+    p_di.add_argument("--delivery-id", required=True)
+
+    dlv_sub.add_parser("list")
+
+    sub.add_parser("clients", help="print authoritative cross-client compatibility matrix")
+    return parser
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-session", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"agent-session {TOOL_VERSION}")
@@ -959,13 +1502,248 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workspace-id", default=None)
     parser.add_argument("--session-id", default=None)
     parser.add_argument("--run-id", default=None)
+    parser.add_argument("--outbox-dir", type=Path, default=None)
     parser.add_argument("client_args", nargs=argparse.REMAINDER)
     return parser
 
 
-def main(argv: list[str] | None = None, *, _config: SessionLaunchConfig | None = None) -> int:
+def _dispatch_subcommand(
+    raw_argv: list[str],
+    *,
+    session_config: SessionLaunchConfig | None = None,
+    gov_config: delivery.GovernanceConfig | None = None,
+) -> int:
+    parser = build_subcommand_parser()
+    args = parser.parse_args(raw_argv)
+    scfg = session_config if session_config is not None else SessionLaunchConfig()
+    gcfg = gov_config if gov_config is not None else delivery.GovernanceConfig(storage=scfg.storage)
+
+    try:
+        if args.verb == "clients":
+            print(
+                json.dumps(
+                    {"ok": True, "command": "clients", "clients": delivery.client_compatibility_matrix()},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0
+
+        if args.verb == "readiness":
+            res = delivery.evaluate_readiness(
+                gcfg,
+                client_id=args.client,
+                mode=args.mode,
+                needs_repo_write=args.needs_repo_write,
+                needs_compute=args.needs_compute,
+                needs_public_data=args.needs_public_data,
+                needs_repo_read=args.needs_repo_read,
+                needs_report_output=args.needs_report_output,
+                repo_path=args.repo,
+                repo_ref=args.repo_ref,
+                repo_subpath=args.repo_subpath,
+                worktree_path=args.path,
+                workspace_id=args.workspace_id,
+                network_profile=args.network_profile,
+                allow_domains=args.allow_domain,
+                delivery_required=args.delivery_required,
+                drive_grant_id=args.drive_grant_id,
+                drive_grant_prefix=args.drive_grant_prefix,
+                drive_folder_id=args.drive_folder_id,
+                destination=args.destination,
+                memory_bytes=args.memory_bytes,
+                check_live_drive=not args.skip_live_drive,
+            )
+            print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+            return 0 if res["ok"] else 2
+
+        if args.verb == "admit":
+            res = delivery.admit_task(
+                gcfg,
+                task_id=args.task_id,
+                client_id=args.client,
+                session_id=args.session_id,
+                mode=args.mode,
+                needs_repo_write=args.needs_repo_write,
+                needs_compute=args.needs_compute,
+                needs_public_data=args.needs_public_data,
+                needs_repo_read=args.needs_repo_read,
+                needs_report_output=args.needs_report_output,
+                repo_path=args.repo,
+                repo_ref=args.repo_ref,
+                repo_subpath=args.repo_subpath,
+                repo_alias=args.repo_alias,
+                worktree_path=args.path,
+                workspace_id=args.workspace_id,
+                readonly_files=args.readonly_file,
+                readonly_dirs=args.readonly_dir,
+                network_profile=args.network_profile,
+                allow_domains=args.allow_domain,
+                delivery_required=args.delivery_required,
+                drive_grant_id=args.drive_grant_id,
+                drive_grant_prefix=args.drive_grant_prefix,
+                drive_folder_id=args.drive_folder_id,
+                destination=args.destination,
+                require_delivery_ready=args.require_delivery_ready,
+                memory_bytes=args.memory_bytes,
+                note=args.note,
+            )
+            print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if args.verb == "launch":
+            rc, dlv_res = launch_admitted_task(
+                task_id=args.task_id,
+                client_args=list(args.client_args),
+                deliver_source=args.deliver_source,
+                deliver_destination=args.deliver_destination,
+                dry_run_delivery=args.dry_run_delivery,
+                session_config=scfg,
+                gov_config=gcfg,
+            )
+            if dlv_res is not None:
+                print(json.dumps(dlv_res, ensure_ascii=False, sort_keys=True))
+            return rc
+
+        if args.verb == "task":
+            if args.task_action == "inspect":
+                res = delivery.inspect_task(gcfg, args.task_id)
+            elif args.task_action == "list":
+                res = delivery.list_tasks(gcfg)
+            elif args.task_action == "handoff":
+                res = delivery.handoff_task(
+                    gcfg,
+                    from_task_id=args.from_task_id,
+                    from_session_id=args.from_session_id,
+                    new_task_id=args.new_task_id,
+                    to_mode=args.to_mode,
+                    client_id=args.client,
+                    repo_path=args.repo,
+                    repo_ref=args.repo_ref,
+                    repo_subpath=args.repo_subpath,
+                    worktree_path=args.path,
+                    workspace_id=args.workspace_id,
+                    readonly_files=args.readonly_file,
+                    readonly_dirs=args.readonly_dir,
+                    network_profile=args.network_profile,
+                    allow_domains=args.allow_domain,
+                    delivery_required=args.delivery_required,
+                    drive_grant_id=args.drive_grant_id,
+                    drive_grant_prefix=args.drive_grant_prefix,
+                    drive_folder_id=args.drive_folder_id,
+                    destination=args.destination,
+                    note=args.note,
+                )
+            else:
+                raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown task action: {args.task_action!r}")
+            print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if args.verb == "grant":
+            if args.grant_action == "register":
+                res = delivery.register_drive_grant(
+                    gcfg,
+                    grant_id=args.grant_id,
+                    prefix=args.prefix,
+                    folder_id=args.folder_id,
+                    allowed_modes=args.allow_mode,
+                    max_file_bytes=args.max_file_bytes,
+                    max_total_bytes=args.max_total_bytes,
+                    note=args.note,
+                )
+            elif args.grant_action == "list":
+                res = delivery.list_drive_grants(gcfg)
+            elif args.grant_action == "inspect":
+                res = {
+                    "ok": True,
+                    "command": "grant.inspect",
+                    "grant": delivery.load_and_verify_drive_grant(
+                        gcfg, args.grant_id, require_active=False
+                    ),
+                }
+            elif args.grant_action == "revoke":
+                res = delivery.revoke_drive_grant(gcfg, args.grant_id, reason=args.reason)
+            else:
+                raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown grant action: {args.grant_action!r}")
+            print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if args.verb == "deliver":
+            if args.deliver_action == "submit":
+                res = delivery.submit_task_artifact(
+                    gcfg,
+                    task_id=args.task_id,
+                    source=args.source,
+                    source_root_kind=args.source_root,
+                    destination=args.destination,
+                    drive_grant_id=args.drive_grant_id,
+                    drive_grant_prefix=args.drive_grant_prefix,
+                    drive_folder_id=args.drive_folder_id,
+                    delivery_id=args.delivery_id,
+                    note=args.note,
+                )
+            elif args.deliver_action == "adopt":
+                res = delivery.adopt_legacy_artifact(
+                    gcfg,
+                    source_file=args.source_file,
+                    expected_bytes=args.expected_bytes,
+                    expected_sha256=args.expected_sha256,
+                    expected_md5=args.expected_md5,
+                    origin_task_id=args.origin_task_id,
+                    origin_session_id=args.origin_session_id,
+                    origin_client_id=args.origin_client_id,
+                    origin_mode=args.origin_mode,
+                    origin_source=args.origin_source,
+                    drive_grant_id=args.drive_grant_id,
+                    drive_grant_prefix=args.drive_grant_prefix,
+                    drive_folder_id=args.drive_folder_id,
+                    destination=args.destination,
+                    delivery_id=args.delivery_id,
+                    note=args.note,
+                )
+            elif args.deliver_action == "execute":
+                res = delivery.execute_delivery(
+                    gcfg,
+                    delivery_id=args.delivery_id,
+                    dry_run=args.dry_run,
+                    allow_missing_source=args.allow_deleted_source,
+                )
+            elif args.deliver_action == "recover":
+                res = delivery.recover_delivery(gcfg, args.delivery_id)
+            elif args.deliver_action == "inspect":
+                res = delivery.inspect_delivery(gcfg, args.delivery_id)
+            elif args.deliver_action == "list":
+                res = delivery.list_deliveries(gcfg)
+            else:
+                raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown deliver action: {args.deliver_action!r}")
+            print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown verb: {args.verb!r}")
+    except delivery.GovernanceError as exc:
+        print(json.dumps(exc.to_payload(), ensure_ascii=False, sort_keys=True), file=sys.stderr)
+        return exc.exit_code
+    except WorkspaceError as exc:
+        err_payload = {"ok": False, "code": exc.code, "reason": exc.reason}
+        print(json.dumps(err_payload, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+        return exc.exit_code
+    except SessionError as exc:
+        err_payload = {"ok": False, "code": exc.code, "reason": exc.reason, **exc.extra}
+        print(json.dumps(err_payload, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+        return exc.exit_code
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    _config: SessionLaunchConfig | None = None,
+    _gov_config: delivery.GovernanceConfig | None = None,
+) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in _SUBCOMMAND_VERBS:
+        return _dispatch_subcommand(raw_argv, session_config=_config, gov_config=_gov_config)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     try:
         return run_session(
             mode=args.mode,
@@ -974,6 +1752,7 @@ def main(argv: list[str] | None = None, *, _config: SessionLaunchConfig | None =
             workspace_id=args.workspace_id,
             session_id=args.session_id,
             run_id=args.run_id,
+            outbox_dir=args.outbox_dir,
             client_args=list(args.client_args),
             config=_config,
         )
@@ -995,6 +1774,8 @@ __all__ = [
     "SessionError",
     "SessionLaunchConfig",
     "build_parser",
+    "build_subcommand_parser",
+    "launch_admitted_task",
     "main",
     "run_session",
     "verify_agy_research_preflight",

@@ -661,10 +661,52 @@ def research_workspace_state(
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             errors.append(f"AGY hooks.json inspection failed: {exc}")
 
+    gov_root = home_dir / ".local" / "state" / "agent-toolchain" / "governance" / "v1"
+    gov_present = gov_root.exists() or gov_root.is_symlink()
+    gov_info: dict[str, Any] = {
+        "path": str(gov_root),
+        "present": gov_present,
+        "mode_ok": None,
+        "authority_key_ok": None,
+    }
+    if gov_present:
+        try:
+            gst = gov_root.lstat()
+        except OSError as exc:
+            errors.append(f"Governance state root unreadable: {exc}")
+            gov_info["mode_ok"] = False
+        else:
+            gmode_ok = (
+                not stat.S_ISLNK(gst.st_mode)
+                and stat.S_ISDIR(gst.st_mode)
+                and gst.st_uid == os.getuid()
+                and stat.S_IMODE(gst.st_mode) == 0o700
+            )
+            gov_info["mode_ok"] = gmode_ok
+            if not gmode_ok:
+                errors.append(f"Governance state root must be a UID-owned 0700 directory: {gov_root}")
+            gkey = gov_root / ".authority.key"
+            if gkey.exists() or gkey.is_symlink():
+                try:
+                    gkst = gkey.lstat()
+                    gkey_ok = (
+                        not stat.S_ISLNK(gkst.st_mode)
+                        and stat.S_ISREG(gkst.st_mode)
+                        and gkst.st_uid == os.getuid()
+                        and stat.S_IMODE(gkst.st_mode) == 0o600
+                        and gkst.st_size == 32
+                    )
+                except OSError:
+                    gkey_ok = False
+                gov_info["authority_key_ok"] = gkey_ok
+                if not gkey_ok:
+                    errors.append(f"Governance authority key permissions/size invalid: {gkey}")
+
     return {
         "status": "FAIL" if errors else "PASS",
         "bwrap": bwrap_info,
         "state_dir": state_info,
+        "governance_dir": gov_info,
         "qoder_cn": qcn_info,
         "agy_hook": agy_hook_info,
         "warnings": warnings,
@@ -773,6 +815,15 @@ def summary(result: dict[str, Any]) -> dict[str, Any]:
         rw = result["research_workspace"]
         out["research_workspace"] = {
             k: rw.get(k)
-            for k in ("status", "bwrap", "state_dir", "qoder_cn", "agy_hook", "warnings", "errors")
+            for k in (
+                "status",
+                "bwrap",
+                "state_dir",
+                "governance_dir",
+                "qoder_cn",
+                "agy_hook",
+                "warnings",
+                "errors",
+            )
         }
     return out

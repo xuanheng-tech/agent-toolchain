@@ -4,6 +4,15 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.3.0 - 2026-11-28
+
+- Added: unified task admission, reusable scoped Drive target grants, cross-mode controlled artifact delivery, and legacy-session artifact recovery module (`src/agent_toolchain/artifact_delivery.py`) implementing `drive-grant/v1`, `task-admission/v1`, and `artifact-delivery/v1` backed by host-only `0700`/`0600` HMAC authority and hash-chained signed audit logs under `~/.local/state/agent-toolchain/governance/v1/`.
+- Added: structured subcommands on `agent-session` (`readiness`, `admit`, `launch`, `task {inspect,list,handoff}`, `grant {register,list,inspect,revoke}`, `deliver {submit,adopt,execute,recover,inspect,list}`, `clients`) while preserving 100% backward compatibility with `agent-session --mode ...`.
+- Added: end-to-end startup readiness evaluation explicitly separating `research_execution_readiness` from `artifact_delivery_readiness` (supporting explicit `DEGRADED_DEFERRED` delivery with durable pending delivery obligation), deterministic fail-closed mode selection (`ADMISSION_MODE_AMBIGUOUS` / `MODE_CAPABILITY_MISMATCH`), zero writer-slot consumption for `research-workspace` and `canonical-readonly` even when `writer_slots_remaining=0`, and formal lifecycle mode handoff (`task handoff`) forbidding live-session privilege upgrades.
+- Added: guarded `canonical-readonly` session enforcement in `research_guard.py` and `agent_session.py` (`crs-settings-<sid>.json` + `/proc`-lineage HMAC binding + `0400` `--settings` + Model-Only CONNECT proxy + admitted host outbox directory) enabling read-only repo investigations to hand off deliverables strictly inside their admitted outbox without relaxing canonical guard or granting arbitrary host shell / `rclone` access.
+- Added: idempotent lost-receipt recovery in both `artifact_delivery.execute_delivery` and `research_workspace.deliver_from_workspace` (reconciling an already-attempted interrupted delivery when remote Size + MD5 match exactly, while continuing to hard-refuse fresh or mismatched overwrites with `DRIVE_OVERWRITE_REFUSED`), plus post-adoption source replacement detection (`ARTIFACT_SOURCE_REPLACED`) and extended sensitive/credential/Holdout/protected-account scanning.
+- Changed: extended `workflow_health.py` read-only `doctor` diagnostics with `governance_dir` permission and authority-key checks.
+
 ## 1.2.1 - 2026-11-28
 
 - Fixed: hardened `agent-session` `_launch_research_workspace()` with mandatory fail-closed preflight (`verify_agy_research_preflight`) checking AGY SemVer compatibility, `~/.gemini/config/hooks.json` `research-workspace-guard` registration/enabled state/broad matcher, deployed guard executable identity, live `guard-hook --protocol-check`, and absence of `.agents`/`.gemini`/`.git` customization directories before launching AGY.
