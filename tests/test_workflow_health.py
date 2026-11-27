@@ -566,5 +566,59 @@ class WorkflowHealthTests(unittest.TestCase):
             sync.upgrade(fixture.sources, "snapshot-runner", bin_dir=fixture.bin_dir)
         installer.assert_not_called()
 
+    def test_research_workspace_health_diagnostics(self) -> None:
+        # 1. No workspaces created yet + missing bwrap -> PASS with warning (never fails healthy install).
+        no_ws = health.research_workspace_state(
+            home_dir=self.root,
+            bwrap_bin=self.root / "missing-bwrap",
+        )
+        self.assertEqual(no_ws["status"], "PASS")
+        self.assertFalse(no_ws["state_dir"]["present"])
+        self.assertEqual(no_ws["errors"], [])
+        self.assertTrue(any("bwrap" in w for w in no_ws["warnings"]))
+
+        # 2. Existing state dir with proper 0700 + 0600 key and host /usr/bin/bwrap -> PASS cleanly.
+        state_root = self.root / ".local/state/agent-toolchain/research-workspaces/v1"
+        state_root.mkdir(mode=0o700, parents=True)
+        os.chmod(state_root, 0o700)
+        key_file = state_root / ".authority.key"
+        key_file.write_bytes(b"k" * 32)
+        os.chmod(key_file, 0o600)
+        if Path("/usr/bin/bwrap").is_file():
+            healthy = health.research_workspace_state(home_dir=self.root)
+            self.assertEqual(healthy["status"], "PASS", healthy)
+            self.assertTrue(healthy["bwrap"]["executable"])
+            self.assertTrue(healthy["state_dir"]["mode_ok"])
+            self.assertTrue(healthy["state_dir"]["authority_key_ok"])
+
+        # 3. Loose state_root mode (0755) -> FAIL.
+        os.chmod(state_root, 0o755)
+        bad_mode = health.research_workspace_state(home_dir=self.root)
+        self.assertEqual(bad_mode["status"], "FAIL")
+        self.assertTrue(any("0700" in e for e in bad_mode["errors"]))
+        os.chmod(state_root, 0o700)
+
+        # 4. QoderCN strictly 2 managed links -> PASS; extra link -> FAIL!
+        qcn_skills = self.root / ".qoder-cn/skills"
+        qcn_skills.mkdir(parents=True)
+        for name in sync.MANAGED_SKILL_NAMES:
+            sdir = self.agents / "skills" / name
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "SKILL.md").write_text(f"# {name}\n", encoding="utf-8")
+            (qcn_skills / name).symlink_to(sdir, target_is_directory=True)
+        if Path("/usr/bin/bwrap").is_file():
+            qcn_ok = health.research_workspace_state(home_dir=self.root)
+            self.assertEqual(qcn_ok["status"], "PASS", qcn_ok)
+            self.assertEqual(qcn_ok["qoder_cn"]["unexpected"], [])
+
+        extra_dir = self.agents / "skills/unauthorized-skill"
+        extra_dir.mkdir(parents=True, exist_ok=True)
+        (qcn_skills / "unauthorized-skill").symlink_to(extra_dir, target_is_directory=True)
+        qcn_bad = health.research_workspace_state(home_dir=self.root)
+        self.assertEqual(qcn_bad["status"], "FAIL")
+        self.assertEqual(qcn_bad["qoder_cn"]["unexpected"], ["unauthorized-skill"])
+        self.assertTrue(any("QoderCN" in e for e in qcn_bad["errors"]))
+
+
 if __name__ == "__main__":
     unittest.main()

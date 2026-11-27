@@ -50,4 +50,6 @@ jobs:
             "$venv/bin/tool-skill-sync" --version
             "$venv/bin/tool-temp-dir" --version
             "$venv/bin/wc-deliver" --version
+            "$venv/bin/research-workspace" --version
+            "$venv/bin/agent-session" --version
           done

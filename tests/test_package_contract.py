@@ -17,6 +17,8 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from agent_toolchain import TOOL_NAME, __version__, git_io, json_io
+from agent_toolchain import agent_session as session_tool
+from agent_toolchain import research_workspace as research_tool
 from agent_toolchain import tool_skill_sync as sync
 from agent_toolchain import tool_temp_dir as temp_tool
 from agent_toolchain import wc_deliver as deliver_tool
@@ -29,7 +31,7 @@ class PackageAndCliContractTests(unittest.TestCase):
         self.assertEqual(data["build-system"]["build-backend"], "uv_build")
         project = data["project"]
         self.assertEqual(project["name"], "coding-agent-toolchain")
-        self.assertEqual(project["version"], "1.1.0")
+        self.assertEqual(project["version"], "1.2.0")
         self.assertEqual(project["version"], __version__)
         self.assertEqual(TOOL_NAME, "agent-toolchain")
         self.assertEqual(project["requires-python"], ">=3.12,<3.15")
@@ -41,6 +43,8 @@ class PackageAndCliContractTests(unittest.TestCase):
                 "tool-skill-sync": "agent_toolchain.tool_skill_sync:main",
                 "tool-temp-dir": "agent_toolchain.tool_temp_dir:main",
                 "wc-deliver": "agent_toolchain.wc_deliver:main",
+                "research-workspace": "agent_toolchain.research_workspace:main",
+                "agent-session": "agent_toolchain.agent_session:main",
             },
         )
         self.assertEqual(
@@ -58,9 +62,14 @@ class PackageAndCliContractTests(unittest.TestCase):
             [p.name for p in py_files],
             [
                 "__init__.py",
+                "agent_session.py",
                 "errors.py",
                 "git_io.py",
                 "json_io.py",
+                "research_egress.py",
+                "research_egress_client.py",
+                "research_guard.py",
+                "research_workspace.py",
                 "tool_skill_sync.py",
                 "tool_temp_dir.py",
                 "wc_deliver.py",
@@ -89,7 +98,13 @@ class PackageAndCliContractTests(unittest.TestCase):
             "LC_ALL": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        for name in ("tool-skill-sync", "tool-temp-dir", "wc-deliver"):
+        for name in (
+            "tool-skill-sync",
+            "tool-temp-dir",
+            "wc-deliver",
+            "research-workspace",
+            "agent-session",
+        ):
             wrapper = ROOT / name
             self.assertTrue(wrapper.is_file(), f"missing wrapper {name}")
             self.assertTrue(os.access(wrapper, os.X_OK), f"{name} is not executable")
@@ -119,7 +134,7 @@ class PackageAndCliContractTests(unittest.TestCase):
 
         expected_versions = {
             "context-loader": "1.4.0",
-            "snapshot-runner": "2.7.1",
+            "snapshot-runner": "2.7.2",
             "git-finalizer": "2.0.2",
         }
         skill_hashes: set[str] = set()
@@ -204,6 +219,7 @@ class PackageAndCliContractTests(unittest.TestCase):
 
         self.assertEqual((ROOT / ".python-version").read_text(encoding="utf-8").strip(), "3.12")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## 1.2.0 - 2026-11-27", changelog)
         self.assertIn("## 1.1.0 - 2026-11-26", changelog)
         self.assertIn("## 1.0.1 - 2026-11-22", changelog)
         self.assertIn("## 1.0.0 - 2026-11-20", changelog)
@@ -241,10 +257,12 @@ class PackageAndCliContractTests(unittest.TestCase):
                 )
 
     def test_tool_temp_dir_module_version_matches_package_version(self) -> None:
-        self.assertEqual(temp_tool.TOOL_VERSION, "1.1.0")
-        self.assertEqual(deliver_tool.TOOL_VERSION, "1.1.0")
-        self.assertEqual(sync.VERSION, "1.1.0")
-        self.assertEqual(json.loads(json.dumps({"v": __version__}))["v"], "1.1.0")
+        self.assertEqual(temp_tool.TOOL_VERSION, "1.2.0")
+        self.assertEqual(deliver_tool.TOOL_VERSION, "1.2.0")
+        self.assertEqual(research_tool.TOOL_VERSION, "1.2.0")
+        self.assertEqual(session_tool.TOOL_VERSION, "1.2.0")
+        self.assertEqual(sync.VERSION, "1.2.0")
+        self.assertEqual(json.loads(json.dumps({"v": __version__}))["v"], "1.2.0")
 
 
 if __name__ == "__main__":

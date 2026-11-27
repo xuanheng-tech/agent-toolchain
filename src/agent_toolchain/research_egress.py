@@ -1,0 +1,1072 @@
+"""Controlled network egress bridges for Research Workspace (`research-workspace/v1`).
+
+Provides two strictly separated ephemeral host-side proxies (zero resident daemons):
+  1. `EphemeralEgressProxy` (AF_UNIX): single-run public-data HTTPS bridge mounted inside
+     the `--unshare-net` bubblewrap sandbox at `/run/research-egress.sock`.
+       - Resolves DNS once per hop and refuses all non-public/internal IPs (loopback,
+         RFC1918, CGNAT 100.64.0.0/10, link-local, multicast, reserved, unspecified,
+         IPv6 ULA fc00::/7, IPv4-mapped/6to4/Teredo/NAT64 IPv6).
+       - Connects TCP directly to the verified public IP (`socket.create_connection`) with
+         TLS SNI + certificate & hostname verification (`server_hostname=hostname`), never
+         re-resolving DNS and never inheriting ambient HTTP(S)_PROXY/ALL_PROXY variables.
+       - Manually follows at most 3 redirects, re-validating every hop from scratch.
+       - Transfers exact lossless binary payloads via base64 + SHA-256 and fails closed
+         on oversized or incomplete responses (`complete=False, truncated=True`).
+  2. `EphemeralModelConnectProxy` (ephemeral loopback HTTP CONNECT): task-scoped outer-agent
+     proxy that allows ONLY `CONNECT <host>:443` for the hardcoded AGY model API host
+     allowlist, forwarding exclusively to the host AGY proxy (`127.0.0.1:7894`), and
+     hard-refusing all other domains, raw IPs, non-443 ports, and non-CONNECT HTTP methods.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections.abc import Callable
+from contextlib import suppress
+from datetime import UTC, datetime
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import socketserver
+import ssl
+import threading
+from typing import Any
+import urllib.parse
+
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_REDIRECTS = 3
+DEFAULT_TIMEOUT_SECONDS = 15.0
+MAX_TIMEOUT_SECONDS = 60.0
+ALLOWED_METHODS = frozenset({"GET", "HEAD"})
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+# Hardcoded outer-session AGY model API host allowlist (zero overlap with public-data egress).
+AGY_MODEL_API_HOSTS = frozenset(
+    {
+        "daily-cloudcode-pa.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+        "play.googleapis.com",
+        "generativelanguage.googleapis.com",
+        "lh3.googleusercontent.com",
+    }
+)
+DEFAULT_UPSTREAM_MODEL_PROXY: tuple[str, int] = ("127.0.0.1", 7894)
+MAX_CONNECT_HEADER_BYTES = 16 * 1024
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_ULA_NET = ipaddress.ip_network("fc00::/7")
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+class EgressPolicyError(Exception):
+    """Raised when an outbound request violates egress policy."""
+
+    def __init__(self, code: str, reason: str, status: int = 403) -> None:
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+        self.status = status
+
+
+def _is_forbidden_ip(ip_str: str) -> tuple[bool, str]:
+    """Return (True, reason) if ``ip_str`` is non-public, internal, or invalid."""
+    if not isinstance(ip_str, str) or "%" in ip_str:
+        return True, f"invalid or scoped IP address: {ip_str!r}"
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True, f"invalid IP address: {ip_str}"
+
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_forbidden_ip(str(ip.ipv4_mapped))
+        if ip.sixtofour is not None:
+            forbidden, detail = _is_forbidden_ip(str(ip.sixtofour))
+            if forbidden:
+                return True, f"6to4 embedded IP blocked: {detail}"
+        if ip.teredo is not None:
+            for embedded in ip.teredo:
+                forbidden, detail = _is_forbidden_ip(str(embedded))
+                if forbidden:
+                    return True, f"Teredo embedded IP blocked: {detail}"
+        if ip in _NAT64_WELL_KNOWN_NET or ip in _NAT64_LOCAL_NET:
+            return True, f"NAT64 IPv6 address blocked: {ip}"
+        if ip in _ULA_NET:
+            return True, f"IPv6 ULA fc00::/7 IP blocked: {ip}"
+
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True, f"CGNAT 100.64.0.0/10 IP blocked: {ip}"
+    if ip.is_loopback:
+        return True, f"loopback IP blocked: {ip}"
+    if ip.is_private:
+        return True, f"private/RFC1918 IP blocked: {ip}"
+    if ip.is_link_local:
+        return True, f"link-local IP blocked: {ip}"
+    if ip.is_multicast:
+        return True, f"multicast IP blocked: {ip}"
+    if ip.is_reserved:
+        return True, f"reserved IP blocked: {ip}"
+    if ip.is_unspecified:
+        return True, f"unspecified IP blocked: {ip}"
+    if not ip.is_global:
+        return True, f"non-global IP blocked: {ip}"
+    return False, ""
+
+
+def _domain_allowed(hostname: str, allowed_domains: tuple[str, ...]) -> bool:
+    host = hostname.rstrip(".").lower()
+    if not host:
+        return False
+    for pattern in allowed_domains:
+        pat = pattern.strip().rstrip(".").lower()
+        if not pat or pat == "*" or "*" in pat:
+            continue
+        if pat.startswith("."):
+            if host.endswith(pat) and len(host) > len(pat):
+                return True
+        elif host == pat:
+            return True
+    return False
+
+
+def validate_egress_url(
+    url: str,
+    *,
+    allowed_domains: tuple[str, ...],
+    resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+) -> tuple[urllib.parse.ParseResult, list[str]]:
+    """Validate URL scheme, port, hostname allowlist, and resolved public IP addresses."""
+    if not isinstance(url, str) or not url.strip() or len(url) > 4096:
+        raise EgressPolicyError("EGRESS_INVALID_URL", "URL must be a bounded non-empty string", 400)
+    if any(ch in url for ch in ("\r", "\n", "\x00")):
+        raise EgressPolicyError("EGRESS_INVALID_URL", "URL contains control characters", 400)
+
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError as exc:
+        raise EgressPolicyError("EGRESS_INVALID_URL", f"invalid URL syntax: {exc}", 400) from exc
+
+    if parsed.scheme.lower() != "https":
+        raise EgressPolicyError(
+            "EGRESS_SCHEME_BLOCKED",
+            f"only https:// is permitted for public-data egress (got {parsed.scheme!r})",
+            403,
+        )
+    if parsed.username or parsed.password:
+        raise EgressPolicyError("EGRESS_CREDENTIALS_BLOCKED", "URL userinfo is forbidden", 403)
+
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise EgressPolicyError("EGRESS_INVALID_URL", "URL missing hostname", 400)
+
+    stripped_host = hostname.strip("[]")
+    try:
+        ipaddress.ip_address(stripped_host)
+    except ValueError:
+        pass
+    else:
+        forbidden, detail = _is_forbidden_ip(stripped_host)
+        code = "EGRESS_PRIVATE_IP_BLOCKED" if forbidden else "EGRESS_IP_LITERAL_BLOCKED"
+        raise EgressPolicyError(code, detail or f"raw IP literal blocked: {hostname}", 403)
+
+    if (
+        hostname in {"localhost", "localhost.localdomain"}
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+        or hostname.endswith(".localhost")
+    ):
+        raise EgressPolicyError(
+            "EGRESS_INTERNAL_HOST_BLOCKED",
+            f"internal hostname blocked: {hostname}",
+            403,
+        )
+
+    if not _domain_allowed(hostname, allowed_domains):
+        raise EgressPolicyError(
+            "EGRESS_DOMAIN_NOT_ALLOWED",
+            f"hostname {hostname!r} is not in allowed_domains",
+            403,
+        )
+
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise EgressPolicyError("EGRESS_PORT_BLOCKED", f"invalid port: {exc}", 403) from exc
+    if port != 443:
+        raise EgressPolicyError(
+            "EGRESS_PORT_BLOCKED",
+            f"only port 443 is permitted (got {port})",
+            403,
+        )
+
+    try:
+        infos = resolver(hostname, 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise EgressPolicyError(
+            "EGRESS_DNS_FAILED",
+            f"DNS resolution failed for {hostname}: {exc}",
+            502,
+        ) from exc
+
+    resolved_ips = sorted({str(info[4][0]) for info in infos if info and info[4]})
+    if not resolved_ips:
+        raise EgressPolicyError(
+            "EGRESS_DNS_EMPTY",
+            f"no IP addresses resolved for {hostname}",
+            502,
+        )
+
+    for ip_str in resolved_ips:
+        forbidden, detail = _is_forbidden_ip(ip_str)
+        if forbidden:
+            raise EgressPolicyError(
+                "EGRESS_PRIVATE_IP_BLOCKED",
+                f"hostname {hostname!r} resolved to forbidden address: {detail}",
+                403,
+            )
+
+    return parsed, resolved_ips
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects directly to a pre-validated IP with SNI & cert verification."""
+
+    def __init__(
+        self,
+        hostname: str,
+        *,
+        pinned_ip: str,
+        port: int = 443,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        context: ssl.SSLContext,
+        connector: Callable[[tuple[str, int], float], socket.socket] = socket.create_connection,
+    ) -> None:
+        super().__init__(hostname, port=port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._connector = connector
+
+    def connect(self) -> None:
+        raw_sock = self._connector((self._pinned_ip, self.port), self.timeout)
+        try:
+            raw_sock.settimeout(self.timeout)
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def _request_target(parsed: urllib.parse.ParseResult) -> str:
+    path = parsed.path or "/"
+    if parsed.query:
+        return f"{path}?{parsed.query}"
+    return path
+
+
+def _parse_content_length_headers(
+    header_values: list[str],
+    *,
+    chunked: bool,
+    has_transfer_encoding: bool = False,
+) -> int | None:
+    if (chunked or has_transfer_encoding) and header_values:
+        raise EgressPolicyError(
+            "EGRESS_INVALID_CONTENT_LENGTH",
+            "ambiguous response carries both Transfer-Encoding and Content-Length",
+            502,
+        )
+    if not header_values:
+        return None
+    parsed: list[int] = []
+    for raw_header in header_values:
+        for token in raw_header.split(","):
+            cleaned = token.strip()
+            if not cleaned or not cleaned.isdigit():
+                raise EgressPolicyError(
+                    "EGRESS_INVALID_CONTENT_LENGTH",
+                    f"invalid Content-Length header: {raw_header!r}",
+                    502,
+                )
+            parsed.append(int(cleaned))
+    if not parsed:
+        return None
+    if len(set(parsed)) != 1:
+        raise EgressPolicyError(
+            "EGRESS_INVALID_CONTENT_LENGTH",
+            f"conflicting multiple Content-Length headers: {header_values!r}",
+            502,
+        )
+    return parsed[0]
+
+
+def _open_pinned_connection(
+    hostname: str,
+    resolved_ips: list[str],
+    *,
+    timeout: float,
+    context: ssl.SSLContext,
+    connector: Callable[[tuple[str, int], float], socket.socket],
+) -> tuple[_PinnedHTTPSConnection, str]:
+    last_exc: Exception | None = None
+    for ip_str in resolved_ips:
+        conn = _PinnedHTTPSConnection(
+            hostname,
+            pinned_ip=ip_str,
+            port=443,
+            timeout=timeout,
+            context=context,
+            connector=connector,
+        )
+        try:
+            conn.connect()
+            return conn, ip_str
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            conn.close()
+            last_exc = exc
+            # Do not retry other IPs on TLS certificate/hostname verification failure.
+            if isinstance(exc, ssl.SSLCertVerificationError):
+                raise EgressPolicyError(
+                    "EGRESS_TLS_VERIFICATION_FAILED",
+                    f"TLS verification failed for {hostname}: {exc}",
+                    502,
+                ) from exc
+    raise EgressPolicyError(
+        "EGRESS_UPSTREAM_ERROR",
+        f"upstream connection failed for {hostname}: {last_exc}",
+        502,
+    ) from last_exc
+
+
+def perform_controlled_fetch(
+    url: str,
+    *,
+    method: str = "GET",
+    allowed_domains: tuple[str, ...],
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+    connector: Callable[[tuple[str, int], float], socket.socket] = socket.create_connection,
+    ssl_context: ssl.SSLContext | None = None,
+) -> dict[str, Any]:
+    """Execute one DNS-pinned, proxy-free HTTPS GET/HEAD fetch with binary integrity."""
+    norm_method = method.upper()
+    if norm_method not in ALLOWED_METHODS:
+        raise EgressPolicyError(
+            "EGRESS_METHOD_BLOCKED",
+            f"only GET/HEAD are permitted (got {norm_method!r})",
+            403,
+        )
+    if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
+        raise EgressPolicyError(
+            "EGRESS_INVALID_TIMEOUT",
+            f"timeout must be in (0, {MAX_TIMEOUT_SECONDS}]",
+            400,
+        )
+    if max_bytes < 1 or max_bytes > MAX_RESPONSE_BYTES:
+        raise EgressPolicyError(
+            "EGRESS_INVALID_MAX_BYTES",
+            f"max_bytes must be in [1, {MAX_RESPONSE_BYTES}]",
+            400,
+        )
+
+    context = ssl_context if ssl_context is not None else _default_ssl_context()
+    current_url = url
+
+    for hop in range(MAX_REDIRECTS + 1):
+        parsed, resolved_ips = validate_egress_url(
+            current_url,
+            allowed_domains=allowed_domains,
+            resolver=resolver,
+        )
+        hostname = (parsed.hostname or "").strip().lower()
+        target = _request_target(parsed)
+        conn, connected_ip = _open_pinned_connection(
+            hostname,
+            resolved_ips,
+            timeout=timeout,
+            context=context,
+            connector=connector,
+        )
+        try:
+            headers = {
+                "Host": hostname,
+                "User-Agent": "research-workspace-egress-bridge/1.2",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            }
+            conn.request(norm_method, target, headers=headers)
+            resp = conn.getresponse()
+            status = int(resp.status)
+            content_type = resp.getheader("Content-Type") or ""
+
+            if status in REDIRECT_STATUSES:
+                if hop >= MAX_REDIRECTS:
+                    raise EgressPolicyError(
+                        "EGRESS_TOO_MANY_REDIRECTS",
+                        "exceeded redirect hop limit",
+                        502,
+                    )
+                location = resp.getheader("Location")
+                if not location:
+                    raise EgressPolicyError(
+                        "EGRESS_REDIRECT_INVALID",
+                        "redirect missing Location header",
+                        502,
+                    )
+                current_url = urllib.parse.urljoin(current_url, location)
+                continue
+
+            cl_headers = resp.headers.get_all("Content-Length") or []
+            te_headers = resp.headers.get_all("Transfer-Encoding") or []
+            declared_len = _parse_content_length_headers(
+                cl_headers,
+                chunked=bool(resp.chunked),
+                has_transfer_encoding=bool(te_headers),
+            )
+            if norm_method != "HEAD" and declared_len is not None and declared_len > max_bytes:
+                return {
+                    "ok": False,
+                    "status": status,
+                    "code": "EGRESS_RESPONSE_TOO_LARGE",
+                    "reason": f"declared Content-Length {declared_len} exceeds max_bytes {max_bytes}",
+                    "final_url": current_url,
+                    "resolved_ips": resolved_ips,
+                    "connected_ip": connected_ip,
+                    "content_type": content_type,
+                    "declared_content_length": declared_len,
+                    "body_bytes_len": 0,
+                    "complete": False,
+                    "truncated": True,
+                }
+
+            if norm_method == "HEAD":
+                body = b""
+            else:
+                buf = bytearray()
+                try:
+                    while True:
+                        remaining = (max_bytes + 1) - len(buf)
+                        chunk = resp.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            return {
+                                "ok": False,
+                                "status": status,
+                                "code": "EGRESS_RESPONSE_TOO_LARGE",
+                                "reason": f"response exceeded max_bytes limit ({max_bytes})",
+                                "final_url": current_url,
+                                "resolved_ips": resolved_ips,
+                                "connected_ip": connected_ip,
+                                "content_type": content_type,
+                                "declared_content_length": declared_len,
+                                "body_bytes_len": max_bytes,
+                                "complete": False,
+                                "truncated": True,
+                            }
+                except http.client.IncompleteRead as exc:
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "code": "EGRESS_INCOMPLETE_RESPONSE",
+                        "reason": f"upstream closed before full response: {exc}",
+                        "final_url": current_url,
+                        "resolved_ips": resolved_ips,
+                        "connected_ip": connected_ip,
+                        "content_type": content_type,
+                        "declared_content_length": declared_len,
+                        "body_bytes_len": len(exc.partial),
+                        "complete": False,
+                        "truncated": True,
+                    }
+
+                body = bytes(buf)
+                if declared_len is not None and len(body) != declared_len:
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "code": "EGRESS_INCOMPLETE_RESPONSE",
+                        "reason": f"upstream closed early ({len(body)} of {declared_len} bytes)",
+                        "final_url": current_url,
+                        "resolved_ips": resolved_ips,
+                        "connected_ip": connected_ip,
+                        "content_type": content_type,
+                        "declared_content_length": declared_len,
+                        "body_bytes_len": len(body),
+                        "complete": False,
+                        "truncated": True,
+                    }
+                if resp.chunked and not resp.isclosed():
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "code": "EGRESS_INCOMPLETE_RESPONSE",
+                        "reason": "chunked response ended before final terminator",
+                        "final_url": current_url,
+                        "resolved_ips": resolved_ips,
+                        "connected_ip": connected_ip,
+                        "content_type": content_type,
+                        "declared_content_length": declared_len,
+                        "body_bytes_len": len(body),
+                        "complete": False,
+                        "truncated": True,
+                    }
+
+            body_sha = hashlib.sha256(body).hexdigest()
+            if status >= 400:
+                return {
+                    "ok": False,
+                    "status": status,
+                    "code": "EGRESS_UPSTREAM_HTTP_ERROR",
+                    "reason": str(resp.reason or ""),
+                    "final_url": current_url,
+                    "resolved_ips": resolved_ips,
+                    "connected_ip": connected_ip,
+                    "content_type": content_type,
+                    "declared_content_length": declared_len,
+                    "body_bytes_len": len(body),
+                    "body_sha256": body_sha,
+                    "complete": True,
+                    "truncated": False,
+                }
+
+            return {
+                "ok": True,
+                "status": status,
+                "final_url": current_url,
+                "resolved_ips": resolved_ips,
+                "connected_ip": connected_ip,
+                "content_type": content_type,
+                "declared_content_length": declared_len,
+                "body_bytes_len": len(body),
+                "body_sha256": body_sha,
+                "body_b64": base64.b64encode(body).decode("ascii"),
+                "complete": True,
+                "truncated": False,
+            }
+        except EgressPolicyError:
+            raise
+        except TimeoutError as exc:
+            raise EgressPolicyError("EGRESS_TIMEOUT", f"upstream timed out: {exc}", 504) from exc
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            raise EgressPolicyError("EGRESS_UPSTREAM_ERROR", f"upstream request failed: {exc}", 502) from exc
+        finally:
+            conn.close()
+
+    raise EgressPolicyError("EGRESS_TOO_MANY_REDIRECTS", "exceeded redirect hop limit", 502)
+
+
+class _UnixEgressServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        socket_path: str,
+        *,
+        allowed_domains: tuple[str, ...],
+        max_bytes: int = MAX_RESPONSE_BYTES,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
+        resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+        connector: Callable[[tuple[str, int], float], socket.socket] = socket.create_connection,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        self.allowed_domains = allowed_domains
+        self.max_bytes = max_bytes
+        self.audit_callback = audit_callback
+        self.resolver = resolver
+        self.connector = connector
+        self.ssl_context = ssl_context
+        super().__init__(socket_path, _UnixEgressHandler)
+
+
+class _UnixEgressHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        server: _UnixEgressServer = self.server  # type: ignore[assignment]
+        raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
+        if not raw or len(raw) > MAX_REQUEST_BYTES:
+            self._reply(
+                {
+                    "ok": False,
+                    "status": 400,
+                    "code": "EGRESS_INVALID_REQUEST",
+                    "reason": "request missing or too large",
+                    "complete": False,
+                    "truncated": False,
+                }
+            )
+            return
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON object required")
+        except (UnicodeDecodeError, ValueError) as exc:
+            self._reply(
+                {
+                    "ok": False,
+                    "status": 400,
+                    "code": "EGRESS_INVALID_REQUEST",
+                    "reason": str(exc),
+                    "complete": False,
+                    "truncated": False,
+                }
+            )
+            return
+
+        url = payload.get("url", "")
+        method = str(payload.get("method", "GET"))
+        try:
+            req_timeout = float(payload.get("timeout", DEFAULT_TIMEOUT_SECONDS))
+            timeout = min(max(req_timeout, 0.1), MAX_TIMEOUT_SECONDS)
+            req_max = payload.get("max_bytes")
+            max_bytes = server.max_bytes if req_max is None else min(int(req_max), server.max_bytes)
+        except (TypeError, ValueError) as exc:
+            self._reply(
+                {
+                    "ok": False,
+                    "status": 400,
+                    "code": "EGRESS_INVALID_REQUEST",
+                    "reason": f"invalid numeric field: {exc}",
+                    "complete": False,
+                    "truncated": False,
+                }
+            )
+            return
+
+        audit_entry: dict[str, Any] = {
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "event": "egress_request",
+            "method": method.upper(),
+            "url": url,
+        }
+        try:
+            response = perform_controlled_fetch(
+                url,
+                method=method,
+                allowed_domains=server.allowed_domains,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                resolver=server.resolver,
+                connector=server.connector,
+                ssl_context=server.ssl_context,
+            )
+            audit_entry.update(
+                allowed=True,
+                ok=bool(response.get("ok")),
+                status=response.get("status"),
+                code=response.get("code"),
+                resolved_ips=response.get("resolved_ips", []),
+                connected_ip=response.get("connected_ip"),
+                body_bytes_len=response.get("body_bytes_len", 0),
+                body_sha256=response.get("body_sha256"),
+                complete=response.get("complete"),
+                truncated=response.get("truncated"),
+            )
+            self._reply(response)
+        except EgressPolicyError as exc:
+            audit_entry.update(allowed=False, status=exc.status, code=exc.code, reason=exc.reason)
+            self._reply(
+                {
+                    "ok": False,
+                    "status": exc.status,
+                    "code": exc.code,
+                    "reason": exc.reason,
+                    "complete": False,
+                    "truncated": False,
+                }
+            )
+        finally:
+            if server.audit_callback is not None:
+                with suppress(Exception):
+                    server.audit_callback(audit_entry)
+
+    def _reply(self, body: dict[str, Any]) -> None:
+        encoded = (json.dumps(body, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        self.wfile.write(encoded)
+        self.wfile.flush()
+
+
+class EphemeralEgressProxy:
+    """Context manager owning one ephemeral AF_UNIX public-data egress proxy for a single run."""
+
+    def __init__(
+        self,
+        socket_path: Path,
+        *,
+        allowed_domains: tuple[str, ...],
+        max_bytes: int = MAX_RESPONSE_BYTES,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
+        resolver: Callable[..., list[Any]] = socket.getaddrinfo,
+        connector: Callable[[tuple[str, int], float], socket.socket] = socket.create_connection,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        self.socket_path = socket_path
+        self.allowed_domains = allowed_domains
+        self.max_bytes = max_bytes
+        self.audit_callback = audit_callback
+        self.resolver = resolver
+        self.connector = connector
+        self.ssl_context = ssl_context
+        self._server: _UnixEgressServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> EphemeralEgressProxy:
+        self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.socket_path.exists():
+            self.socket_path.unlink()
+        old_umask = os.umask(0o077)
+        try:
+            self._server = _UnixEgressServer(
+                str(self.socket_path),
+                allowed_domains=self.allowed_domains,
+                max_bytes=self.max_bytes,
+                audit_callback=self.audit_callback,
+                resolver=self.resolver,
+                connector=self.connector,
+                ssl_context=self.ssl_context,
+            )
+        finally:
+            os.umask(old_umask)
+        os.chmod(self.socket_path, 0o600)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        with suppress(OSError):
+            self.socket_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Separate Model-Only Loopback HTTP CONNECT Proxy (outer AGY session only)
+# ---------------------------------------------------------------------------
+
+
+def validate_connect_target(
+    target: str,
+    *,
+    allowed_hosts: frozenset[str] = AGY_MODEL_API_HOSTS,
+) -> tuple[str, int]:
+    """Validate a CONNECT authority against the strict AGY model API host allowlist (port 443)."""
+    cleaned = target.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 512
+        or any(ch in cleaned for ch in (" ", "\t", "\r", "\n", "\x00", "/", "@", "[", "]"))
+    ):
+        raise EgressPolicyError(
+            "MODEL_PROXY_INVALID_TARGET",
+            f"invalid CONNECT target: {target!r}",
+            403,
+        )
+    if cleaned.count(":") != 1:
+        raise EgressPolicyError(
+            "MODEL_PROXY_INVALID_TARGET",
+            f"CONNECT target must be '<host>:443': {target!r}",
+            403,
+        )
+    host_raw, port_raw = cleaned.split(":", 1)
+    if not port_raw.isdigit():
+        raise EgressPolicyError(
+            "MODEL_PROXY_PORT_FORBIDDEN",
+            f"invalid CONNECT port: {port_raw!r}",
+            403,
+        )
+    port = int(port_raw)
+    if port != 443:
+        raise EgressPolicyError(
+            "MODEL_PROXY_PORT_FORBIDDEN",
+            f"only port 443 is permitted on model CONNECT proxy (got {port})",
+            403,
+        )
+
+    host = host_raw.rstrip(".").lower()
+    if not host:
+        raise EgressPolicyError("MODEL_PROXY_INVALID_TARGET", "missing CONNECT host", 403)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise EgressPolicyError(
+            "MODEL_PROXY_IP_FORBIDDEN",
+            f"raw IP literals are forbidden on model CONNECT proxy: {host}",
+            403,
+        )
+
+    if host not in allowed_hosts:
+        raise EgressPolicyError(
+            "MODEL_PROXY_HOST_FORBIDDEN",
+            f"host {host!r} is not in the AGY model API allowlist",
+            403,
+        )
+    return host, port
+
+
+def _read_http_head(sock: socket.socket, *, max_bytes: int = MAX_CONNECT_HEADER_BYTES) -> bytes:
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise EgressPolicyError(
+                "MODEL_PROXY_HEADER_TOO_LARGE",
+                "HTTP request headers exceeded limit",
+                400,
+            )
+    return bytes(buf)
+
+
+def _send_proxy_error(sock: socket.socket, status: int, code: str, reason: str) -> None:
+    status_text = {400: "Bad Request", 403: "Forbidden", 502: "Bad Gateway"}.get(status, "Forbidden")
+    body = f"{code}: {reason}\n".encode("utf-8", errors="replace")
+    header = (
+        f"HTTP/1.1 {status} {status_text}\r\n"
+        f"Content-Type: text/plain; charset=utf-8\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"X-Research-Proxy-Error: {code}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii")
+    with suppress(OSError):
+        sock.sendall(header + body)
+
+
+class _ModelConnectServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        *,
+        upstream_proxy: tuple[str, int] = DEFAULT_UPSTREAM_MODEL_PROXY,
+        allowed_hosts: frozenset[str] = AGY_MODEL_API_HOSTS,
+        connect_timeout: float = 10.0,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.upstream_proxy = upstream_proxy
+        self.allowed_hosts = allowed_hosts
+        self.connect_timeout = connect_timeout
+        self.audit_callback = audit_callback
+        self.stop_event = threading.Event()
+        super().__init__(("127.0.0.1", 0), _ModelConnectHandler)
+
+
+class _ModelConnectHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        server: _ModelConnectServer = self.server  # type: ignore[assignment]
+        client_sock: socket.socket = self.request
+        client_sock.settimeout(server.connect_timeout)
+        upstream_sock: socket.socket | None = None
+        audit_entry: dict[str, Any] = {
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "event": "model_connect_proxy",
+        }
+        try:
+            raw_head = _read_http_head(client_sock)
+            head_end = raw_head.find(b"\r\n\r\n")
+            if head_end == -1:
+                raise EgressPolicyError("MODEL_PROXY_INVALID_REQUEST", "incomplete HTTP request", 400)
+            head_bytes = raw_head[:head_end]
+            trailing = raw_head[head_end + 4 :]
+            lines = head_bytes.decode("iso-8859-1").split("\r\n")
+            if not lines:
+                raise EgressPolicyError("MODEL_PROXY_INVALID_REQUEST", "empty HTTP request line", 400)
+            parts = lines[0].split()
+            if len(parts) != 3:
+                raise EgressPolicyError("MODEL_PROXY_INVALID_REQUEST", "malformed HTTP request line", 400)
+            method, target, version = parts
+            audit_entry.update(method=method, target=target)
+            if not version.startswith("HTTP/1."):
+                raise EgressPolicyError("MODEL_PROXY_INVALID_REQUEST", f"unsupported HTTP version: {version}", 400)
+            if method != "CONNECT":
+                raise EgressPolicyError(
+                    "MODEL_PROXY_METHOD_FORBIDDEN",
+                    f"only CONNECT is permitted on model proxy (got {method!r})",
+                    403,
+                )
+
+            host, port = validate_connect_target(target, allowed_hosts=server.allowed_hosts)
+            try:
+                upstream_sock = socket.create_connection(server.upstream_proxy, timeout=server.connect_timeout)
+                upstream_sock.settimeout(server.connect_timeout)
+                connect_req = (
+                    f"CONNECT {host}:{port} HTTP/1.1\r\n"
+                    f"Host: {host}:{port}\r\n"
+                    f"Proxy-Connection: Keep-Alive\r\n\r\n"
+                ).encode("ascii")
+                upstream_sock.sendall(connect_req)
+                up_head = _read_http_head(upstream_sock)
+                up_end = up_head.find(b"\r\n\r\n")
+                if up_end == -1:
+                    raise EgressPolicyError("MODEL_PROXY_UPSTREAM_ERROR", "incomplete upstream CONNECT response", 502)
+                up_status_line = up_head[:up_end].split(b"\r\n", 1)[0].decode("iso-8859-1")
+                up_parts = up_status_line.split(None, 2)
+                if len(up_parts) < 2 or up_parts[1] != "200":
+                    raise EgressPolicyError(
+                        "MODEL_PROXY_UPSTREAM_REFUSED",
+                        f"upstream proxy refused CONNECT: {up_status_line}",
+                        502,
+                    )
+                up_trailing = up_head[up_end + 4 :]
+            except EgressPolicyError:
+                raise
+            except OSError as exc:
+                raise EgressPolicyError(
+                    "MODEL_PROXY_UPSTREAM_UNAVAILABLE",
+                    f"failed to reach upstream model proxy: {exc}",
+                    502,
+                ) from exc
+
+            client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if trailing:
+                upstream_sock.sendall(trailing)
+            if up_trailing:
+                client_sock.sendall(up_trailing)
+
+            audit_entry.update(allowed=True, host=host, port=port)
+            self._relay(client_sock, upstream_sock, server.stop_event)
+        except EgressPolicyError as exc:
+            audit_entry.update(allowed=False, status=exc.status, code=exc.code, reason=exc.reason)
+            _send_proxy_error(client_sock, exc.status, exc.code, exc.reason)
+        except OSError:
+            pass
+        finally:
+            if upstream_sock is not None:
+                with suppress(OSError):
+                    upstream_sock.close()
+            if server.audit_callback is not None:
+                with suppress(Exception):
+                    server.audit_callback(audit_entry)
+
+    @staticmethod
+    def _relay(sock_a: socket.socket, sock_b: socket.socket, stop_event: threading.Event) -> None:
+        sock_a.setblocking(False)
+        sock_b.setblocking(False)
+        sockets = [sock_a, sock_b]
+        while not stop_event.is_set():
+            try:
+                readable, _, exceptional = select.select(sockets, [], sockets, 0.25)
+            except (OSError, ValueError):
+                break
+            if exceptional:
+                break
+            for src in readable:
+                dst = sock_b if src is sock_a else sock_a
+                try:
+                    data = src.recv(65536)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                dst.setblocking(True)
+                try:
+                    dst.sendall(data)
+                except OSError:
+                    return
+                finally:
+                    dst.setblocking(False)
+
+
+class EphemeralModelConnectProxy:
+    """Task-scoped loopback HTTP CONNECT proxy strictly allowing AGY model API hosts."""
+
+    def __init__(
+        self,
+        *,
+        upstream_proxy: tuple[str, int] = DEFAULT_UPSTREAM_MODEL_PROXY,
+        allowed_hosts: frozenset[str] = AGY_MODEL_API_HOSTS,
+        connect_timeout: float = 10.0,
+        audit_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.upstream_proxy = upstream_proxy
+        self.allowed_hosts = allowed_hosts
+        self.connect_timeout = connect_timeout
+        self.audit_callback = audit_callback
+        self._server: _ModelConnectServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def host(self) -> str:
+        if self._server is None:
+            raise RuntimeError("model proxy is not started")
+        return str(self._server.server_address[0])
+
+    @property
+    def port(self) -> int:
+        if self._server is None:
+            raise RuntimeError("model proxy is not started")
+        return int(self._server.server_address[1])
+
+    @property
+    def proxy_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def start(self) -> EphemeralModelConnectProxy:
+        self._server = _ModelConnectServer(
+            upstream_proxy=self.upstream_proxy,
+            allowed_hosts=self.allowed_hosts,
+            connect_timeout=self.connect_timeout,
+            audit_callback=self.audit_callback,
+        )
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.stop_event.set()
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def __enter__(self) -> EphemeralModelConnectProxy:
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+
+__all__ = [
+    "AGY_MODEL_API_HOSTS",
+    "ALLOWED_METHODS",
+    "DEFAULT_TIMEOUT_SECONDS",
+    "DEFAULT_UPSTREAM_MODEL_PROXY",
+    "MAX_REDIRECTS",
+    "MAX_RESPONSE_BYTES",
+    "EgressPolicyError",
+    "EphemeralEgressProxy",
+    "EphemeralModelConnectProxy",
+    "perform_controlled_fetch",
+    "validate_connect_target",
+    "validate_egress_url",
+]

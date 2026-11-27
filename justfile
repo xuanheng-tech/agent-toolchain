@@ -13,3 +13,5 @@ check:
     ./tool-skill-sync --version
     ./tool-temp-dir --version
     ./wc-deliver --version
+    ./research-workspace --version
+    ./agent-session --version

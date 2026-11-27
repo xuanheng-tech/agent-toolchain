@@ -2,33 +2,35 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.1.0**.
+Current source version: **1.2.0**.
 
 ## Overview
 
 `agent-toolchain` extracts the shared toolchain governance and workspace utilities into an independent package (`agent_toolchain`, published on PyPI as `coding-agent-toolchain`) decoupled from Git Finalizer's delivery engine while preserving full CLI and schema compatibility:
 
-- **`tool-skill-sync`**: Validates `toolchain_compatibility.json` (contract v6) and `ToolSkillManifest` v2 pins across `context-loader`, `snapshot-runner`, and `git-finalizer`; manages atomic `ToolReleaseBundle` staging, production activation/rollback, multi-client Skill exposure (`codex`, `claude`, `gemini`, `cursor`, `qoder`, `qoder-cn`), and read-only `doctor` deployment/instruction diagnostics (including external `worktree-controller` runtime checks).
+- **`tool-skill-sync`**: Validates `toolchain_compatibility.json` (contract v6) and `ToolSkillManifest` v2 pins across `context-loader`, `snapshot-runner`, and `git-finalizer`; manages atomic `ToolReleaseBundle` staging, production activation/rollback, multi-client Skill exposure (`codex`, `claude`, `gemini`, `cursor`, `qoder`, `qoder-cn`), and read-only `doctor` deployment/instruction/Research-Workspace diagnostics (including external `worktree-controller` runtime checks).
 - **`tool-temp-dir`**: Creates and safely cleans up user-owned, registered `/tmp/tool-task-<prefix>-<hex>` task directories with strict symlink, device/inode, mount-point, active Unix socket, and explicit pytest basetemp guards.
 - **`wc-deliver`**: Chains `worktree-controller`, `snapshot-runner`, and `git-finalize` for one committed task across `submit` (first-push `--publish-existing-branch` or fast-forward `--resume-publish`, never force-push) and `land` (exact mainline baseline check, strict `branch-review` verification that never auto-accepts `bounded`/truncated snapshots, optional opt-in `--register-reproducible-venv` for verified `.venv/` directories, leased main publication, and 4-stage closeout verification with distinct exit codes `0/1/3/4/5`).
+- **`research-workspace`**: Manages formal `research-workspace/v1` isolated off-repo research workspaces backed by host-only `0600` HMAC authority, hash-chained audit logs, audited read-only input snapshots (`--readonly-file`, `--readonly-git-export`, `--readonly-dir`), fail-closed `/usr/bin/bwrap` `--tmpfs /` + `--unshare-net` execution with Worktree Controller `host-execution` admission, DNS-pinned lossless binary AF_UNIX `public-data` egress, folder-ID-bound Drive delivery with overwrite refusal and remote MD5 readback, and live-process-safe crash recovery.
+- **`agent-session`**: Three-mode session router (`canonical-readonly`, `managed-worktree`, `research-workspace`) enforcing fixed launch-time isolation, Model-Only HTTP CONNECT egress for isolated AGY research sessions, `/proc`-lineage HMAC session bindings for the authoritative `PreToolUse` guard (`research-workspace guard-hook`), and hard refusal of forbidden clients (`qoder-cn`).
 
 ## Requirements
 
 - **Python**: `>=3.12,<3.15` (pure Python standard library only; zero runtime dependencies).
-- **OS & Tools**: POSIX/Linux environment with `git` on `PATH` (for repository checks). Verified on Ubuntu 24.04 LTS with Python 3.12.
+- **OS & Tools**: POSIX/Linux environment with `git` on `PATH` (for repository checks) and `/usr/bin/bwrap` (for `research-workspace` sandboxing). Verified on Ubuntu 24.04 LTS with Python 3.12.
 
 ## Installation
 
 Install from a built wheel or source checkout:
 
 ```bash
-uv tool install 'coding-agent-toolchain==1.1.0'
+uv tool install 'coding-agent-toolchain==1.2.0'
 ```
 
 Or using `pip`:
 
 ```bash
-pip install 'coding-agent-toolchain==1.1.0'
+pip install 'coding-agent-toolchain==1.2.0'
 ```
 
 From a local source checkout, thin executable wrappers are available directly at the repository root:
@@ -37,6 +39,8 @@ From a local source checkout, thin executable wrappers are available directly at
 ./tool-skill-sync --version
 ./tool-temp-dir --version
 ./wc-deliver --version
+./research-workspace --version
+./agent-session --version
 ```
 
 ## Quick Start
@@ -97,7 +101,7 @@ The repository carries `toolchain_compatibility.json` (`toolchain_contract_versi
 | Tool | Pinned Version | Contract Version |
 | --- | --- | --- |
 | `context-loader` | `1.4.0` | `4` |
-| `snapshot-runner` | `2.7.1` | `5` |
+| `snapshot-runner` | `2.7.2` | `5` |
 | `git-finalizer` | `2.0.2` | `10` |
 | `worktree-controller` | external runtime | CLI `37..62`, storage `4..5`, adapter `3` |
 

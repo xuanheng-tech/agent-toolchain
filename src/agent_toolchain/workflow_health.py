@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tomllib
 from typing import Any
@@ -444,6 +445,143 @@ def instruction_state(
     return result
 
 
+def research_workspace_state(
+    *,
+    home_dir: Path,
+    bwrap_bin: Path = Path("/usr/bin/bwrap"),
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only Research Workspace runtime health check (never creates or mutates files)."""
+    ws_state_root = (
+        state_root
+        if state_root is not None
+        else home_dir / ".local" / "state" / "agent-toolchain" / "research-workspaces" / "v1"
+    )
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    state_present = ws_state_root.exists() or ws_state_root.is_symlink()
+    state_info: dict[str, Any] = {
+        "path": str(ws_state_root),
+        "present": state_present,
+        "mode_ok": None,
+        "authority_key_ok": None,
+    }
+    if state_present:
+        try:
+            st = ws_state_root.lstat()
+        except OSError as exc:
+            errors.append(f"Research Workspace state root unreadable: {exc}")
+            state_info["mode_ok"] = False
+        else:
+            mode_ok = (
+                not stat.S_ISLNK(st.st_mode)
+                and stat.S_ISDIR(st.st_mode)
+                and st.st_uid == os.getuid()
+                and stat.S_IMODE(st.st_mode) == 0o700
+            )
+            state_info["mode_ok"] = mode_ok
+            if not mode_ok:
+                errors.append(
+                    f"Research Workspace state root must be a UID-owned 0700 directory: {ws_state_root}"
+                )
+            key_path = ws_state_root / ".authority.key"
+            if key_path.exists() or key_path.is_symlink():
+                try:
+                    kst = key_path.lstat()
+                    key_ok = (
+                        not stat.S_ISLNK(kst.st_mode)
+                        and stat.S_ISREG(kst.st_mode)
+                        and kst.st_uid == os.getuid()
+                        and stat.S_IMODE(kst.st_mode) == 0o600
+                        and kst.st_size == 32
+                    )
+                except OSError:
+                    key_ok = False
+                state_info["authority_key_ok"] = key_ok
+                if not key_ok:
+                    errors.append(f"Research Workspace authority key permissions/size invalid: {key_path}")
+            sessions_dir = ws_state_root / "sessions"
+            if sessions_dir.exists() or sessions_dir.is_symlink():
+                try:
+                    sst = sessions_dir.lstat()
+                    sess_ok = (
+                        not stat.S_ISLNK(sst.st_mode)
+                        and stat.S_ISDIR(sst.st_mode)
+                        and sst.st_uid == os.getuid()
+                        and stat.S_IMODE(sst.st_mode) == 0o700
+                    )
+                except OSError:
+                    sess_ok = False
+                if not sess_ok:
+                    errors.append(
+                        f"Research Workspace sessions directory must be UID-owned 0700: {sessions_dir}"
+                    )
+
+    bwrap_info: dict[str, Any] = {
+        "path": str(bwrap_bin),
+        "present": False,
+        "executable": False,
+        "root_owned": False,
+        "safe_mode": False,
+    }
+    try:
+        bst = bwrap_bin.lstat()
+    except OSError:
+        if state_present:
+            errors.append(f"bwrap binary missing at {bwrap_bin} while Research Workspace state exists")
+        else:
+            warnings.append(f"bwrap binary not found at {bwrap_bin} (required for Research Workspace)")
+    else:
+        bwrap_info["present"] = True
+        is_reg = not stat.S_ISLNK(bst.st_mode) and stat.S_ISREG(bst.st_mode)
+        root_owned = bst.st_uid == 0
+        safe_mode = (bst.st_mode & 0o022) == 0
+        executable = is_reg and os.access(bwrap_bin, os.X_OK)
+        bwrap_info.update(
+            executable=executable,
+            root_owned=root_owned,
+            safe_mode=safe_mode,
+        )
+        if not is_reg or not root_owned or not safe_mode or not executable:
+            errors.append(
+                f"bwrap binary at {bwrap_bin} failed safety check "
+                f"(regular={is_reg}, root_owned={root_owned}, safe_mode={safe_mode}, executable={executable})"
+            )
+
+    qcn_skills = home_dir / ".qoder-cn" / "skills"
+    expected_qcn = set(sync.MANAGED_SKILL_NAMES)
+    qcn_info: dict[str, Any] = {
+        "present": False,
+        "expected_count": len(expected_qcn),
+        "entries": [],
+        "unexpected": [],
+    }
+    if qcn_skills.exists() or qcn_skills.is_symlink():
+        qcn_info["present"] = True
+        if qcn_skills.is_symlink() or not qcn_skills.is_dir():
+            errors.append("QoderCN skills path must be a real directory with strictly managed skill links")
+        else:
+            entries = sorted(entry.name for entry in qcn_skills.iterdir())
+            unexpected = sorted(set(entries) - expected_qcn)
+            qcn_info["entries"] = entries
+            qcn_info["unexpected"] = unexpected
+            if unexpected:
+                errors.append(
+                    "QoderCN skills contain unauthorized extra entries "
+                    f"(strictly {len(expected_qcn)} managed links allowed): {', '.join(unexpected)}"
+                )
+
+    return {
+        "status": "FAIL" if errors else "PASS",
+        "bwrap": bwrap_info,
+        "state_dir": state_info,
+        "qoder_cn": qcn_info,
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
 def doctor(
     sources: sync.Sources,
     *,
@@ -468,29 +606,36 @@ def doctor(
     requirements = runtime_requirements.get("worktree-controller") if isinstance(runtime_requirements, dict) else None
     results.append(controller_state(requirements, controller, controller_runtime_root, controller_source, agents_root))
     instructions = instruction_state(repo, agents_root, codex_home, claude_home)
+    research_ws = research_workspace_state(home_dir=codex_home.parent)
     compatibility_sha = fingerprint(sources.compatibility)
     identity = {
         "compatibility_sha256": compatibility_sha,
         "tools": [{k: v for k, v in item.items() if k not in {"artifact_verification"}} for item in results],
         "instructions": instructions,
+        "research_workspace": research_ws,
     }
     digest = fingerprint(identity)
     return {
         "schema_version": 1,
         "operation": "doctor",
-        "status": "PASS" if all(item["status"] == "PASS" for item in [*results, instructions]) else "FAIL",
+        "status": (
+            "PASS"
+            if all(item["status"] == "PASS" for item in [*results, instructions, research_ws])
+            else "FAIL"
+        ),
         "fingerprint": digest,
         "compatibility_sha256": compatibility_sha,
         "toolchain_contract_version": sources.compatibility.get("toolchain_contract_version"),
         "refresh_required": previous_fingerprint != digest,
         "tools": results,
         "instructions": instructions,
+        "research_workspace": research_ws,
         "mutation_performed": False,
     }
 
 
 def summary(result: dict[str, Any]) -> dict[str, Any]:
-    return {
+    out = {
         **{
             k: result[k]
             for k in (
@@ -534,3 +679,10 @@ def summary(result: dict[str, Any]) -> dict[str, Any]:
             )
         },
     }
+    if "research_workspace" in result:
+        rw = result["research_workspace"]
+        out["research_workspace"] = {
+            k: rw.get(k)
+            for k in ("status", "bwrap", "state_dir", "qoder_cn", "warnings", "errors")
+        }
+    return out
