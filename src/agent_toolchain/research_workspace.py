@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -60,6 +60,8 @@ SESSION_CONTRACT = "research-workspace-session/v1"
 MODE = "research-workspace"
 ALLOWED_CLIENTS = frozenset({"agy", "codex", "claude", "grok"})
 FORBIDDEN_CLIENTS = frozenset({"qoder-cn"})
+FORBIDDEN_WORKSPACE_DIRS = frozenset({".agents", ".gemini", ".agent", "_agents", "_agent", ".git"})
+SESSION_SETTINGS_PREFIX = "rws-settings-"
 NETWORK_PROFILES = ("offline", "public-data")
 LIFECYCLE_STATES = ("REGISTERED", "ACTIVE", "RETAINED", "RESUMED", "DELIVERED", "ARCHIVED")
 DEFAULT_MEMORY_BYTES = 2 * 1024**3
@@ -634,12 +636,25 @@ def is_process_identity_alive(ident: dict[str, Any] | None) -> bool:
     return observed_ticks == start_ticks
 
 
+def _read_proc_cmdline(pid: int) -> tuple[str, ...]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return ()
+    if not raw:
+        return ()
+    parts = [chunk.decode("utf-8", errors="surrogateescape") for chunk in raw.split(b"\x00")]
+    while parts and parts[-1] == "":
+        parts.pop()
+    return tuple(parts)
+
+
 def collect_ancestor_lineage(
     start_pid: int | None = None,
     *,
     max_depth: int = 64,
 ) -> list[dict[str, Any]]:
-    """Collect ``(pid, boot_id, start_ticks, state, exe_realpath)`` from ``start_pid`` upward."""
+    """Collect ``(pid, boot_id, start_ticks, state, exe_realpath, cmdline)`` from ``start_pid`` upward."""
     cur_pid = os.getpid() if start_pid is None else start_pid
     boot_id = read_boot_id()
     seen: set[int] = set()
@@ -663,6 +678,7 @@ def collect_ancestor_lineage(
                 "start_ticks": start_ticks,
                 "state": state_char,
                 "exe_realpath": exe_real,
+                "cmdline": _read_proc_cmdline(cur_pid),
             }
         )
         if ppid <= 0 or ppid == cur_pid:
@@ -678,6 +694,90 @@ def collect_ancestor_lineage(
 
 def _sessions_dir(state_root: Path) -> Path:
     return state_root / "sessions"
+
+
+def session_settings_path_for_id(state_root: Path, session_id: str) -> Path:
+    if not _VALID_SESSION_ID_RE.fullmatch(session_id):
+        raise WorkspaceError("INVALID_SESSION_ID", f"invalid session_id: {session_id!r}")
+    return _sessions_dir(state_root) / f"{SESSION_SETTINGS_PREFIX}{session_id}.json"
+
+
+def _extract_settings_arg_from_cmdline(cmdline: Sequence[str]) -> str | None:
+    for idx, tok in enumerate(cmdline):
+        if tok == "--settings" and idx + 1 < len(cmdline):
+            return cmdline[idx + 1]
+        if tok.startswith("--settings="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _detect_research_session_indicator(
+    lineage: list[dict[str, Any]],
+    state_root: Path,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Detect whether any ancestor carries a kernel-cmdline Research Workspace `--settings` marker.
+
+    Returns ``(ancestor, indicated_session_id, raw_settings_arg)`` when an ancestor was launched
+    in Research Workspace mode. Raises ``SESSION_AUTH_AMBIGUOUS`` if multiple ancestors match.
+    """
+    sessions_dir_norm = os.path.normpath(str(_sessions_dir(state_root)))
+    matches: list[tuple[dict[str, Any], str | None, str]] = []
+    for anc in lineage:
+        cmdline = anc.get("cmdline") or ()
+        settings_arg = _extract_settings_arg_from_cmdline(cmdline)
+        if not settings_arg:
+            continue
+        norm_arg = os.path.normpath(settings_arg)
+        base_name = os.path.basename(norm_arg)
+        in_sessions_dir = norm_arg.startswith(sessions_dir_norm + os.sep)
+        has_rws_settings_name = base_name.startswith(SESSION_SETTINGS_PREFIX) and base_name.endswith(".json")
+        has_legacy_rws_dir = "rws-agy-settings-" in norm_arg
+        if in_sessions_dir or has_rws_settings_name or has_legacy_rws_dir:
+            indicated_sid: str | None = None
+            if has_rws_settings_name:
+                cand_sid = base_name.removeprefix(SESSION_SETTINGS_PREFIX).removesuffix(".json")
+                if _VALID_SESSION_ID_RE.fullmatch(cand_sid):
+                    indicated_sid = cand_sid
+            matches.append((anc, indicated_sid, norm_arg))
+    if not matches:
+        return None, None, None
+    if len(matches) > 1:
+        raise WorkspaceError("SESSION_AUTH_AMBIGUOUS", "multiple research-session cmdline indicators in ancestor lineage")
+    return matches[0]
+
+
+def verify_workspace_no_customization_dirs(work_dir: Path, readonly_dir: Path) -> None:
+    """Fail closed if any forbidden customization or Git directory exists in workspace roots."""
+    for label, root in (("work_dir", work_dir), ("readonly_dir", readonly_dir)):
+        if not root.exists():
+            continue
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        try:
+            root_dev = os.fstat(root_fd).st_dev
+
+            def _scan(dir_fd: int, prefix: str, *, _label: str = label, _root_dev: int = root_dev) -> None:
+                for name in sorted(os.listdir(dir_fd)):
+                    rel = f"{prefix}/{name}" if prefix else name
+                    if name in FORBIDDEN_WORKSPACE_DIRS:
+                        raise WorkspaceError(
+                            "WORKSPACE_CUSTOMIZATION_DIR_FORBIDDEN",
+                            f"forbidden customization/repo entry {rel!r} present in {_label}",
+                        )
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode) or st.st_dev != _root_dev:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        sub_fd = os.open(
+                            name, os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd
+                        )
+                        try:
+                            _scan(sub_fd, rel)
+                        finally:
+                            os.close(sub_fd)
+
+            _scan(root_fd, "")
+        finally:
+            os.close(root_fd)
 
 
 def write_session_record(config: StorageConfig, session: dict[str, Any]) -> Path:
@@ -703,9 +803,12 @@ def write_session_record(config: StorageConfig, session: dict[str, Any]) -> Path
 def remove_session_record(config: StorageConfig, session_id: str) -> None:
     if not _VALID_SESSION_ID_RE.fullmatch(session_id):
         return
-    path = _sessions_dir(config.state_root) / f"{session_id}.json"
-    with suppress(OSError):
-        path.unlink(missing_ok=True)
+    sdir = _sessions_dir(config.state_root)
+    for target in (sdir / f"{session_id}.json", sdir / f"{SESSION_SETTINGS_PREFIX}{session_id}.json"):
+        with suppress(OSError):
+            if target.exists() and not target.is_symlink():
+                os.chmod(target, 0o600)
+            target.unlink(missing_ok=True)
 
 
 def _verify_session_dict(
@@ -750,6 +853,16 @@ def _verify_session_dict(
                 "SESSION_AUTH_INVALID",
                 f"ancestor PID {pid} executable mismatch ({anc['exe_realpath']!r} != {exe_real!r})",
             )
+        recorded_settings = data.get("settings_path")
+        if recorded_settings is not None:
+            observed_settings = _extract_settings_arg_from_cmdline(anc.get("cmdline") or ())
+            if not observed_settings or os.path.normpath(observed_settings) != os.path.normpath(
+                str(recorded_settings)
+            ):
+                raise WorkspaceError(
+                    "SESSION_AUTH_INVALID",
+                    f"ancestor PID {pid} settings_path binding mismatch",
+                )
         return True, False
 
     if not is_process_identity_alive({"pid": pid, "boot_id": boot_id, "start_ticks": start_ticks}):
@@ -764,42 +877,75 @@ def find_matching_ancestor_session(
     expected_session_id: str | None = None,
     prune_dead: bool = True,
 ) -> dict[str, Any] | None:
-    """Locate an HMAC-verified active Research Workspace session matching our /proc lineage."""
+    """Locate an HMAC-verified active Research Workspace session matching our /proc lineage.
+
+    Strictly separates genuine non-research sessions (returns ``None``) from authentication-failed
+    Research Workspace sessions (raises ``SESSION_AUTH_INVALID`` and NEVER downgrades to ``None``).
+    """
+    lineage = collect_ancestor_lineage(start_pid=start_pid)
+    lineage_by_pid = {item["pid"]: item for item in lineage}
+    indicator_anc, indicated_sid, indicated_settings = _detect_research_session_indicator(
+        lineage, config.state_root
+    )
+
     sdir = _sessions_dir(config.state_root)
     if not sdir.exists() and not sdir.is_symlink():
         if expected_session_id is not None:
             raise WorkspaceError("SESSION_AUTH_INVALID", "no active session registry found")
+        if indicator_anc is not None:
+            raise WorkspaceError(
+                "SESSION_AUTH_INVALID",
+                f"research session indicator detected on ancestor PID {indicator_anc['pid']} "
+                "but session registry is missing; refusing downgrade to normal session",
+            )
         return None
 
     _ensure_private_dir(config.state_root, create=False)
     _ensure_private_dir(sdir, create=False)
     key = read_authority_key(config.state_root)
-    lineage = collect_ancestor_lineage(start_pid=start_pid)
-    lineage_by_pid = {item["pid"]: item for item in lineage}
 
-    if expected_session_id is not None:
-        if not _VALID_SESSION_ID_RE.fullmatch(expected_session_id):
-            raise WorkspaceError("SESSION_AUTH_INVALID", f"invalid session_id: {expected_session_id!r}")
-        spath = sdir / f"{expected_session_id}.json"
+    target_sid = expected_session_id or indicated_sid
+    if target_sid is not None:
+        if expected_session_id is not None and indicated_sid is not None and expected_session_id != indicated_sid:
+            raise WorkspaceError(
+                "SESSION_AUTH_INVALID",
+                f"expected session_id {expected_session_id!r} disagrees with ancestor cmdline indicator {indicated_sid!r}",
+            )
+        if not _VALID_SESSION_ID_RE.fullmatch(target_sid):
+            raise WorkspaceError("SESSION_AUTH_INVALID", f"invalid session_id: {target_sid!r}")
+        spath = sdir / f"{target_sid}.json"
         data = _read_json_safe(
             spath,
             missing_code="SESSION_AUTH_INVALID",
             unsafe_code="SESSION_AUTH_INVALID",
             corrupt_code="SESSION_AUTH_INVALID",
         )
-        if data.get("session_id") != expected_session_id:
+        if data.get("session_id") != target_sid:
             raise WorkspaceError("SESSION_AUTH_INVALID", "session_id mismatch in session record")
         matched, _stale = _verify_session_dict(data, key, lineage_by_pid)
         if not matched:
             raise WorkspaceError(
                 "SESSION_AUTH_INVALID",
-                f"caller process lineage does not match registered session {expected_session_id!r}",
+                f"caller process lineage does not match registered session {target_sid!r}",
             )
+        if indicator_anc is not None and data.get("pid") != indicator_anc["pid"]:
+            raise WorkspaceError(
+                "SESSION_AUTH_INVALID",
+                "registered session PID does not match research-session cmdline ancestor",
+            )
+        if (
+            indicated_settings is not None
+            and data.get("settings_path")
+            and os.path.normpath(str(data["settings_path"])) != indicated_settings
+        ):
+            raise WorkspaceError("SESSION_AUTH_INVALID", "session settings_path binding mismatch")
         return data
 
     matches: list[dict[str, Any]] = []
     for entry in sorted(sdir.iterdir()):
         if entry.name.startswith(".") and ".tmp." in entry.name:
+            continue
+        if entry.name.startswith(SESSION_SETTINGS_PREFIX):
             continue
         if not entry.name.endswith(".json"):
             continue
@@ -817,10 +963,211 @@ def find_matching_ancestor_session(
                 entry.unlink(missing_ok=True)
 
     if not matches:
+        if indicator_anc is not None:
+            raise WorkspaceError(
+                "SESSION_AUTH_INVALID",
+                f"research session indicator detected on ancestor PID {indicator_anc['pid']} "
+                "with no verified matching session record; refusing downgrade to normal session",
+            )
         return None
     if len(matches) > 1:
         raise WorkspaceError("SESSION_AUTH_AMBIGUOUS", "multiple active ancestor research sessions found")
     return matches[0]
+
+
+def _require_no_conflicting_active_session(
+    record: dict[str, Any],
+    *,
+    allowed_session_id: str | None = None,
+) -> None:
+    active_sess = record.get("active_session")
+    if active_sess is None:
+        return
+    if not isinstance(active_sess, dict):
+        raise WorkspaceError("WORKSPACE_CORRUPT_STATE", "active_session field in manifest is malformed")
+    active_sid = str(active_sess.get("session_id") or "")
+    client_alive = is_process_identity_alive(active_sess.get("client_process"))
+    launcher_alive = is_process_identity_alive(active_sess.get("launcher_process"))
+    if allowed_session_id is not None and active_sid == allowed_session_id:
+        if active_sess.get("phase") == "RUNNING" and not client_alive:
+            raise WorkspaceError(
+                "WORKSPACE_RECOVERY_REQUIRED",
+                f"active research session {active_sid!r} client process is no longer alive; run `recover`",
+            )
+        return
+    if client_alive or launcher_alive:
+        raise WorkspaceError(
+            "WORKSPACE_SESSION_ACTIVE",
+            f"workspace {record['workspace_id']!r} already has an active research session ({active_sid})",
+        )
+    raise WorkspaceError(
+        "WORKSPACE_RECOVERY_REQUIRED",
+        f"workspace {record['workspace_id']!r} has an unsettled dead research session ({active_sid}); "
+        "run `research-workspace recover` first",
+    )
+
+
+def claim_workspace_session(
+    config: StorageConfig,
+    workspace_id: str,
+    *,
+    session_id: str,
+    client_id: str,
+    launcher_process: dict[str, Any],
+    settings_path: str,
+    hook_fingerprint: str,
+    hook_exe_realpath: str | None = None,
+) -> dict[str, Any]:
+    """Atomically claim the single active outer research session slot on ``workspace_id``."""
+    if not _VALID_SESSION_ID_RE.fullmatch(session_id):
+        raise WorkspaceError("INVALID_SESSION_ID", f"invalid session_id: {session_id!r}")
+    _ws_dir, _mpath, _apath, lock_path = _workspace_paths(config.state_root, workspace_id)
+    now = _now_iso()
+    with _file_lock(lock_path):
+        record, key, manifest_path, audit_path, _lp = load_and_verify_workspace(
+            config, workspace_id, verify_readonly_snapshot=True
+        )
+        if record["state"] == "ARCHIVED":
+            raise WorkspaceError("WORKSPACE_ARCHIVED", f"workspace {workspace_id!r} is ARCHIVED")
+        if record.get("active_execution") is not None or record.get("active_delivery") is not None:
+            raise WorkspaceError(
+                "WORKSPACE_BUSY_OR_RECOVERY_REQUIRED",
+                f"workspace {workspace_id!r} has an active execution or delivery; wait or run `recover`",
+            )
+        _require_no_conflicting_active_session(record)
+        work_dir = Path(record["work_dir"]).resolve(strict=True)
+        readonly_dir = Path(record["readonly_dir"]).resolve(strict=True)
+        verify_workspace_no_customization_dirs(work_dir, readonly_dir)
+
+        record["active_session"] = {
+            "session_id": session_id,
+            "client_id": client_id,
+            "phase": "STARTING",
+            "launcher_process": launcher_process,
+            "client_process": None,
+            "exe_realpath": None,
+            "settings_path": settings_path,
+            "hook_fingerprint": hook_fingerprint,
+            "hook_exe_realpath": hook_exe_realpath,
+            "started_at": now,
+        }
+        record["state"] = "ACTIVE"
+        record["updated_at"] = now
+        _sign_and_write_manifest(manifest_path, record, key)
+        _append_audit_chained(
+            audit_path,
+            key,
+            {
+                "at": now,
+                "event": "session_claim",
+                "workspace_id": workspace_id,
+                "session_id": session_id,
+                "client_id": client_id,
+                "hook_fingerprint": hook_fingerprint,
+                "state": "ACTIVE",
+            },
+        )
+    return record
+
+
+def bind_workspace_session_client(
+    config: StorageConfig,
+    workspace_id: str,
+    *,
+    session_id: str,
+    client_process: dict[str, Any],
+    exe_realpath: str,
+) -> Path:
+    """Bind the live client process into ``manifest.active_session`` and write signed session record."""
+    _ws_dir, _mpath, _apath, lock_path = _workspace_paths(config.state_root, workspace_id)
+    now = _now_iso()
+    with _file_lock(lock_path):
+        record, key, manifest_path, audit_path, _lp = load_and_verify_workspace(
+            config, workspace_id, verify_readonly_snapshot=False
+        )
+        active_sess = record.get("active_session")
+        if not isinstance(active_sess, dict) or active_sess.get("session_id") != session_id:
+            raise WorkspaceError("WORKSPACE_CONFLICT", f"active_session claim lost for {session_id!r}")
+        active_sess["phase"] = "RUNNING"
+        active_sess["client_process"] = client_process
+        active_sess["exe_realpath"] = exe_realpath
+        record["updated_at"] = now
+        _sign_and_write_manifest(manifest_path, record, key)
+        session_file = write_session_record(
+            config,
+            {
+                "session_id": session_id,
+                "workspace_id": workspace_id,
+                "client_id": active_sess["client_id"],
+                "pid": client_process["pid"],
+                "boot_id": client_process["boot_id"],
+                "start_ticks": client_process["start_ticks"],
+                "exe_realpath": exe_realpath,
+                "work_dir": str(Path(record["work_dir"]).resolve(strict=True)),
+                "readonly_dir": str(Path(record["readonly_dir"]).resolve(strict=True)),
+                "grant_sha256": record["grant_sha256"],
+                "settings_path": active_sess.get("settings_path"),
+                "hook_fingerprint": active_sess.get("hook_fingerprint"),
+                "hook_exe_realpath": active_sess.get("hook_exe_realpath"),
+                "require_active_session": True,
+            },
+        )
+        _append_audit_chained(
+            audit_path,
+            key,
+            {
+                "at": now,
+                "event": "session_bind",
+                "workspace_id": workspace_id,
+                "session_id": session_id,
+                "client_pid": client_process["pid"],
+            },
+        )
+    return session_file
+
+
+def release_workspace_session(
+    config: StorageConfig,
+    workspace_id: str,
+    *,
+    session_id: str,
+    exit_code: int | None = None,
+) -> None:
+    """Release the active outer research session claim AFTER the client process has terminated."""
+    remove_session_record(config, session_id)
+    _ws_dir, _mpath, _apath, lock_path = _workspace_paths(config.state_root, workspace_id)
+    now = _now_iso()
+    with _file_lock(lock_path):
+        try:
+            record, key, manifest_path, audit_path, _lp = load_and_verify_workspace(
+                config, workspace_id, verify_readonly_snapshot=False
+            )
+        except WorkspaceError:
+            return
+        active_sess = record.get("active_session")
+        if not isinstance(active_sess, dict) or active_sess.get("session_id") != session_id:
+            return
+        record["active_session"] = None
+        if (
+            record["state"] != "ARCHIVED"
+            and record.get("active_execution") is None
+            and record.get("active_delivery") is None
+        ):
+            record["state"] = "RETAINED"
+        record["updated_at"] = now
+        _sign_and_write_manifest(manifest_path, record, key)
+        _append_audit_chained(
+            audit_path,
+            key,
+            {
+                "at": now,
+                "event": "session_end",
+                "workspace_id": workspace_id,
+                "session_id": session_id,
+                "exit_code": exit_code,
+                "state": record["state"],
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2616,6 +2963,7 @@ def register_workspace(
             "readonly_snapshot_sha256": readonly_snapshot_sha,
             "grant": grant,
             "grant_sha256": grant_sha,
+            "active_session": None,
             "active_execution": None,
             "active_delivery": None,
             "executions": [],
@@ -2659,6 +3007,7 @@ def execute_in_workspace(
     escalation_args: argparse.Namespace | None = None,
     timeout_seconds: float | None = None,
     rel_cwd: str | None = None,
+    allowed_active_session_id: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     # Step 0: fail-closed bwrap probe BEFORE acquiring workspace claim or WC admission.
     bwrap_bin = verify_bwrap(config)
@@ -2673,6 +3022,7 @@ def execute_in_workspace(
             _check_no_privilege_escalation(record, escalation_args, audit_path, key)
         if record["state"] == "ARCHIVED":
             raise WorkspaceError("WORKSPACE_ARCHIVED", f"workspace {workspace_id} is ARCHIVED and terminal")
+        _require_no_conflicting_active_session(record, allowed_session_id=allowed_active_session_id)
         if record.get("active_execution") is not None or record.get("active_delivery") is not None:
             raise WorkspaceError(
                 "WORKSPACE_BUSY_OR_RECOVERY_REQUIRED",
@@ -2897,7 +3247,8 @@ def execute_in_workspace(
         cur, key, manifest_path, audit_path, _lp = load_and_verify_workspace(
             config, workspace_id, verify_readonly_snapshot=False
         )
-        cur["state"] = "RETAINED"
+        post_state = "ACTIVE" if cur.get("active_session") is not None else "RETAINED"
+        cur["state"] = post_state
         cur["updated_at"] = finished_at
         cur["active_execution"] = None
         cur["executions"].append(summary)
@@ -2909,7 +3260,7 @@ def execute_in_workspace(
                 "at": finished_at,
                 "event": f"{event_name}_finish",
                 "workspace_id": workspace_id,
-                "state": "RETAINED",
+                "state": post_state,
                 "request_id": request_id,
                 "exit_code": child_rc,
                 "timed_out": timed_out,
@@ -2918,7 +3269,7 @@ def execute_in_workspace(
         )
     if timed_out:
         raise WorkspaceError("EXECUTION_TIMEOUT", f"sandbox execution timed out after {timeout_seconds}s", exit_code=124)
-    return child_rc, {"ok": child_rc == 0, "command": event_name, "execution": summary, "state": "RETAINED"}
+    return child_rc, {"ok": child_rc == 0, "command": event_name, "execution": summary, "state": post_state}
 
 
 def _reconcile_wc_row(
@@ -2998,12 +3349,14 @@ def recover_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
             raise WorkspaceError("WORKSPACE_ARCHIVED", "archived workspace cannot be recovered")
         active_exec = record.get("active_execution")
         active_deliv = record.get("active_delivery")
-        if active_exec is None and active_deliv is None:
+        active_sess = record.get("active_session")
+        if active_exec is None and active_deliv is None and active_sess is None:
             return {
                 "ok": True,
                 "command": "recover",
                 "workspace_id": record["workspace_id"],
                 "recovered": False,
+                "recovered_session": False,
                 "state": record["state"],
                 "grant_sha256": record["grant_sha256"],
             }
@@ -3019,6 +3372,14 @@ def recover_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
             raise WorkspaceError(
                 "RECOVERY_BLOCKED_LIVE_PROCESS",
                 f"refusing recovery: delivery process is still alive (delivery_id={active_deliv.get('delivery_id')})",
+            )
+        if active_sess is not None and (
+            is_process_identity_alive(active_sess.get("client_process"))
+            or is_process_identity_alive(active_sess.get("launcher_process"))
+        ):
+            raise WorkspaceError(
+                "RECOVERY_BLOCKED_LIVE_PROCESS",
+                f"refusing recovery: research session process is still alive (session_id={active_sess.get('session_id')})",
             )
         expected_version = record["record_version"]
 
@@ -3081,6 +3442,11 @@ def recover_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
                     "note": "delivery interrupted before completion; never marked DELIVERED",
                 }
             )
+        if active_sess is not None:
+            dead_sid = str(active_sess.get("session_id") or "")
+            if dead_sid:
+                remove_session_record(config, dead_sid)
+            cur["active_session"] = None
         cur["state"] = "RETAINED"
         cur["updated_at"] = now
         _sign_and_write_manifest(manifest_path, cur, key)
@@ -3094,6 +3460,7 @@ def recover_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
                 "state": "RETAINED",
                 "recovered_execution": active_exec is not None,
                 "recovered_delivery": active_deliv is not None,
+                "recovered_session": active_sess is not None,
                 "grant_sha256": cur["grant_sha256"],
                 "wc_recovery_code": wc_decision.get("code"),
             },
@@ -3105,6 +3472,7 @@ def recover_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
         "recovered": True,
         "recovered_execution": active_exec is not None,
         "recovered_delivery": active_deliv is not None,
+        "recovered_session": active_sess is not None,
         "state": "RETAINED",
         "grant_sha256": cur["grant_sha256"],
         "wc_recovery_decision": wc_decision,
@@ -3129,6 +3497,7 @@ def deliver_from_workspace(
         )
         if record["state"] == "ARCHIVED":
             raise WorkspaceError("WORKSPACE_ARCHIVED", "archived workspace cannot deliver artifacts")
+        _require_no_conflicting_active_session(record)
         if record.get("active_execution") is not None or record.get("active_delivery") is not None:
             raise WorkspaceError(
                 "WORKSPACE_BUSY_OR_RECOVERY_REQUIRED",
@@ -3435,6 +3804,7 @@ def retain_workspace(config: StorageConfig, workspace_id: str, *, note: str = ""
         )
         if record["state"] == "ARCHIVED":
             raise WorkspaceError("WORKSPACE_ARCHIVED", "archived workspace cannot transition back to RETAINED")
+        _require_no_conflicting_active_session(record)
         if record.get("active_execution") is not None or record.get("active_delivery") is not None:
             raise WorkspaceError("WORKSPACE_BUSY_OR_RECOVERY_REQUIRED", "cannot retain while execution or delivery is active")
         record["state"] = "RETAINED"
@@ -3466,6 +3836,7 @@ def archive_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
                 "WORKSPACE_ARCHIVED",
                 f"workspace {workspace_id} is already ARCHIVED and terminal",
             )
+        _require_no_conflicting_active_session(record)
         if record.get("active_execution") is not None or record.get("active_delivery") is not None:
             raise WorkspaceError(
                 "WORKSPACE_BUSY_OR_RECOVERY_REQUIRED",
@@ -3482,6 +3853,8 @@ def archive_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
             "files": manifest,
         }
         _sign_and_write_manifest(manifest_path, record, key)
+        if work_dir.is_dir():
+            _seal_readonly_tree(work_dir)
         _append_audit_chained(
             audit_path,
             key,
@@ -3554,6 +3927,7 @@ def resume_workspace(
                 raise WorkspaceError("WORKSPACE_ARCHIVED", "archived workspace cannot be resumed")
             if escalation_args is not None:
                 _check_no_privilege_escalation(record, escalation_args, audit_path, key)
+            _require_no_conflicting_active_session(record)
             if record.get("active_execution") is not None or record.get("active_delivery") is not None:
                 raise WorkspaceError(
                     "WORKSPACE_BUSY_OR_RECOVERY_REQUIRED",
@@ -3624,12 +3998,21 @@ def session_exec_command(
         raise WorkspaceError("INVALID_COMMAND", "decoded shell command must be non-empty without NUL bytes")
 
     workspace_id = str(session["workspace_id"])
-    # Cross-check session grant digest against live manifest before running.
+    # Cross-check session grant digest, active_session, and ARCHIVED state against live manifest.
     record, _key, _mp, _ap, _lp = load_and_verify_workspace(
         config, workspace_id, verify_readonly_snapshot=True
     )
+    if record["state"] == "ARCHIVED":
+        raise WorkspaceError("WORKSPACE_ARCHIVED", f"workspace {workspace_id!r} is ARCHIVED")
     if record["grant_sha256"] != session.get("grant_sha256"):
         raise WorkspaceError("SESSION_AUTH_INVALID", "session grant_sha256 does not match workspace manifest")
+    if session.get("require_active_session") is True:
+        active_sess = record.get("active_session")
+        if not isinstance(active_sess, dict) or active_sess.get("session_id") != session_id:
+            raise WorkspaceError(
+                "SESSION_AUTH_INVALID",
+                f"workspace {workspace_id!r} active_session does not match session {session_id!r}",
+            )
 
     run_id = f"rws-sexec-{secrets.token_hex(6)}"
     return execute_in_workspace(
@@ -3642,6 +4025,7 @@ def session_exec_command(
         event_name="session_exec",
         timeout_seconds=timeout_seconds,
         rel_cwd=rel_cwd,
+        allowed_active_session_id=session_id,
     )
 
 
@@ -3718,7 +4102,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins = sub.add_parser("inspect", help="inspect workspace manifest, HMAC authority, and audit chain")
     p_ins.add_argument("--workspace-id", required=True)
 
-    sub.add_parser("guard-hook", help="authoritative AGY PreToolUse guard for Research Workspace sessions")
+    p_gh = sub.add_parser("guard-hook", help="authoritative AGY PreToolUse guard for Research Workspace sessions")
+    p_gh.add_argument(
+        "--protocol-check",
+        action="store_true",
+        help="emit guard hook protocol/version identity JSON and exit without reading stdin",
+    )
 
     p_sexec = sub.add_parser("_session-exec", help="internal lineage-verified sandbox runner for guarded AGY sessions")
     p_sexec.add_argument("--session-id", required=True)
@@ -3735,8 +4124,15 @@ def main(argv: list[str] | None = None, *, _config: StorageConfig | None = None)
     config = _config if _config is not None else StorageConfig()
     try:
         if args.subcommand == "guard-hook":
-            from agent_toolchain.research_guard import GuardConfig, run_guard_hook
+            from agent_toolchain.research_guard import (
+                GuardConfig,
+                guard_protocol_info,
+                run_guard_hook,
+            )
 
+            if args.protocol_check:
+                print(json.dumps(guard_protocol_info(), ensure_ascii=False, sort_keys=True))
+                return 0
             return run_guard_hook(config=GuardConfig(storage=config))
 
         if args.subcommand == "_session-exec":

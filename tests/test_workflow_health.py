@@ -618,6 +618,60 @@ class WorkflowHealthTests(unittest.TestCase):
         self.assertEqual(qcn_bad["status"], "FAIL")
         self.assertEqual(qcn_bad["qoder_cn"]["unexpected"], ["unauthorized-skill"])
         self.assertTrue(any("QoderCN" in e for e in qcn_bad["errors"]))
+        (qcn_skills / "unauthorized-skill").unlink()
+
+        # 5. AGY research-workspace-guard hook check: valid PASS, disabled/narrowed/missing-exe FAIL!
+        hooks_path = self.root / ".gemini/config/hooks.json"
+        hooks_path.parent.mkdir(parents=True, exist_ok=True)
+        fake_rw = self.root / "bin/research-workspace"
+        fake_rw.parent.mkdir(parents=True, exist_ok=True)
+        fake_rw.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_rw, 0o755)
+        hooks_path.write_text(
+            json.dumps(
+                {
+                    "research-workspace-guard": {
+                        "enabled": True,
+                        "PreToolUse": [
+                            {
+                                "matcher": "*",
+                                "hooks": [{"type": "command", "command": f"{fake_rw} guard-hook"}],
+                            }
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(hooks_path, 0o600)
+        if Path("/usr/bin/bwrap").is_file():
+            hook_ok = health.research_workspace_state(home_dir=self.root)
+            self.assertEqual(hook_ok["status"], "PASS", hook_ok)
+            self.assertTrue(hook_ok["agy_hook"]["registered"])
+            self.assertTrue(hook_ok["agy_hook"]["enabled"])
+            self.assertTrue(hook_ok["agy_hook"]["matcher_ok"])
+            self.assertTrue(hook_ok["agy_hook"]["executable_ok"])
+
+        hooks_path.write_text(
+            json.dumps(
+                {
+                    "research-workspace-guard": {
+                        "enabled": False,
+                        "PreToolUse": [
+                            {
+                                "matcher": "run_command",
+                                "hooks": [{"type": "command", "command": f"{fake_rw} guard-hook"}],
+                            }
+                        ],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        hook_bad = health.research_workspace_state(home_dir=self.root)
+        self.assertEqual(hook_bad["status"], "FAIL")
+        self.assertFalse(hook_bad["agy_hook"]["enabled"])
+        self.assertFalse(hook_bad["agy_hook"]["matcher_ok"])
 
 
 if __name__ == "__main__":

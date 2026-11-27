@@ -39,11 +39,30 @@ from typing import Any
 import urllib.parse
 
 MAX_REQUEST_BYTES = 64 * 1024
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_RESPONSE_BYTES = 50 * 1024 * 1024
+MAX_POST_BODY_BYTES = 8 * 1024
+MAX_REFERER_BYTES = 2048
 MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT_SECONDS = 15.0
 MAX_TIMEOUT_SECONDS = 60.0
-ALLOWED_METHODS = frozenset({"GET", "HEAD"})
+ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST"})
+ALLOWED_POST_CONTENT_TYPES = frozenset(
+    {
+        "application/x-www-form-urlencoded",
+        "application/json",
+    }
+)
+ALLOWED_UDS_REQUEST_KEYS = frozenset(
+    {
+        "url",
+        "method",
+        "timeout",
+        "max_bytes",
+        "referer",
+        "content_type",
+        "body_b64",
+    }
+)
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 # Hardcoded outer-session AGY model API host allowlist (zero overlap with public-data egress).
@@ -237,6 +256,146 @@ def validate_egress_url(
     return parsed, resolved_ips
 
 
+def validate_egress_referer(
+    referer: str,
+    *,
+    allowed_domains: tuple[str, ...],
+) -> str:
+    """Validate an optional Referer header: https-only, zero CRLF/control chars, allowlisted host."""
+    if not isinstance(referer, str) or not referer.strip() or len(referer) > MAX_REFERER_BYTES:
+        raise EgressPolicyError(
+            "EGRESS_REFERER_INVALID",
+            f"Referer must be a non-empty string <= {MAX_REFERER_BYTES} chars",
+            400,
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in referer):
+        raise EgressPolicyError(
+            "EGRESS_REFERER_INVALID",
+            "Referer contains forbidden control or newline characters",
+            400,
+        )
+    cleaned = referer.strip()
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError as exc:
+        raise EgressPolicyError("EGRESS_REFERER_INVALID", f"invalid Referer URL: {exc}", 400) from exc
+
+    if parsed.scheme.lower() != "https":
+        raise EgressPolicyError(
+            "EGRESS_REFERER_INVALID",
+            f"Referer must use https:// scheme (got {parsed.scheme!r})",
+            403,
+        )
+    if parsed.username or parsed.password:
+        raise EgressPolicyError("EGRESS_REFERER_INVALID", "Referer userinfo is forbidden", 403)
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise EgressPolicyError("EGRESS_REFERER_INVALID", "Referer missing hostname", 400)
+
+    stripped_host = hostname.strip("[]")
+    try:
+        ipaddress.ip_address(stripped_host)
+    except ValueError:
+        pass
+    else:
+        raise EgressPolicyError("EGRESS_REFERER_NOT_ALLOWED", f"raw IP Referer blocked: {hostname}", 403)
+
+    if (
+        hostname in {"localhost", "localhost.localdomain"}
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+        or hostname.endswith(".localhost")
+    ):
+        raise EgressPolicyError("EGRESS_REFERER_NOT_ALLOWED", f"internal Referer blocked: {hostname}", 403)
+
+    if not _domain_allowed(hostname, allowed_domains):
+        raise EgressPolicyError(
+            "EGRESS_REFERER_NOT_ALLOWED",
+            f"Referer host {hostname!r} is not in allowed_domains",
+            403,
+        )
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise EgressPolicyError("EGRESS_REFERER_INVALID", f"invalid Referer port: {exc}", 403) from exc
+    if port != 443:
+        raise EgressPolicyError("EGRESS_REFERER_INVALID", f"Referer port must be 443 (got {port})", 403)
+    return cleaned
+
+
+def _validate_post_content_type(content_type: str | None) -> tuple[str, str]:
+    """Validate controlled POST Content-Type strictly against allowed query media types."""
+    if not isinstance(content_type, str) or not content_type.strip() or len(content_type) > 128:
+        raise EgressPolicyError(
+            "EGRESS_CONTENT_TYPE_FORBIDDEN",
+            "POST requires Content-Type in {application/x-www-form-urlencoded, application/json}",
+            403,
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in content_type):
+        raise EgressPolicyError(
+            "EGRESS_CONTENT_TYPE_FORBIDDEN",
+            "Content-Type contains forbidden control characters",
+            400,
+        )
+    parts = [part.strip() for part in content_type.split(";")]
+    media_type = parts[0].lower()
+    if media_type not in ALLOWED_POST_CONTENT_TYPES:
+        raise EgressPolicyError(
+            "EGRESS_CONTENT_TYPE_FORBIDDEN",
+            f"POST Content-Type {media_type!r} is not permitted",
+            403,
+        )
+    params = [p for p in parts[1:] if p]
+    if len(params) > 1:
+        raise EgressPolicyError(
+            "EGRESS_CONTENT_TYPE_FORBIDDEN",
+            "POST Content-Type allows at most an optional charset=utf-8 parameter",
+            403,
+        )
+    if params:
+        k, sep, v = params[0].partition("=")
+        if not sep or k.strip().lower() != "charset" or v.strip().strip('"').lower() != "utf-8":
+            raise EgressPolicyError(
+                "EGRESS_CONTENT_TYPE_FORBIDDEN",
+                f"unsupported Content-Type parameter: {params[0]!r}",
+                403,
+            )
+        return media_type, f"{media_type}; charset=utf-8"
+    return media_type, media_type
+
+
+def _validate_post_body(body: bytes | None, media_type: str) -> bytes:
+    if body is None:
+        raw = b""
+    elif isinstance(body, bytes):
+        raw = body
+    else:
+        raise EgressPolicyError("EGRESS_INVALID_POST_BODY", "POST body must be bytes", 400)
+    if len(raw) > MAX_POST_BODY_BYTES:
+        raise EgressPolicyError(
+            "EGRESS_REQUEST_BODY_TOO_LARGE",
+            f"POST request body exceeds {MAX_POST_BODY_BYTES} bytes (got {len(raw)})",
+            413,
+        )
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EgressPolicyError("EGRESS_INVALID_POST_BODY", f"POST body must be valid UTF-8: {exc}", 400) from exc
+    if "\x00" in decoded:
+        raise EgressPolicyError("EGRESS_INVALID_POST_BODY", "POST body must not contain NUL bytes", 400)
+    if media_type == "application/json":
+        if not decoded.strip():
+            raise EgressPolicyError("EGRESS_INVALID_POST_BODY", "application/json POST body must be non-empty JSON", 400)
+        try:
+            json.loads(decoded)
+        except json.JSONDecodeError as exc:
+            raise EgressPolicyError("EGRESS_INVALID_POST_BODY", f"invalid JSON POST body: {exc}", 400) from exc
+    elif media_type == "application/x-www-form-urlencoded":
+        if "\r" in decoded or "\n" in decoded:
+            raise EgressPolicyError("EGRESS_INVALID_POST_BODY", "form POST body must not contain CR/LF", 400)
+    return raw
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection that connects directly to a pre-validated IP with SNI & cert verification."""
 
@@ -359,16 +518,19 @@ def perform_controlled_fetch(
     allowed_domains: tuple[str, ...],
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int = MAX_RESPONSE_BYTES,
+    referer: str | None = None,
+    body: bytes | None = None,
+    content_type: str | None = None,
     resolver: Callable[..., list[Any]] = socket.getaddrinfo,
     connector: Callable[[tuple[str, int], float], socket.socket] = socket.create_connection,
     ssl_context: ssl.SSLContext | None = None,
 ) -> dict[str, Any]:
-    """Execute one DNS-pinned, proxy-free HTTPS GET/HEAD fetch with binary integrity."""
+    """Execute one DNS-pinned, proxy-free HTTPS GET/HEAD/POST fetch with binary integrity."""
     norm_method = method.upper()
     if norm_method not in ALLOWED_METHODS:
         raise EgressPolicyError(
             "EGRESS_METHOD_BLOCKED",
-            f"only GET/HEAD are permitted (got {norm_method!r})",
+            f"only GET/HEAD/POST are permitted (got {norm_method!r})",
             403,
         )
     if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
@@ -383,6 +545,23 @@ def perform_controlled_fetch(
             f"max_bytes must be in [1, {MAX_RESPONSE_BYTES}]",
             400,
         )
+
+    valid_referer: str | None = None
+    if referer is not None:
+        valid_referer = validate_egress_referer(referer, allowed_domains=allowed_domains)
+
+    post_body: bytes | None = None
+    post_ct_header: str | None = None
+    if norm_method == "POST":
+        media_type, post_ct_header = _validate_post_content_type(content_type)
+        post_body = _validate_post_body(body, media_type)
+    else:
+        if body is not None or content_type is not None:
+            raise EgressPolicyError(
+                "EGRESS_BODY_FORBIDDEN",
+                f"{norm_method} requests must not carry body or content_type",
+                400,
+            )
 
     context = ssl_context if ssl_context is not None else _default_ssl_context()
     current_url = url
@@ -409,12 +588,26 @@ def perform_controlled_fetch(
                 "Accept-Encoding": "identity",
                 "Connection": "close",
             }
-            conn.request(norm_method, target, headers=headers)
+            if valid_referer is not None:
+                headers["Referer"] = valid_referer
+            if norm_method == "POST":
+                assert post_ct_header is not None and post_body is not None
+                headers["Content-Type"] = post_ct_header
+                headers["Content-Length"] = str(len(post_body))
+                conn.request("POST", target, body=post_body, headers=headers)
+            else:
+                conn.request(norm_method, target, headers=headers)
             resp = conn.getresponse()
             status = int(resp.status)
-            content_type = resp.getheader("Content-Type") or ""
+            resp_content_type = resp.getheader("Content-Type") or ""
 
             if status in REDIRECT_STATUSES:
+                if norm_method == "POST":
+                    raise EgressPolicyError(
+                        "EGRESS_POST_REDIRECT_FORBIDDEN",
+                        f"redirects are forbidden for controlled POST queries (status={status})",
+                        403,
+                    )
                 if hop >= MAX_REDIRECTS:
                     raise EgressPolicyError(
                         "EGRESS_TOO_MANY_REDIRECTS",
@@ -447,7 +640,7 @@ def perform_controlled_fetch(
                     "final_url": current_url,
                     "resolved_ips": resolved_ips,
                     "connected_ip": connected_ip,
-                    "content_type": content_type,
+                    "content_type": resp_content_type,
                     "declared_content_length": declared_len,
                     "body_bytes_len": 0,
                     "complete": False,
@@ -455,7 +648,7 @@ def perform_controlled_fetch(
                 }
 
             if norm_method == "HEAD":
-                body = b""
+                resp_body = b""
             else:
                 buf = bytearray()
                 try:
@@ -474,7 +667,7 @@ def perform_controlled_fetch(
                                 "final_url": current_url,
                                 "resolved_ips": resolved_ips,
                                 "connected_ip": connected_ip,
-                                "content_type": content_type,
+                                "content_type": resp_content_type,
                                 "declared_content_length": declared_len,
                                 "body_bytes_len": max_bytes,
                                 "complete": False,
@@ -489,26 +682,26 @@ def perform_controlled_fetch(
                         "final_url": current_url,
                         "resolved_ips": resolved_ips,
                         "connected_ip": connected_ip,
-                        "content_type": content_type,
+                        "content_type": resp_content_type,
                         "declared_content_length": declared_len,
                         "body_bytes_len": len(exc.partial),
                         "complete": False,
                         "truncated": True,
                     }
 
-                body = bytes(buf)
-                if declared_len is not None and len(body) != declared_len:
+                resp_body = bytes(buf)
+                if declared_len is not None and len(resp_body) != declared_len:
                     return {
                         "ok": False,
                         "status": status,
                         "code": "EGRESS_INCOMPLETE_RESPONSE",
-                        "reason": f"upstream closed early ({len(body)} of {declared_len} bytes)",
+                        "reason": f"upstream closed early ({len(resp_body)} of {declared_len} bytes)",
                         "final_url": current_url,
                         "resolved_ips": resolved_ips,
                         "connected_ip": connected_ip,
-                        "content_type": content_type,
+                        "content_type": resp_content_type,
                         "declared_content_length": declared_len,
-                        "body_bytes_len": len(body),
+                        "body_bytes_len": len(resp_body),
                         "complete": False,
                         "truncated": True,
                     }
@@ -521,14 +714,14 @@ def perform_controlled_fetch(
                         "final_url": current_url,
                         "resolved_ips": resolved_ips,
                         "connected_ip": connected_ip,
-                        "content_type": content_type,
+                        "content_type": resp_content_type,
                         "declared_content_length": declared_len,
-                        "body_bytes_len": len(body),
+                        "body_bytes_len": len(resp_body),
                         "complete": False,
                         "truncated": True,
                     }
 
-            body_sha = hashlib.sha256(body).hexdigest()
+            body_sha = hashlib.sha256(resp_body).hexdigest()
             if status >= 400:
                 return {
                     "ok": False,
@@ -538,9 +731,9 @@ def perform_controlled_fetch(
                     "final_url": current_url,
                     "resolved_ips": resolved_ips,
                     "connected_ip": connected_ip,
-                    "content_type": content_type,
+                    "content_type": resp_content_type,
                     "declared_content_length": declared_len,
-                    "body_bytes_len": len(body),
+                    "body_bytes_len": len(resp_body),
                     "body_sha256": body_sha,
                     "complete": True,
                     "truncated": False,
@@ -552,11 +745,11 @@ def perform_controlled_fetch(
                 "final_url": current_url,
                 "resolved_ips": resolved_ips,
                 "connected_ip": connected_ip,
-                "content_type": content_type,
+                "content_type": resp_content_type,
                 "declared_content_length": declared_len,
-                "body_bytes_len": len(body),
+                "body_bytes_len": len(resp_body),
                 "body_sha256": body_sha,
-                "body_b64": base64.b64encode(body).decode("ascii"),
+                "body_b64": base64.b64encode(resp_body).decode("ascii"),
                 "complete": True,
                 "truncated": False,
             }
@@ -629,20 +822,62 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
             )
             return
 
+        unknown_keys = sorted(set(payload.keys()) - ALLOWED_UDS_REQUEST_KEYS)
+        if unknown_keys:
+            is_header_attempt = any(
+                k.lower() in {"headers", "header", "authorization", "cookie", "cookies"}
+                or "auth" in k.lower()
+                or "cookie" in k.lower()
+                for k in unknown_keys
+            )
+            code = "EGRESS_CUSTOM_HEADERS_FORBIDDEN" if is_header_attempt else "EGRESS_INVALID_REQUEST"
+            status_code = 403 if is_header_attempt else 400
+            self._reply(
+                {
+                    "ok": False,
+                    "status": status_code,
+                    "code": code,
+                    "reason": f"unsupported or forbidden request fields: {', '.join(unknown_keys)}",
+                    "complete": False,
+                    "truncated": False,
+                }
+            )
+            return
+
         url = payload.get("url", "")
         method = str(payload.get("method", "GET"))
+        referer = payload.get("referer")
+        req_content_type = payload.get("content_type")
+        req_body_b64 = payload.get("body_b64")
+        req_body_bytes: bytes | None = None
         try:
             req_timeout = float(payload.get("timeout", DEFAULT_TIMEOUT_SECONDS))
             timeout = min(max(req_timeout, 0.1), MAX_TIMEOUT_SECONDS)
             req_max = payload.get("max_bytes")
             max_bytes = server.max_bytes if req_max is None else min(int(req_max), server.max_bytes)
+            if req_body_b64 is not None:
+                if not isinstance(req_body_b64, str):
+                    raise ValueError("body_b64 must be a base64 string")
+                if len(req_body_b64) > ((MAX_POST_BODY_BYTES + 3) * 4 // 3) + 16:
+                    self._reply(
+                        {
+                            "ok": False,
+                            "status": 413,
+                            "code": "EGRESS_REQUEST_BODY_TOO_LARGE",
+                            "reason": f"POST request body exceeds {MAX_POST_BODY_BYTES} bytes",
+                            "complete": False,
+                            "truncated": False,
+                        }
+                    )
+                    return
+                req_body_bytes = base64.b64decode(req_body_b64.encode("ascii"), validate=True)
         except (TypeError, ValueError) as exc:
             self._reply(
                 {
                     "ok": False,
                     "status": 400,
                     "code": "EGRESS_INVALID_REQUEST",
-                    "reason": f"invalid numeric field: {exc}",
+                    "reason": f"invalid request field: {exc}",
                     "complete": False,
                     "truncated": False,
                 }
@@ -654,6 +889,8 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
             "event": "egress_request",
             "method": method.upper(),
             "url": url,
+            "has_referer": referer is not None,
+            "request_body_bytes": len(req_body_bytes) if req_body_bytes is not None else 0,
         }
         try:
             response = perform_controlled_fetch(
@@ -662,6 +899,9 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
                 allowed_domains=server.allowed_domains,
                 timeout=timeout,
                 max_bytes=max_bytes,
+                referer=referer,
+                body=req_body_bytes,
+                content_type=req_content_type,
                 resolver=server.resolver,
                 connector=server.connector,
                 ssl_context=server.ssl_context,
@@ -1059,14 +1299,18 @@ class EphemeralModelConnectProxy:
 __all__ = [
     "AGY_MODEL_API_HOSTS",
     "ALLOWED_METHODS",
+    "ALLOWED_POST_CONTENT_TYPES",
     "DEFAULT_TIMEOUT_SECONDS",
     "DEFAULT_UPSTREAM_MODEL_PROXY",
+    "MAX_POST_BODY_BYTES",
     "MAX_REDIRECTS",
+    "MAX_REFERER_BYTES",
     "MAX_RESPONSE_BYTES",
     "EgressPolicyError",
     "EphemeralEgressProxy",
     "EphemeralModelConnectProxy",
     "perform_controlled_fetch",
     "validate_connect_target",
+    "validate_egress_referer",
     "validate_egress_url",
 ]

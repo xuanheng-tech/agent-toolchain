@@ -19,7 +19,9 @@ from typing import Any
 
 DEFAULT_SOCKET_PATH = "/run/research-egress.sock"
 DEFAULT_TIMEOUT_SECONDS = 15.0
-MAX_FRAME_BYTES = 32 * 1024 * 1024
+MAX_POST_BODY_BYTES = 8 * 1024
+# Covers a full 50 MiB raw response base64-encoded (~66.67 MiB) plus JSON envelope metadata.
+MAX_FRAME_BYTES = 72 * 1024 * 1024
 
 
 class EgressFetchError(RuntimeError):
@@ -47,6 +49,9 @@ def fetch_response(
     socket_path: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int | None = None,
+    referer: str | None = None,
+    body: bytes | str | None = None,
+    content_type: str | None = None,
 ) -> dict[str, Any]:
     """Send one JSON-line request over the AF_UNIX egress socket and parse the reply."""
     sock_target = socket_path or os.environ.get("RESEARCH_EGRESS_SOCK", DEFAULT_SOCKET_PATH)
@@ -57,16 +62,31 @@ def fetch_response(
     }
     if max_bytes is not None:
         req_payload["max_bytes"] = int(max_bytes)
+    if referer is not None:
+        req_payload["referer"] = referer
+    if content_type is not None:
+        req_payload["content_type"] = content_type
+    if body is not None:
+        raw_body = body.encode("utf-8") if isinstance(body, str) else body
+        if not isinstance(raw_body, bytes):
+            raise EgressFetchError("EGRESS_INVALID_POST_BODY", "body must be bytes or str")
+        if len(raw_body) > MAX_POST_BODY_BYTES:
+            raise EgressFetchError(
+                "EGRESS_REQUEST_BODY_TOO_LARGE",
+                f"POST request body exceeds {MAX_POST_BODY_BYTES} bytes (got {len(raw_body)})",
+                status=413,
+            )
+        req_payload["body_b64"] = base64.b64encode(raw_body).decode("ascii")
     req_line = (json.dumps(req_payload, separators=(",", ":")) + "\n").encode("utf-8")
 
     chunks: list[bytes] = []
     total = 0
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(float(timeout) + 5.0)
+        client.settimeout(float(timeout) + 10.0)
         client.connect(sock_target)
         client.sendall(req_line)
         while True:
-            data = client.recv(65536)
+            data = client.recv(262144)
             if not data:
                 break
             total += len(data)
@@ -100,6 +120,9 @@ def fetch_bytes(
     socket_path: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int | None = None,
+    referer: str | None = None,
+    body: bytes | str | None = None,
+    content_type: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Fetch exact lossless bytes over the egress bridge and verify SHA-256 completeness."""
     resp = fetch_response(
@@ -108,6 +131,9 @@ def fetch_bytes(
         socket_path=socket_path,
         timeout=timeout,
         max_bytes=max_bytes,
+        referer=referer,
+        body=body,
+        content_type=content_type,
     )
     if resp.get("truncated") is True or resp.get("complete") is not True:
         code = str(resp.get("code") or "EGRESS_INCOMPLETE_RESPONSE")
@@ -159,9 +185,13 @@ def download_file(
     url: str,
     dest: str | Path,
     *,
+    method: str = "GET",
     socket_path: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int | None = None,
+    referer: str | None = None,
+    body: bytes | str | None = None,
+    content_type: str | None = None,
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Download exact verified bytes into ``dest`` atomically without following symlinks."""
@@ -173,10 +203,13 @@ def download_file(
 
     raw, metadata = fetch_bytes(
         url,
-        method="GET",
+        method=method,
         socket_path=socket_path,
         timeout=timeout,
         max_bytes=max_bytes,
+        referer=referer,
+        body=body,
+        content_type=content_type,
     )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.parent / f".{dest_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
@@ -212,6 +245,8 @@ def download_file(
 __all__ = [
     "DEFAULT_SOCKET_PATH",
     "DEFAULT_TIMEOUT_SECONDS",
+    "MAX_FRAME_BYTES",
+    "MAX_POST_BODY_BYTES",
     "EgressFetchError",
     "download_file",
     "fetch_bytes",

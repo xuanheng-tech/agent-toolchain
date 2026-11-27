@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import http.server
 import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -71,6 +73,8 @@ class _LocalHTTPSServer:
     def __init__(self, cert_path: Path, key_path: Path) -> None:
         self.observed_hosts: list[str] = []
         self.observed_sni: list[str | None] = []
+        self.observed_referers: list[str | None] = []
+        self.observed_posts: list[dict[str, object]] = []
         outer = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
@@ -81,20 +85,55 @@ class _LocalHTTPSServer:
 
             def do_HEAD(self) -> None:  # noqa: N802
                 outer.observed_hosts.append(self.headers.get("Host", ""))
+                outer.observed_referers.append(self.headers.get("Referer"))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
                 self.send_header("Content-Length", str(len(SAMPLE_PDF)))
                 self.send_header("Connection", "close")
                 self.end_headers()
 
+            def do_POST(self) -> None:  # noqa: N802
+                outer.observed_hosts.append(self.headers.get("Host", ""))
+                outer.observed_referers.append(self.headers.get("Referer"))
+                clen = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(clen) if clen > 0 else b""
+                outer.observed_posts.append(
+                    {
+                        "path": self.path,
+                        "content_type": self.headers.get("Content-Type"),
+                        "referer": self.headers.get("Referer"),
+                        "authorization": self.headers.get("Authorization"),
+                        "cookie": self.headers.get("Cookie"),
+                        "body": raw_body.decode("utf-8", errors="replace"),
+                    }
+                )
+                if self.path == "/redirect-post":
+                    self._send_redirect("https://allowed.example.test/echo-host")
+                    return
+                if self.path in {"/api/form-query", "/api/json-query"}:
+                    echo = json.dumps(outer.observed_posts[-1], sort_keys=True).encode("utf-8")
+                    self._send_bytes(200, echo, "application/json")
+                    return
+                self._send_bytes(404, b"unknown-post", "text/plain")
+
             def do_GET(self) -> None:  # noqa: N802
                 outer.observed_hosts.append(self.headers.get("Host", ""))
+                outer.observed_referers.append(self.headers.get("Referer"))
                 if self.path == "/binary.pdf":
                     self._send_bytes(200, SAMPLE_PDF, "application/pdf")
                 elif self.path == "/archive.zip":
                     self._send_bytes(200, SAMPLE_ZIP, "application/zip")
                 elif self.path == "/random.bin":
                     self._send_bytes(200, SAMPLE_RANDOM, "application/octet-stream")
+                elif self.path == "/large-2mib.pdf":
+                    big = b"%PDF-1.7\n" + (b"\x00\xffAB" * (512 * 1024)) + b"\n%%EOF\n"
+                    self._send_bytes(200, big, "application/pdf")
+                elif self.path == "/require-referer":
+                    ref = self.headers.get("Referer")
+                    if not ref:
+                        self._send_bytes(403, b"referer required", "text/plain")
+                    else:
+                        self._send_bytes(200, f"referer={ref}".encode(), "text/plain")
                 elif self.path == "/echo-host":
                     body = f"host={self.headers.get('Host', '')}".encode()
                     self._send_bytes(200, body, "text/plain")
@@ -408,7 +447,7 @@ class ResearchEgressTests(unittest.TestCase):
                 egress.validate_egress_url(bad_url, allowed_domains=("allowed.example.test",))
             self.assertEqual(ctx.exception.code, expected_code)
 
-        for method in ("POST", "PUT", "DELETE", "PATCH"):
+        for method in ("PUT", "DELETE", "PATCH"):
             with self.subTest(method=method), self.assertRaises(egress.EgressPolicyError) as ctx:
                 egress.perform_controlled_fetch(
                     "https://allowed.example.test/",
@@ -416,6 +455,15 @@ class ResearchEgressTests(unittest.TestCase):
                     allowed_domains=("allowed.example.test",),
                 )
             self.assertEqual(ctx.exception.code, "EGRESS_METHOD_BLOCKED")
+
+        # Bare POST without allowed Content-Type is rejected fail-closed.
+        with self.assertRaises(egress.EgressPolicyError) as ctx_post_ct:
+            egress.perform_controlled_fetch(
+                "https://allowed.example.test/api/json-query",
+                method="POST",
+                allowed_domains=("allowed.example.test",),
+            )
+        self.assertEqual(ctx_post_ct.exception.code, "EGRESS_CONTENT_TYPE_FORBIDDEN")
 
     def test_redirect_per_hop_revalidation_and_hop_limit(self) -> None:
         connector, _ = self._make_pinned_connector("93.184.216.34")
@@ -681,6 +729,211 @@ class ResearchEgressTests(unittest.TestCase):
 
             # Upstream received ZERO forbidden requests.
             self.assertEqual(len(upstream.received_targets), 2)
+
+    def test_egress_50mib_limit_controlled_referer_and_public_query_post(self) -> None:
+        # 1. Verify 50 MiB response cap & 72 MiB client frame cap cover full 50 MiB base64 JSON envelope.
+        self.assertEqual(egress.MAX_RESPONSE_BYTES, 50 * 1024 * 1024)
+        self.assertEqual(egress.MAX_POST_BODY_BYTES, 8 * 1024)
+        self.assertEqual(egress_client.MAX_FRAME_BYTES, 72 * 1024 * 1024)
+        b64_50mib_size = ((50 * 1024 * 1024 + 2) // 3) * 4
+        self.assertGreater(egress_client.MAX_FRAME_BYTES, b64_50mib_size + 1024 * 1024)
+
+        connector, seen_addrs = self._make_pinned_connector("93.184.216.34")
+
+        def resolver(host: str, port: int, type: int = 0):  # noqa: A002
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        self.server.observed_posts.clear()
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "egress-post.sock"
+            with egress.EphemeralEgressProxy(
+                sock_path,
+                allowed_domains=("allowed.example.test", "redir.example.test"),
+                resolver=resolver,
+                connector=connector,
+                ssl_context=self.client_ssl,
+            ):
+                # 2. Large (> 2 MiB) lossless binary PDF transfer + SHA-256 verification.
+                expected_big = b"%PDF-1.7\n" + (b"\x00\xffAB" * (512 * 1024)) + b"\n%%EOF\n"
+                raw_big, meta_big = egress_client.fetch_bytes(
+                    "https://allowed.example.test/large-2mib.pdf",
+                    socket_path=str(sock_path),
+                )
+                self.assertEqual(len(raw_big), len(expected_big))
+                self.assertEqual(meta_big["body_sha256"], hashlib.sha256(expected_big).hexdigest())
+                self.assertTrue(meta_big["complete"])
+                self.assertFalse(meta_big["truncated"])
+
+                # 3. Controlled Referer: absent -> 403, valid allowlisted HTTPS -> 200.
+                no_ref = egress_client.fetch_response(
+                    "https://allowed.example.test/require-referer",
+                    socket_path=str(sock_path),
+                )
+                self.assertFalse(no_ref["ok"])
+                self.assertEqual(no_ref["status"], 403)
+                self.assertTrue(no_ref["complete"])
+
+                valid_ref = "https://redir.example.test/portal/index.html"
+                raw_ref, meta_ref = egress_client.fetch_bytes(
+                    "https://allowed.example.test/require-referer",
+                    referer=valid_ref,
+                    socket_path=str(sock_path),
+                )
+                self.assertEqual(meta_ref["status"], 200)
+                self.assertEqual(raw_ref, f"referer={valid_ref}".encode())
+
+                # Invalid Referer values fail closed!
+                bad_referers = (
+                    ("http://allowed.example.test/", "EGRESS_REFERER_INVALID"),
+                    ("https://allowed.example.test/ok\r\nX-Injected: 1", "EGRESS_REFERER_INVALID"),
+                    ("https://user:pass@allowed.example.test/", "EGRESS_REFERER_INVALID"),
+                    ("https://allowed.example.test:8443/", "EGRESS_REFERER_INVALID"),
+                    ("https://93.184.216.34/", "EGRESS_REFERER_NOT_ALLOWED"),
+                    ("https://evil.example.test/", "EGRESS_REFERER_NOT_ALLOWED"),
+                )
+                for bad_ref, expected_code in bad_referers:
+                    with self.subTest(bad_ref=bad_ref):
+                        resp_bad = egress_client.fetch_response(
+                            "https://allowed.example.test/require-referer",
+                            referer=bad_ref,
+                            socket_path=str(sock_path),
+                        )
+                        self.assertFalse(resp_bad["ok"])
+                        self.assertEqual(resp_bad["code"], expected_code)
+
+                # 4. Controlled public query POST: form-urlencoded (CNINFO style) & JSON (CSI style).
+                form_body = "stock=600519&pageNum=1&pageSize=30&tabName=fulltext"
+                raw_form, meta_form = egress_client.fetch_bytes(
+                    "https://allowed.example.test/api/form-query",
+                    method="POST",
+                    referer="https://allowed.example.test/new/commonUrl",
+                    content_type="application/x-www-form-urlencoded",
+                    body=form_body,
+                    socket_path=str(sock_path),
+                )
+                self.assertEqual(meta_form["status"], 200)
+                form_echo = json.loads(raw_form.decode("utf-8"))
+                self.assertEqual(form_echo["content_type"], "application/x-www-form-urlencoded")
+                self.assertEqual(form_echo["body"], form_body)
+                self.assertEqual(form_echo["referer"], "https://allowed.example.test/new/commonUrl")
+                self.assertIsNone(form_echo["authorization"])
+                self.assertIsNone(form_echo["cookie"])
+
+                json_body = json.dumps({"indexCode": "000300", "page": 1})
+                raw_json, meta_json = egress_client.fetch_bytes(
+                    "https://allowed.example.test/api/json-query",
+                    method="POST",
+                    content_type="application/json; charset=utf-8",
+                    body=json_body,
+                    socket_path=str(sock_path),
+                )
+                self.assertEqual(meta_json["status"], 200)
+                json_echo = json.loads(raw_json.decode("utf-8"))
+                self.assertEqual(json_echo["content_type"], "application/json; charset=utf-8")
+                self.assertEqual(json.loads(json_echo["body"]), {"indexCode": "000300", "page": 1})
+                self.assertIsNone(json_echo["authorization"])
+                self.assertIsNone(json_echo["cookie"])
+
+                # Invalid JSON body rejected for application/json.
+                bad_json_resp = egress_client.fetch_response(
+                    "https://allowed.example.test/api/json-query",
+                    method="POST",
+                    content_type="application/json",
+                    body="{not-json",
+                    socket_path=str(sock_path),
+                )
+                self.assertFalse(bad_json_resp["ok"])
+                self.assertEqual(bad_json_resp["code"], "EGRESS_INVALID_POST_BODY")
+
+                # POST body > 8 KiB rejected at BOTH client layer AND proxy UDS layer!
+                with self.assertRaises(egress_client.EgressFetchError) as ctx_over:
+                    egress_client.fetch_response(
+                        "https://allowed.example.test/api/form-query",
+                        method="POST",
+                        content_type="application/x-www-form-urlencoded",
+                        body="a=" + ("x" * 8191),
+                        socket_path=str(sock_path),
+                    )
+                self.assertEqual(ctx_over.exception.code, "EGRESS_REQUEST_BODY_TOO_LARGE")
+
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s_over:
+                    s_over.settimeout(5.0)
+                    s_over.connect(str(sock_path))
+                    s_over.sendall(
+                        (
+                            json.dumps(
+                                {
+                                    "url": "https://allowed.example.test/api/form-query",
+                                    "method": "POST",
+                                    "content_type": "application/x-www-form-urlencoded",
+                                    "body_b64": base64.b64encode(("a=" + ("x" * 8191)).encode("utf-8")).decode("ascii"),
+                                }
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                    )
+                    s_over.shutdown(socket.SHUT_WR)
+                    raw_over = b""
+                    while chunk := s_over.recv(4096):
+                        raw_over += chunk
+                oversize_proxy = json.loads(raw_over.decode("utf-8"))
+                self.assertFalse(oversize_proxy["ok"])
+                self.assertEqual(oversize_proxy["code"], "EGRESS_REQUEST_BODY_TOO_LARGE")
+
+                # Disallowed Content-Type rejected!
+                for bad_ct in ("text/plain", "multipart/form-data", "application/octet-stream"):
+                    with self.subTest(bad_ct=bad_ct):
+                        bad_ct_resp = egress_client.fetch_response(
+                            "https://allowed.example.test/api/form-query",
+                            method="POST",
+                            content_type=bad_ct,
+                            body="k=v",
+                            socket_path=str(sock_path),
+                        )
+                        self.assertFalse(bad_ct_resp["ok"])
+                        self.assertEqual(bad_ct_resp["code"], "EGRESS_CONTENT_TYPE_FORBIDDEN")
+
+                # GET with body rejected!
+                get_body_resp = egress_client.fetch_response(
+                    "https://allowed.example.test/echo-host",
+                    method="GET",
+                    body="k=v",
+                    socket_path=str(sock_path),
+                )
+                self.assertFalse(get_body_resp["ok"])
+                self.assertEqual(get_body_resp["code"], "EGRESS_BODY_FORBIDDEN")
+
+                # POST redirect rejected (never auto-followed)!
+                post_redir = egress_client.fetch_response(
+                    "https://allowed.example.test/redirect-post",
+                    method="POST",
+                    content_type="application/x-www-form-urlencoded",
+                    body="q=1",
+                    socket_path=str(sock_path),
+                )
+                self.assertFalse(post_redir["ok"])
+                self.assertEqual(post_redir["code"], "EGRESS_POST_REDIRECT_FORBIDDEN")
+
+                # Raw UDS attempt injecting Authorization / Cookie / headers rejected fail-closed!
+                for evil_req in (
+                    {"url": "https://allowed.example.test/echo-host", "headers": {"Cookie": "sid=1"}},
+                    {"url": "https://allowed.example.test/echo-host", "Authorization": "Bearer secret"},
+                    {"url": "https://allowed.example.test/echo-host", "Cookie": "a=b"},
+                ):
+                    with self.subTest(evil_keys=sorted(evil_req)):
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                            s.settimeout(5.0)
+                            s.connect(str(sock_path))
+                            s.sendall((json.dumps(evil_req) + "\n").encode("utf-8"))
+                            s.shutdown(socket.SHUT_WR)
+                            raw_reply = b""
+                            while chunk := s.recv(4096):
+                                raw_reply += chunk
+                        reply = json.loads(raw_reply.decode("utf-8"))
+                        self.assertFalse(reply["ok"])
+                        self.assertEqual(reply["code"], "EGRESS_CUSTOM_HEADERS_FORBIDDEN")
+
+                self.assertTrue(all(ip == "93.184.216.34" for ip, _p in seen_addrs))
 
 
 if __name__ == "__main__":

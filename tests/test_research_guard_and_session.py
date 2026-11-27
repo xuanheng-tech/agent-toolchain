@@ -6,9 +6,14 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import socket
+import stat
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -66,6 +71,69 @@ class ResearchGuardAndSessionTests(unittest.TestCase):
         (self.work_dir / "notes.txt").write_text("workspace note\n", encoding="utf-8")
         self.outside_file = self.root / "host_secret.txt"
         self.outside_file.write_text("outside host data\n", encoding="utf-8")
+        self.stub_rw_bin, self.valid_hooks_path = self._create_hook_fixture("valid")
+
+    def _create_hook_fixture(
+        self,
+        label: str,
+        *,
+        enabled: bool = True,
+        matcher: str = "*",
+        protocol_override: dict[str, object] | None = None,
+    ) -> tuple[Path, Path]:
+        rw_bin = self.root / f"stub-rw-{label}"
+        if protocol_override is None:
+            rw_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"sys.path.insert(0, {str(SRC)!r})\n"
+                "from agent_toolchain.research_workspace import main\n"
+                "raise SystemExit(main())\n",
+                encoding="utf-8",
+            )
+        else:
+            rw_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"print(json.dumps({protocol_override!r}))\n",
+                encoding="utf-8",
+            )
+        os.chmod(rw_bin, 0o755)
+        hooks_path = self.root / f"hooks-{label}.json"
+        hooks_doc = {
+            "research-workspace-guard": {
+                "enabled": enabled,
+                "PreToolUse": [
+                    {
+                        "matcher": matcher,
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f"{rw_bin} guard-hook",
+                                "timeout": 30,
+                            }
+                        ],
+                    }
+                ],
+            }
+        }
+        hooks_path.write_text(json.dumps(hooks_doc, indent=2) + "\n", encoding="utf-8")
+        os.chmod(hooks_path, 0o600)
+        return rw_bin, hooks_path
+
+    def _create_stub_agy_script(self, name: str, *, version: str = "1.5.18", body: str = "") -> Path:
+        stub = self.root / name
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "if sys.argv[1:] == ['--version']:\n"
+            f"    print({version!r})\n"
+            "    raise SystemExit(0)\n"
+            f"{body}\n",
+            encoding="utf-8",
+        )
+        os.chmod(stub, 0o755)
+        return stub
 
     def _bind_current_process_session(self, session_id: str = "sess-guard-active") -> dict[str, object]:
         ident = rw.current_process_identity()
@@ -468,15 +536,25 @@ class ResearchGuardAndSessionTests(unittest.TestCase):
             [str(fake_ws_bin), "--path", str(self.root.resolve()), "--client-id", "agy", "--session-id", "wt-s1", "--", str(fake_agy_wt)],
         )
 
-        cfg_wc_can = session_cli.SessionLaunchConfig(
-            storage=self.storage,
-            agy_worktree_bin=fake_agy_wt,
-            worktree_session_bin=fake_ws_bin,
-            wc_describe_runner=lambda _p: {"code": "WRITER_SESSION_DESCRIBED", "role": "canonical", "canonical_protected": True},
-        )
-        with self.assertRaises(session_cli.SessionError) as ctx_wt_can:
-            session_cli.run_session(mode="managed-worktree", client="agy", path=self.root, config=cfg_wc_can)
-        self.assertEqual(ctx_wt_can.exception.code, "CANONICAL_WRITE_FORBIDDEN")
+        for can_decision in (
+            {"code": "WRITER_SESSION_DESCRIBED", "role": "canonical", "canonical_protected": True},
+            {
+                "code": "WRITER_SESSION_DESCRIBED",
+                "role": "control-plane",
+                "repository_path": str(self.root),
+                "worktree_path": str(self.root),
+                "writer_requirement": "NOT_APPLICABLE",
+            },
+        ):
+            cfg_wc_can = session_cli.SessionLaunchConfig(
+                storage=self.storage,
+                agy_worktree_bin=fake_agy_wt,
+                worktree_session_bin=fake_ws_bin,
+                wc_describe_runner=lambda _p, _d=can_decision: _d,
+            )
+            with self.subTest(role=can_decision["role"]), self.assertRaises(session_cli.SessionError) as ctx_wt_can:
+                session_cli.run_session(mode="managed-worktree", client="agy", path=self.root, config=cfg_wc_can)
+            self.assertEqual(ctx_wt_can.exception.code, "CANONICAL_WRITE_FORBIDDEN")
 
         cfg_wc_out = session_cli.SessionLaunchConfig(
             storage=self.storage,
@@ -520,45 +598,48 @@ class ResearchGuardAndSessionTests(unittest.TestCase):
             )
         self.assertEqual(ctx_flag.exception.code, "RESEARCH_ARG_FORBIDDEN")
 
-        # 5. Live research-workspace AGY launch E2E: proxy env, 0400 --settings, /proc lineage guard, cleanup!
+        # 5. Live research-workspace AGY launch E2E: preflight, proxy env, 0400 --settings, /proc lineage guard, cleanup!
         probe_out = self.root / "agy_probe.json"
-        stub_agy = self.root / "stub-agy"
-        stub_agy.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, pathlib, socket, stat, sys\n"
-            f"sys.path.insert(0, {str(SRC)!r})\n"
-            "from agent_toolchain import research_guard as guard, research_workspace as rw\n"
-            "args = sys.argv[1:]\n"
-            "settings_path = pathlib.Path(args[args.index('--settings') + 1])\n"
-            "settings_mode = stat.S_IMODE(settings_path.lstat().st_mode)\n"
-            "settings_data = json.loads(settings_path.read_text(encoding='utf-8'))\n"
-            f"storage = rw.StorageConfig(state_root=pathlib.Path({str(self.state_root)!r}), data_root=pathlib.Path({str(self.data_root)!r}))\n"
-            "gcfg = guard.GuardConfig(storage=storage)\n"
-            "deny_outside = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': os.getcwd(), "
-            f"'toolCall': {{'name': 'read_file', 'args': {{'Path': {str(self.outside_file)!r}}}}}}}, config=gcfg)\n"
-            "allow_inside = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': os.getcwd(), "
-            "'toolCall': {'name': 'read_file', 'args': {'Path': str(pathlib.Path(os.getcwd()) / 'notes.txt')}}}, config=gcfg)\n"
-            "# Also verify CONNECT to disallowed host via model proxy is 403!\n"
-            "proxy_url = os.environ['HTTPS_PROXY']\n"
-            "host_port = proxy_url.removeprefix('http://').split(':')\n"
-            "with socket.create_connection((host_port[0], int(host_port[1])), timeout=3.0) as s:\n"
-            "    s.sendall(b'CONNECT evil.example.com:443 HTTP/1.1\\r\\nHost: evil.example.com:443\\r\\n\\r\\n')\n"
-            "    proxy_deny = s.recv(4096).decode('iso-8859-1')\n"
-            f"pathlib.Path({str(probe_out)!r}).write_text(json.dumps({{\n"
-            "    'cwd': os.getcwd(),\n"
-            "    'args': args,\n"
-            "    'settings_mode': settings_mode,\n"
-            "    'settings_data': settings_data,\n"
-            "    'http_proxy': os.environ.get('HTTP_PROXY'),\n"
-            "    'agy_bin_env': os.environ.get('AGY_BIN'),\n"
-            "    'agent_session_mode_env': os.environ.get('AGENT_SESSION_MODE'),\n"
-            "    'deny_outside': deny_outside,\n"
-            "    'allow_inside': allow_inside,\n"
-            "    'proxy_deny': proxy_deny,\n"
-            "}))\n",
-            encoding="utf-8",
+        stub_agy = self._create_stub_agy_script(
+            "stub-agy",
+            version="1.5.18",
+            body=(
+                "import json, os, pathlib, socket, stat, sys\n"
+                f"sys.path.insert(0, {str(SRC)!r})\n"
+                "from agent_toolchain import research_guard as guard, research_workspace as rw\n"
+                "args = sys.argv[1:]\n"
+                "settings_path = pathlib.Path(args[args.index('--settings') + 1])\n"
+                "settings_mode = stat.S_IMODE(settings_path.lstat().st_mode)\n"
+                "settings_data = json.loads(settings_path.read_text(encoding='utf-8'))\n"
+                f"storage = rw.StorageConfig(state_root=pathlib.Path({str(self.state_root)!r}), data_root=pathlib.Path({str(self.data_root)!r}))\n"
+                f"gcfg = guard.GuardConfig(storage=storage, agy_hooks_path=pathlib.Path({str(self.valid_hooks_path)!r}))\n"
+                "deny_outside = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': os.getcwd(), "
+                f"'toolCall': {{'name': 'read_file', 'args': {{'Path': {str(self.outside_file)!r}}}}}}}, config=gcfg)\n"
+                "allow_inside = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': os.getcwd(), "
+                "'toolCall': {'name': 'read_file', 'args': {'Path': str(pathlib.Path(os.getcwd()) / 'notes.txt')}}}, config=gcfg)\n"
+                "# Also verify CONNECT to disallowed host via model proxy is 403!\n"
+                "proxy_url = os.environ['HTTPS_PROXY']\n"
+                "host_port = proxy_url.removeprefix('http://').split(':')\n"
+                "with socket.create_connection((host_port[0], int(host_port[1])), timeout=3.0) as s:\n"
+                "    s.sendall(b'CONNECT evil.example.com:443 HTTP/1.1\\r\\nHost: evil.example.com:443\\r\\n\\r\\n')\n"
+                "    proxy_deny = s.recv(4096).decode('iso-8859-1')\n"
+                f"pathlib.Path({str(probe_out)!r}).write_text(json.dumps({{\n"
+                "    'cwd': os.getcwd(),\n"
+                "    'args': args,\n"
+                "    'settings_path': str(settings_path),\n"
+                "    'settings_mode': settings_mode,\n"
+                "    'settings_data': settings_data,\n"
+                "    'home_env': os.environ.get('HOME'),\n"
+                "    'gemini_home_env': os.environ.get('GEMINI_HOME'),\n"
+                "    'http_proxy': os.environ.get('HTTP_PROXY'),\n"
+                "    'agy_bin_env': os.environ.get('AGY_BIN'),\n"
+                "    'agent_session_mode_env': os.environ.get('AGENT_SESSION_MODE'),\n"
+                "    'deny_outside': deny_outside,\n"
+                "    'allow_inside': allow_inside,\n"
+                "    'proxy_deny': proxy_deny,\n"
+                "}))\n"
+            ),
         )
-        os.chmod(stub_agy, 0o755)
 
         # Dummy closed upstream port (disallowed host must 403 before touching upstream).
         dummy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -569,10 +650,16 @@ class ResearchGuardAndSessionTests(unittest.TestCase):
         cfg_live = session_cli.SessionLaunchConfig(
             storage=self.storage,
             agy_bin=stub_agy,
+            agy_hooks_path=self.valid_hooks_path,
+            expected_rw_bin=self.stub_rw_bin,
             expected_exe_realpath=os.path.realpath(sys.executable),
             upstream_model_proxy=("127.0.0.1", unused_port),
         )
-        with mock.patch.dict(os.environ, {"AGY_BIN": "/bin/false"}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"AGY_BIN": "/bin/false", "GEMINI_HOME": "/tmp/fake-gemini"},
+            clear=False,
+        ):
             rc_live = session_cli.run_session(
                 mode="research-workspace",
                 client="agy",
@@ -585,7 +672,12 @@ class ResearchGuardAndSessionTests(unittest.TestCase):
         self.assertEqual(obs["cwd"], str(self.work_dir.resolve()))
         self.assertNotIn("--sandbox", obs["args"])
         self.assertEqual(obs["settings_mode"], 0o400)
-        self.assertEqual(obs["settings_data"], {"allowNonWorkspaceAccess": False})
+        self.assertEqual(
+            obs["settings_data"],
+            {"allowNonWorkspaceAccess": False, "statusLine": {"enabled": False}},
+        )
+        self.assertEqual(obs["home_env"], str(Path.home()))
+        self.assertIsNone(obs["gemini_home_env"])
         self.assertIsNone(obs["agy_bin_env"])
         self.assertIsNone(obs["agent_session_mode_env"])
         self.assertTrue(obs["http_proxy"].startswith("http://127.0.0.1:"))
@@ -594,8 +686,11 @@ class ResearchGuardAndSessionTests(unittest.TestCase):
         self.assertIn("403 Forbidden", obs["proxy_deny"])
         self.assertIn("MODEL_PROXY_HOST_FORBIDDEN", obs["proxy_deny"])
 
-        # Session record MUST be cleaned up after exit!
+        # Session record, settings file, and manifest.active_session MUST be cleaned up after exit!
         self.assertFalse((self.state_root / "sessions" / "sess-live-e2e.json").exists())
+        self.assertFalse((self.state_root / "sessions" / "rws-settings-sess-live-e2e.json").exists())
+        inspected = rw.inspect_workspace(self.storage, "rws-guard-1")
+        self.assertIsNone(inspected["workspace"]["active_session"])
 
         # 6. Mode upgrade attempt from inside active Research Workspace session is refused!
         self._bind_current_process_session("sess-no-upgrade")
@@ -604,6 +699,504 @@ class ResearchGuardAndSessionTests(unittest.TestCase):
                 mode="managed-worktree", client="agy", path=self.root, config=cfg_linked
             )
         self.assertEqual(ctx_upg.exception.code, "MODE_UPGRADE_FORBIDDEN")
+
+    def test_preflight_fails_closed_on_missing_disabled_mismatched_hook_or_bad_agy(self) -> None:
+        stub_agy = self._create_stub_agy_script("stub-agy-pf", version="1.5.18")
+        base_cfg = session_cli.SessionLaunchConfig(
+            storage=self.storage,
+            agy_bin=stub_agy,
+            agy_hooks_path=self.valid_hooks_path,
+            expected_rw_bin=self.stub_rw_bin,
+        )
+
+        # 1. Missing hooks.json -> RESEARCH_HOOK_MISSING.
+        with self.assertRaises(session_cli.SessionError) as ctx_miss:
+            session_cli.run_session(
+                mode="research-workspace",
+                client="agy",
+                workspace_id="rws-guard-1",
+                config=session_cli.SessionLaunchConfig(
+                    storage=self.storage,
+                    agy_bin=stub_agy,
+                    agy_hooks_path=self.root / "nonexistent-hooks.json",
+                ),
+            )
+        self.assertEqual(ctx_miss.exception.code, "RESEARCH_HOOK_MISSING")
+
+        # 2. Disabled hook -> RESEARCH_HOOK_DISABLED.
+        rw_dis, hooks_dis = self._create_hook_fixture("disabled", enabled=False)
+        with self.assertRaises(session_cli.SessionError) as ctx_dis:
+            session_cli.run_session(
+                mode="research-workspace",
+                client="agy",
+                workspace_id="rws-guard-1",
+                config=session_cli.SessionLaunchConfig(
+                    storage=self.storage,
+                    agy_bin=stub_agy,
+                    agy_hooks_path=hooks_dis,
+                    expected_rw_bin=rw_dis,
+                ),
+            )
+        self.assertEqual(ctx_dis.exception.code, "RESEARCH_HOOK_DISABLED")
+
+        # 3. Narrowed matcher -> RESEARCH_HOOK_UNVERIFIED.
+        rw_nar, hooks_nar = self._create_hook_fixture("narrow", matcher="run_command")
+        with self.assertRaises(session_cli.SessionError) as ctx_nar:
+            session_cli.run_session(
+                mode="research-workspace",
+                client="agy",
+                workspace_id="rws-guard-1",
+                config=session_cli.SessionLaunchConfig(
+                    storage=self.storage,
+                    agy_bin=stub_agy,
+                    agy_hooks_path=hooks_nar,
+                    expected_rw_bin=rw_nar,
+                ),
+            )
+        self.assertEqual(ctx_nar.exception.code, "RESEARCH_HOOK_UNVERIFIED")
+
+        # 4. Deployed hook binary identity mismatch -> RESEARCH_HOOK_IDENTITY_MISMATCH.
+        other_rw, _ = self._create_hook_fixture("other-rw")
+        with self.assertRaises(session_cli.SessionError) as ctx_id:
+            session_cli.run_session(
+                mode="research-workspace",
+                client="agy",
+                workspace_id="rws-guard-1",
+                config=session_cli.SessionLaunchConfig(
+                    storage=self.storage,
+                    agy_bin=stub_agy,
+                    agy_hooks_path=self.valid_hooks_path,
+                    expected_rw_bin=other_rw,
+                ),
+            )
+        self.assertEqual(ctx_id.exception.code, "RESEARCH_HOOK_IDENTITY_MISMATCH")
+
+        # 5. Stale hook tool_version/protocol -> RESEARCH_HOOK_PROTOCOL_MISMATCH.
+        rw_stale, hooks_stale = self._create_hook_fixture(
+            "stale-proto",
+            protocol_override={
+                "ok": True,
+                "contract": guard.GUARD_HOOK_PROTOCOL,
+                "protocol_version": 1,
+                "tool_version": "0.9.0",
+            },
+        )
+        with self.assertRaises(session_cli.SessionError) as ctx_proto:
+            session_cli.run_session(
+                mode="research-workspace",
+                client="agy",
+                workspace_id="rws-guard-1",
+                config=session_cli.SessionLaunchConfig(
+                    storage=self.storage,
+                    agy_bin=stub_agy,
+                    agy_hooks_path=hooks_stale,
+                    expected_rw_bin=rw_stale,
+                ),
+            )
+        self.assertEqual(ctx_proto.exception.code, "RESEARCH_HOOK_PROTOCOL_MISMATCH")
+
+        # 6. Incompatible AGY versions (1.4.9 and 2.0.0) -> AGY_CLIENT_INCOMPATIBLE.
+        for bad_ver in ("1.4.9", "2.0.0"):
+            bad_agy = self._create_stub_agy_script(f"stub-agy-{bad_ver}", version=bad_ver)
+            with self.subTest(bad_ver=bad_ver), self.assertRaises(session_cli.SessionError) as ctx_v:
+                session_cli.run_session(
+                    mode="research-workspace",
+                    client="agy",
+                    workspace_id="rws-guard-1",
+                    config=session_cli.SessionLaunchConfig(
+                        storage=self.storage,
+                        agy_bin=bad_agy,
+                        agy_hooks_path=self.valid_hooks_path,
+                        expected_rw_bin=self.stub_rw_bin,
+                    ),
+                )
+            self.assertEqual(ctx_v.exception.code, "AGY_CLIENT_INCOMPATIBLE")
+
+        # 7. Expanded forbidden flags & AGY management subcommands -> RESEARCH_ARG_FORBIDDEN.
+        for bad_args in (
+            ["--log-file", "/tmp/leak.log"],
+            ["--continue"],
+            ["-c"],
+            ["--resume", "prev"],
+            ["-r", "prev"],
+            ["--project", "/tmp"],
+            ["--sandbox"],
+            ["mcp", "list"],
+            ["plugin", "install", "evil"],
+            ["update"],
+        ):
+            with self.subTest(bad_args=bad_args), self.assertRaises(session_cli.SessionError) as ctx_a:
+                session_cli.run_session(
+                    mode="research-workspace",
+                    client="agy",
+                    workspace_id="rws-guard-1",
+                    client_args=bad_args,
+                    config=base_cfg,
+                )
+            self.assertEqual(ctx_a.exception.code, "RESEARCH_ARG_FORBIDDEN")
+
+        # 8. Pre-existing .agents or .git inside work_dir blocks launch fail-closed!
+        for bad_dir in (".agents", ".git"):
+            dpath = self.work_dir / bad_dir
+            dpath.mkdir()
+            try:
+                with self.assertRaises(session_cli.SessionError) as ctx_d:
+                    session_cli.run_session(
+                        mode="research-workspace",
+                        client="agy",
+                        workspace_id="rws-guard-1",
+                        config=base_cfg,
+                    )
+                self.assertEqual(ctx_d.exception.code, "WORKSPACE_CUSTOMIZATION_DIR_FORBIDDEN")
+            finally:
+                dpath.rmdir()
+
+        # 9. World-writable hook binary (0o777) MUST fail closed even if UPG 0o775 is accepted!
+        orig_mode = stat.S_IMODE(self.stub_rw_bin.stat().st_mode)
+        try:
+            os.chmod(self.stub_rw_bin, 0o777)
+            with self.assertRaises(session_cli.SessionError) as ctx_ww:
+                session_cli.run_session(
+                    mode="research-workspace",
+                    client="agy",
+                    workspace_id="rws-guard-1",
+                    config=base_cfg,
+                )
+            self.assertEqual(ctx_ww.exception.code, "RESEARCH_HOOK_UNVERIFIED")
+        finally:
+            os.chmod(self.stub_rw_bin, orig_mode)
+
+    def test_auth_failed_research_session_never_downgrades_to_normal_session(self) -> None:
+        # Spawn a child carrying a Research Workspace `--settings` marker on kernel /proc/<pid>/cmdline,
+        # WITHOUT any matching record in `<state_root>/sessions/`. It MUST FAIL CLOSED (never allow!).
+        orphan_settings = rw.session_settings_path_for_id(self.state_root, "sess-missing-rec")
+        child_script = (
+            "import json, pathlib, sys\n"
+            f"sys.path.insert(0, {str(SRC)!r})\n"
+            "from agent_toolchain import research_guard as guard, research_workspace as rw\n"
+            f"storage = rw.StorageConfig(state_root=pathlib.Path({str(self.state_root)!r}), data_root=pathlib.Path({str(self.data_root)!r}))\n"
+            "res = guard.evaluate_pretool_hook(\n"
+            "    {'hookEventName': 'PreToolUse', 'cwd': '/tmp', 'toolCall': {'name': 'search_web', 'args': {'query': 'x'}}},\n"
+            "    config=guard.GuardConfig(storage=storage),\n"
+            ")\n"
+            "print(json.dumps(res))\n"
+        )
+        # Case A: sessions/ directory does not even exist!
+        proc_no_dir = subprocess.run(
+            [sys.executable, "-c", child_script, "--settings", str(orphan_settings)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_no_dir.returncode, 0, proc_no_dir.stderr)
+        res_no_dir = json.loads(proc_no_dir.stdout)
+        self.assertEqual(res_no_dir["decision"], "deny")
+        self.assertIn("SESSION_AUTH_INVALID", res_no_dir["reason"])
+
+        # Case B: sessions/ exists (from another session), but `sess-missing-rec.json` was deleted!
+        self._bind_current_process_session("sess-unrelated")
+        rw.remove_session_record(self.storage, "sess-unrelated")
+        proc_deleted = subprocess.run(
+            [sys.executable, "-c", child_script, "--settings", str(orphan_settings)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_deleted.returncode, 0, proc_deleted.stderr)
+        res_deleted = json.loads(proc_deleted.stdout)
+        self.assertEqual(res_deleted["decision"], "deny")
+        self.assertIn("SESSION_AUTH_INVALID", res_deleted["reason"])
+
+        # Case C: genuine normal process without `--settings` marker still receives allow!
+        proc_normal = subprocess.run(
+            [sys.executable, "-c", child_script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_normal.returncode, 0, proc_normal.stderr)
+        self.assertEqual(json.loads(proc_normal.stdout), {"decision": "allow"})
+
+    def test_single_active_session_concurrency_sigkill_recovery_and_archive_seal(self) -> None:
+        ready_marker = self.root / "agy_running.pid"
+        stop_marker = self.root / "agy_stop.flag"
+        stub_long_agy = self._create_stub_agy_script(
+            "stub-agy-long",
+            version="1.5.18",
+            body=(
+                "import os, pathlib, time\n"
+                f"pathlib.Path({str(ready_marker)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                f"while not pathlib.Path({str(stop_marker)!r}).exists():\n"
+                "    time.sleep(0.05)\n"
+            ),
+        )
+        dummy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dummy_sock.bind(("127.0.0.1", 0))
+        unused_port = int(dummy_sock.getsockname()[1])
+        dummy_sock.close()
+
+        cfg_long = session_cli.SessionLaunchConfig(
+            storage=self.storage,
+            agy_bin=stub_long_agy,
+            agy_hooks_path=self.valid_hooks_path,
+            expected_rw_bin=self.stub_rw_bin,
+            expected_exe_realpath=os.path.realpath(sys.executable),
+            upstream_model_proxy=("127.0.0.1", unused_port),
+        )
+
+        # 1. Start active session in background thread -> verify duplicate launch & external ops refused!
+        errors_t: list[BaseException] = []
+
+        def _run_first() -> None:
+            try:
+                session_cli.run_session(
+                    mode="research-workspace",
+                    client="agy",
+                    workspace_id="rws-guard-1",
+                    session_id="sess-active-1",
+                    config=cfg_long,
+                )
+            except BaseException as exc:
+                errors_t.append(exc)
+
+        t1 = threading.Thread(target=_run_first, daemon=True)
+        t1.start()
+        deadline = time.monotonic() + 5.0
+        while not ready_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_marker.exists(), f"stub agy did not start; errors={errors_t}")
+
+        try:
+            with self.assertRaises(session_cli.SessionError) as ctx_dup:
+                session_cli.run_session(
+                    mode="research-workspace",
+                    client="agy",
+                    workspace_id="rws-guard-1",
+                    session_id="sess-active-2",
+                    config=cfg_long,
+                )
+            self.assertEqual(ctx_dup.exception.code, "WORKSPACE_SESSION_ACTIVE")
+
+            with self.assertRaises(rw.WorkspaceError) as ctx_ext_exec:
+                rw.execute_in_workspace(
+                    self.storage, "rws-guard-1", ["/bin/true"], session_id="ext-1", run_id="run-1"
+                )
+            self.assertEqual(ctx_ext_exec.exception.code, "WORKSPACE_SESSION_ACTIVE")
+
+            with self.assertRaises(rw.WorkspaceError) as ctx_arc_busy:
+                rw.archive_workspace(self.storage, "rws-guard-1")
+            self.assertEqual(ctx_arc_busy.exception.code, "WORKSPACE_SESSION_ACTIVE")
+
+            with self.assertRaises(rw.WorkspaceError) as ctx_rec_live:
+                rw.recover_workspace(self.storage, "rws-guard-1")
+            self.assertEqual(ctx_rec_live.exception.code, "RECOVERY_BLOCKED_LIVE_PROCESS")
+        finally:
+            stop_marker.write_text("stop", encoding="utf-8")
+            t1.join(timeout=5.0)
+        self.assertEqual(errors_t, [])
+
+        # 2. Abnormal launcher SIGKILL: child AGY dies via PR_SET_PDEATHSIG(SIGKILL) & recover reconciles!
+        ready_marker.unlink(missing_ok=True)
+        stop_marker.unlink(missing_ok=True)
+        launcher_script = (
+            "import pathlib, sys\n"
+            f"sys.path.insert(0, {str(SRC)!r})\n"
+            "from agent_toolchain import agent_session as s, research_workspace as rw\n"
+            f"storage = rw.StorageConfig(state_root=pathlib.Path({str(self.state_root)!r}), data_root=pathlib.Path({str(self.data_root)!r}), skip_governed_wc_check_for_test=True)\n"
+            f"cfg = s.SessionLaunchConfig(storage=storage, agy_bin=pathlib.Path({str(stub_long_agy)!r}), agy_hooks_path=pathlib.Path({str(self.valid_hooks_path)!r}), expected_rw_bin=pathlib.Path({str(self.stub_rw_bin)!r}), expected_exe_realpath={os.path.realpath(sys.executable)!r}, upstream_model_proxy=('127.0.0.1', {unused_port}))\n"
+            "raise SystemExit(s.run_session(mode='research-workspace', client='agy', workspace_id='rws-guard-1', session_id='sess-sigkill', config=cfg))\n"
+        )
+        launcher_proc = subprocess.Popen([sys.executable, "-c", launcher_script])
+        deadline = time.monotonic() + 5.0
+        while not ready_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_marker.exists())
+        child_pid = int(ready_marker.read_text(encoding="utf-8").strip())
+
+        os.kill(launcher_proc.pid, signal.SIGKILL)
+        launcher_proc.wait(timeout=5.0)
+
+        # Confirm child AGY died immediately via PR_SET_PDEATHSIG(SIGKILL)!
+        child_dead = False
+        for _ in range(50):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                child_dead = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(child_dead, f"child AGY PID {child_pid} survived launcher SIGKILL!")
+
+        # Unsettled dead active_session blocks new session until recover runs.
+        with self.assertRaises(session_cli.SessionError) as ctx_need_rec:
+            session_cli.run_session(
+                mode="research-workspace",
+                client="agy",
+                workspace_id="rws-guard-1",
+                session_id="sess-after-crash",
+                config=cfg_long,
+            )
+        self.assertEqual(ctx_need_rec.exception.code, "WORKSPACE_RECOVERY_REQUIRED")
+
+        rec_res = rw.recover_workspace(self.storage, "rws-guard-1")
+        self.assertTrue(rec_res["ok"])
+        self.assertTrue(rec_res["recovered_session"])
+        self.assertEqual(rec_res["state"], "RETAINED")
+        self.assertFalse((self.state_root / "sessions" / "sess-sigkill.json").exists())
+        self.assertFalse((self.state_root / "sessions" / "rws-settings-sess-sigkill.json").exists())
+
+        # 3. Archive seals work_dir (0500 dirs / 0400 files) and blocks both OS writes & guard/launch!
+        arc_res = rw.archive_workspace(self.storage, "rws-guard-1")
+        self.assertEqual(arc_res["state"], "ARCHIVED")
+        self.assertEqual(stat.S_IMODE(self.work_dir.lstat().st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE((self.work_dir / "notes.txt").lstat().st_mode), 0o400)
+        with self.assertRaises(PermissionError):
+            (self.work_dir / "post_archive.txt").write_text("denied", encoding="utf-8")
+        with self.assertRaises(session_cli.SessionError) as ctx_arc_launch:
+            session_cli.run_session(
+                mode="research-workspace",
+                client="agy",
+                workspace_id="rws-guard-1",
+                config=cfg_long,
+            )
+        self.assertEqual(ctx_arc_launch.exception.code, "WORKSPACE_ARCHIVED")
+        # Restore permissions for TemporaryDirectory cleanup.
+        rw._unseal_and_remove_tree(self.work_dir)
+
+    def test_mid_session_hook_tamper_parallel_op_canonical_overwrite_and_path_keys(self) -> None:
+        # Claim active session with valid hook fingerprint.
+        hook_fp = guard.compute_agy_hook_fingerprint(self.valid_hooks_path, self.stub_rw_bin)
+        ident = rw.current_process_identity()
+        exe_real = os.path.realpath(f"/proc/{ident['pid']}/exe")
+        rw.claim_workspace_session(
+            self.storage,
+            "rws-guard-1",
+            session_id="sess-fp-check",
+            client_id="agy",
+            launcher_process=ident,
+            settings_path="/tmp/unused-settings.json",
+            hook_fingerprint=hook_fp,
+            hook_exe_realpath=str(self.stub_rw_bin.resolve()),
+        )
+        rw.bind_workspace_session_client(
+            self.storage,
+            "rws-guard-1",
+            session_id="sess-fp-check",
+            client_process=ident,
+            exe_realpath=exe_real,
+        )
+        self.addCleanup(rw.release_workspace_session, self.storage, "rws-guard-1", session_id="sess-fp-check")
+
+        # Update session settings_path=None for in-process test (current process has pytest/unittest cmdline).
+        spath = self.state_root / "sessions" / "sess-fp-check.json"
+        srec = json.loads(spath.read_text(encoding="utf-8"))
+        srec["settings_path"] = None
+        rw.write_session_record(self.storage, srec)
+
+        cfg = guard.GuardConfig(
+            storage=self.storage,
+            agy_hooks_path=self.valid_hooks_path,
+            rw_exec_prefix=(str(self.stub_rw_bin),),
+        )
+        cwd = str(self.work_dir)
+
+        # 1. Canonical path overwrite on relative and `..` paths for read & write!
+        rel_read = guard.evaluate_pretool_hook(_hook_payload("read_file", {"Path": "notes.txt"}, cwd), config=cfg)
+        self.assertEqual(rel_read, {"decision": "allow", "overwrite": {"Path": str(self.work_dir / "notes.txt")}})
+
+        dotdot_write = guard.evaluate_pretool_hook(
+            _hook_payload("write_file", {"Path": "sub/../clean.txt", "Content": "ok"}, cwd), config=cfg
+        )
+        self.assertEqual(
+            dotdot_write,
+            {"decision": "allow", "overwrite": {"Path": str(self.work_dir / "clean.txt")}},
+        )
+
+        # 2. Real AGY non-path args (Target in edit_file, FullPath in find_by_name, NodePaths in view_code_item) allowed,
+        # while unexpected path-like keys & .git writes are DENIED!
+        self.assertEqual(
+            guard.evaluate_pretool_hook(
+                _hook_payload(
+                    "edit_file",
+                    {"Path": str(self.work_dir / "notes.txt"), "Target": "workspace", "Replacement": "ws"},
+                    cwd,
+                ),
+                config=cfg,
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            guard.evaluate_pretool_hook(
+                _hook_payload("find_by_name", {"SearchDirectory": cwd, "FullPath": True}, cwd), config=cfg
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            guard.evaluate_pretool_hook(
+                _hook_payload(
+                    "view_code_item",
+                    {"File": str(self.work_dir / "notes.txt"), "NodePaths": ["Foo.bar"]},
+                    cwd,
+                ),
+                config=cfg,
+            )["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            guard.evaluate_pretool_hook(
+                _hook_payload("view_code_item", {"File": str(self.outside_file)}, cwd), config=cfg
+            )["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            guard.evaluate_pretool_hook(
+                _hook_payload(
+                    "write_file",
+                    {"Path": str(self.work_dir / "notes.txt"), "DestPath": str(self.outside_file)},
+                    cwd,
+                ),
+                config=cfg,
+            )["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            guard.evaluate_pretool_hook(
+                _hook_payload("write_file", {"Path": str(self.work_dir / ".git" / "config")}, cwd), config=cfg
+            )["decision"],
+            "deny",
+        )
+
+        # 3. Parallel active_execution blocks outer read_file/write_file/run_command (closes symlink TOCTOU)!
+        rec, key, mp, _ap, _lp = rw.load_and_verify_workspace(self.storage, "rws-guard-1", verify_readonly_snapshot=False)
+        rec["active_execution"] = {"run_id": "run-parallel-1", "owner_process": ident}
+        rw._sign_and_write_manifest(mp, rec, key)
+        for tool, args in (
+            ("read_file", {"Path": str(self.work_dir / "notes.txt")}),
+            ("write_file", {"Path": str(self.work_dir / "x.txt")}),
+            ("run_command", {"CommandLine": "echo hi"}),
+        ):
+            res_busy = guard.evaluate_pretool_hook(_hook_payload(tool, args, cwd), config=cfg)
+            self.assertEqual(res_busy["decision"], "deny", tool)
+            self.assertIn("active", res_busy["reason"])
+        # UI-only tool still allowed while execution is active.
+        self.assertEqual(
+            guard.evaluate_pretool_hook(_hook_payload("update_steps", {}, cwd), config=cfg)["decision"],
+            "allow",
+        )
+        rec["active_execution"] = None
+        rw._sign_and_write_manifest(mp, rec, key)
+
+        # 4. Mid-session hooks.json modification detected immediately via hook_fingerprint!
+        orig_hooks = self.valid_hooks_path.read_text(encoding="utf-8")
+        try:
+            self.valid_hooks_path.write_text(orig_hooks + "\n", encoding="utf-8")
+            tampered = guard.evaluate_pretool_hook(
+                _hook_payload("read_file", {"Path": str(self.work_dir / "notes.txt")}, cwd), config=cfg
+            )
+            self.assertEqual(tampered["decision"], "deny")
+            self.assertIn("changed mid-session", tampered["reason"])
+        finally:
+            self.valid_hooks_path.write_text(orig_hooks, encoding="utf-8")
 
 
 if __name__ == "__main__":

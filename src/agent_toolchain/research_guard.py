@@ -1,23 +1,34 @@
 """Authoritative AGY PreToolUse guard for formal Research Workspace sessions.
 
-Identity is bound exclusively via kernel `/proc` ancestor lineage matching an
-HMAC-signed session record in `<state_root>/sessions/<session_id>.json` (verifying
-`pid`, `boot_id`, `start_ticks`, and `/proc/<pid>/exe`). Environment variables are
-never trusted as authorization credentials:
-  - Non-research sessions (Canonical Read-only / Managed Worktree) receive immediate
+Architecture & Trust Boundary:
+  - Outer layer (this guard): cooperative fence enforced by a trusted AGY client's
+    PreToolUse hook (`~/.gemini/config/hooks.json`). It is NOT full kernel isolation
+    of the outer AGY process itself and MUST NOT be extended to untrusted clients.
+  - Inner layer (`_session-exec` -> `/usr/bin/bwrap`): kernel-isolated compute sandbox
+    (`--unshare-all`, `--unshare-net`, `--tmpfs /`, whitelist bind mounts).
+
+Identity is bound exclusively via kernel `/proc` ancestor lineage (including `/proc/<pid>/cmdline`
+detection of Research Workspace `--settings` markers) matching an HMAC-signed session record
+in `<state_root>/sessions/<session_id>.json` (`pid`, `boot_id`, `start_ticks`, `/proc/<pid>/exe`,
+`settings_path`, and `hook_fingerprint`). Environment variables are never trusted as credentials:
+  - Genuine non-research sessions (Canonical Read-only / Managed Worktree) receive immediate
     `{"decision": "allow"}` with zero interference.
+  - Auth-failed Research Workspace sessions NEVER downgrade to `allow` (fail closed).
   - Active Research Workspace sessions enforce strict default-deny across all tools:
       * Pure UI tools (`ask_question`, `update_steps`): allow.
       * Read tools (`read_file`, `view_file`, `view_file_outline`, `view_code_item`,
         `find_by_name`, `grep_search`, `list_dir`): strictly inside `work_dir` or
         `readonly_dir` with `O_NOFOLLOW`, zero symlinks (including inside scanned
-        directories), and zero hardlinks (`st_nlink == 1`).
+        directories), zero hardlinks (`st_nlink == 1`), canonical path `overwrite`,
+        and blocked while any `active_execution`/`active_delivery` is in flight.
       * Write tools (`write_file`, `edit_file`, `write_to_file`, `replace_file_content`,
         `multi_replace_file_content`, `delete_file`, `edit_notebook`, `apply_patch`):
-        strictly inside `work_dir` only, zero symlinks/hardlinks, and strictly
-        forbidding `.agents`, `.gemini`, `.agent`, `_agents`, `_agent` subtrees.
-      * Shell tool (`run_command`): forbids `IsDaemon`, validates optional `Cwd`, and
-        rewrites `CommandLine` via `overwrite` to invoke `research-workspace _session-exec`.
+        strictly inside `work_dir` only, zero symlinks/hardlinks, canonical path `overwrite`,
+        strictly forbidding `.agents`, `.gemini`, `.agent`, `_agents`, `_agent`, `.git`
+        subtrees, and blocked while any `active_execution`/`active_delivery` is in flight.
+      * Shell tool (`run_command`): forbids `IsDaemon`, validates optional `Cwd`, refuses
+        concurrent execution/delivery, and rewrites `CommandLine` via `overwrite` to invoke
+        `research-workspace _session-exec`.
       * All other tools (`send_command_input`, `manage_task`, `search_web`,
         `read_url_content`, `run_workflow`, `invoke_subagent`, `define_subagent`,
         `manage_subagents`, `send_message`, `swarm`, `schedule`, `browser_*`, `mcp_*`,
@@ -28,9 +39,12 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+import grp
+import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import shutil
@@ -38,12 +52,22 @@ import stat
 import sys
 from typing import IO, Any
 
+from agent_toolchain import __version__
 from agent_toolchain.research_workspace import (
+    FORBIDDEN_WORKSPACE_DIRS,
     StorageConfig,
     WorkspaceError,
+    _file_lock,
+    _workspace_paths,
     find_matching_ancestor_session,
+    is_process_identity_alive,
     load_and_verify_workspace,
+    verify_workspace_no_customization_dirs,
 )
+
+TOOL_VERSION = __version__
+GUARD_HOOK_PROTOCOL = "research-guard-hook/v1"
+GUARD_HOOK_PROTOCOL_VERSION = 1
 
 UI_ONLY_TOOLS = frozenset({"ask_question", "update_steps"})
 
@@ -86,6 +110,7 @@ READ_PATH_KEYS = (
     "SearchPath",
     "SearchDirectory",
     "TargetFile",
+    "File",
     "path",
     "file_path",
     "dir",
@@ -94,7 +119,38 @@ READ_PATH_KEYS = (
 )
 WRITE_PATH_KEYS = ("Path", "AbsolutePath", "TargetFile", "file_path", "path")
 NOTEBOOK_PATH_KEYS = ("Path", "TargetNotebook", "notebook_path", "file_path", "path")
-FORBIDDEN_WRITE_DIRS = frozenset({".agents", ".gemini", ".agent", "_agents", "_agent"})
+FORBIDDEN_WRITE_DIRS = FORBIDDEN_WORKSPACE_DIRS
+
+# Known path-carrying parameter names across file/dir/shell tools; any key in this set
+# that is NOT explicitly validated for the invoked tool is refused fail-closed.
+_KNOWN_PATH_ARG_KEYS = frozenset(
+    {
+        *READ_PATH_KEYS,
+        *WRITE_PATH_KEYS,
+        *NOTEBOOK_PATH_KEYS,
+        "Cwd",
+        "cwd",
+        "file",
+        "FilePath",
+        "DirPath",
+        "TargetPath",
+        "TargetDir",
+        "TargetDirectory",
+        "WorkingDir",
+        "WorkingDirectory",
+        "working_dir",
+        "working_directory",
+        "WorkDir",
+        "work_dir",
+        "DestPath",
+        "dest_path",
+        "DestinationPath",
+        "destination_path",
+        "SourcePath",
+        "source_path",
+        "Root",
+    }
+)
 
 _PATCH_TARGET_RE = re.compile(
     r"^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$",
@@ -106,11 +162,88 @@ _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 @dataclass(frozen=True)
 class GuardConfig:
-    """Internal guard configuration (isolated tests inject storage/pid/exec prefix)."""
+    """Internal guard configuration (isolated tests inject storage/pid/exec prefix/hooks path)."""
 
     storage: StorageConfig = field(default_factory=StorageConfig)
     start_pid: int | None = None
     rw_exec_prefix: tuple[str, ...] | None = None
+    agy_hooks_path: Path | None = None
+
+
+def guard_protocol_info(executable_path: Path | None = None) -> dict[str, Any]:
+    """Emit structured guard-hook protocol and executable identity for fail-closed preflight."""
+    if executable_path is not None:
+        exe = executable_path
+    else:
+        argv0 = Path(sys.argv[0]) if sys.argv and sys.argv[0] else Path(sys.executable)
+        exe = argv0 if argv0.exists() else Path(sys.executable)
+    return {
+        "ok": True,
+        "contract": GUARD_HOOK_PROTOCOL,
+        "protocol_version": GUARD_HOOK_PROTOCOL_VERSION,
+        "tool_version": TOOL_VERSION,
+        "executable_realpath": str(exe.resolve(strict=False)),
+    }
+
+
+def is_safe_owner_and_mode(st: os.stat_result, *, allow_root: bool = False) -> bool:
+    """Verify file is owned by current UID (or root if allowed) and not writable by other users.
+
+    Allows standard Linux User Private Group (`umask 0002`, e.g. `0775` created by `uv tool install`
+    on Ubuntu) ONLY when `st_uid == os.getuid()`, `st_gid == os.getgid()`, and the group has no
+    other members. World-writable (`0o002`) or shared-group-writable files are always refused.
+    """
+    uid = os.getuid()
+    allowed_uids = (0, uid) if allow_root else (uid,)
+    if st.st_uid not in allowed_uids:
+        return False
+    if st.st_mode & 0o002:
+        return False
+    if (st.st_mode & 0o020) == 0:
+        return True
+    if st.st_uid != uid or st.st_gid != os.getgid():
+        return False
+    try:
+        user_name = pwd.getpwuid(uid).pw_name
+        group_entry = grp.getgrgid(st.st_gid)
+    except KeyError:
+        return False
+    other_members = [m for m in group_entry.gr_mem if m != user_name]
+    return not other_members
+
+
+def compute_agy_hook_fingerprint(hooks_path: Path, hook_exe_realpath: Path) -> str:
+    """Compute SHA-256 fingerprint binding both `hooks.json` bytes and guard executable bytes."""
+    try:
+        hst = hooks_path.lstat()
+    except OSError as exc:
+        raise ValueError(f"AGY hooks config unavailable: {hooks_path}") from exc
+    if stat.S_ISLNK(hst.st_mode) or not stat.S_ISREG(hst.st_mode):
+        raise ValueError(f"AGY hooks config must be a regular non-symlink file: {hooks_path}")
+    if not is_safe_owner_and_mode(hst, allow_root=False):
+        raise ValueError(f"AGY hooks config ownership or permissions unsafe: {hooks_path}")
+    if hst.st_size > 1_048_576:
+        raise ValueError(f"AGY hooks config exceeds max size: {hooks_path}")
+    hooks_bytes = hooks_path.read_bytes()
+
+    try:
+        exe_real = hook_exe_realpath.resolve(strict=True)
+        est = exe_real.stat()
+    except OSError as exc:
+        raise ValueError(f"guard hook executable unavailable: {hook_exe_realpath}") from exc
+    if not stat.S_ISREG(est.st_mode) or not os.access(exe_real, os.X_OK):
+        raise ValueError(f"guard hook executable is not an executable regular file: {exe_real}")
+    if not is_safe_owner_and_mode(est, allow_root=True):
+        raise ValueError(f"guard hook executable ownership or permissions unsafe: {exe_real}")
+    exe_bytes = exe_real.read_bytes()
+
+    h = hashlib.sha256()
+    h.update(hooks_bytes)
+    h.update(b"\x00")
+    h.update(str(exe_real).encode("utf-8"))
+    h.update(b"\x00")
+    h.update(exe_bytes)
+    return h.hexdigest()
 
 
 def _deny(reason: str) -> dict[str, Any]:
@@ -139,6 +272,18 @@ def _resolve_rw_exec_prefix(config: GuardConfig) -> list[str]:
     if found and Path(found).is_file() and os.access(found, os.X_OK):
         return [found]
     return [sys.executable, "-m", "agent_toolchain.research_workspace"]
+
+
+def _reject_unexpected_path_keys(tool_args: dict[str, Any], allowed_keys: set[str], tool_name: str) -> None:
+    unexpected = sorted(
+        key
+        for key, val in tool_args.items()
+        if val is not None and key in _KNOWN_PATH_ARG_KEYS and key not in allowed_keys
+    )
+    if unexpected:
+        raise ValueError(
+            f"unexpected path-like argument key(s) for {tool_name!r}: {', '.join(unexpected)}"
+        )
 
 
 def _map_virtual_sandbox_path(
@@ -229,7 +374,7 @@ def _validate_path_within_roots(
             raise ValueError("refusing direct write/delete of workspace root directory itself")
         if any(part in FORBIDDEN_WRITE_DIRS for part in rel_parts):
             raise ValueError(
-                f"writing inside workspace customization directory is forbidden: {'/'.join(rel_parts)}"
+                f"writing inside workspace customization/repo directory is forbidden: {'/'.join(rel_parts)}"
             )
 
     root_st = matched_root.lstat()
@@ -289,61 +434,86 @@ def _validate_path_within_roots(
     return target
 
 
-def _extract_and_map_read_paths(
+def _extract_and_validate_read_paths(
     tool_name: str,
     tool_args: dict[str, Any],
     default_cwd: Path | None,
     *,
+    base_dir: Path,
     work_dir: Path,
     readonly_dir: Path,
-) -> tuple[list[str], dict[str, Any]]:
-    found: list[str] = []
+) -> dict[str, Any]:
+    _reject_unexpected_path_keys(tool_args, set(READ_PATH_KEYS), tool_name)
+    found_any = False
     overwrites: dict[str, Any] = {}
     for key in READ_PATH_KEYS:
         if key not in tool_args or tool_args[key] is None:
             continue
         val = tool_args[key]
         if isinstance(val, str):
-            mapped, was_virtual = _map_virtual_sandbox_path(
+            mapped, _was_virtual = _map_virtual_sandbox_path(
                 val,
                 work_dir=work_dir,
                 readonly_dir=readonly_dir,
                 allow_readonly=True,
             )
-            found.append(mapped)
-            if was_virtual:
-                overwrites[key] = mapped
+            norm = _normalize_target_lexical(mapped, base_dir)
+            _validate_path_within_roots(
+                norm,
+                (work_dir, readonly_dir),
+                writable=False,
+                scan_dir_tree=True,
+            )
+            found_any = True
+            norm_str = str(norm)
+            if val != norm_str:
+                overwrites[key] = norm_str
         elif isinstance(val, list) and all(isinstance(item, str) and item.strip() for item in val):
-            mapped_list: list[str] = []
-            any_virtual = False
+            norm_list: list[str] = []
+            changed = False
             for item in val:
-                mapped, was_virtual = _map_virtual_sandbox_path(
+                mapped, _was_virtual = _map_virtual_sandbox_path(
                     item,
                     work_dir=work_dir,
                     readonly_dir=readonly_dir,
                     allow_readonly=True,
                 )
-                mapped_list.append(mapped)
-                any_virtual = any_virtual or was_virtual
-            found.extend(mapped_list)
-            if any_virtual:
-                overwrites[key] = mapped_list
+                norm = _normalize_target_lexical(mapped, base_dir)
+                _validate_path_within_roots(
+                    norm,
+                    (work_dir, readonly_dir),
+                    writable=False,
+                    scan_dir_tree=True,
+                )
+                norm_str = str(norm)
+                norm_list.append(norm_str)
+                if item != norm_str:
+                    changed = True
+            found_any = True
+            if changed:
+                overwrites[key] = norm_list
         else:
             raise ValueError(f"invalid path argument type for {key!r}")
-    if not found:
+    if not found_any:
         if tool_name in READ_DIR_TOOLS and default_cwd is not None:
-            found.append(str(default_cwd))
+            _validate_path_within_roots(
+                default_cwd,
+                (work_dir, readonly_dir),
+                writable=False,
+                scan_dir_tree=True,
+            )
         else:
             raise ValueError(f"read tool {tool_name!r} missing required path argument")
-    return found, overwrites
+    return overwrites
 
 
-def _extract_and_map_patch_targets(
+def _extract_and_validate_patch_targets(
     tool_args: dict[str, Any],
     *,
     work_dir: Path,
     readonly_dir: Path,
-) -> tuple[list[str], dict[str, Any]]:
+) -> dict[str, Any]:
+    _reject_unexpected_path_keys(tool_args, set(WRITE_PATH_KEYS), "apply_patch")
     patch_key: str | None = None
     patch_text: str | None = None
     for key in ("input", "patch", "patchText", "content"):
@@ -356,77 +526,83 @@ def _extract_and_map_patch_targets(
         for key in WRITE_PATH_KEYS:
             val = tool_args.get(key)
             if isinstance(val, str) and val.strip():
-                mapped, was_virtual = _map_virtual_sandbox_path(
+                mapped, _was_virtual = _map_virtual_sandbox_path(
                     val.strip(),
                     work_dir=work_dir,
                     readonly_dir=readonly_dir,
                     allow_readonly=False,
                 )
-                return [mapped], ({key: mapped} if was_virtual else {})
+                norm = _normalize_target_lexical(mapped, work_dir)
+                _validate_path_within_roots(norm, (work_dir,), writable=True, scan_dir_tree=False)
+                norm_str = str(norm)
+                return {key: norm_str} if val != norm_str else {}
         raise ValueError("apply_patch payload is missing")
 
     targets: list[str] = []
-    any_virtual = False
+    any_changed = False
 
     def _replace_header(match: re.Match[str]) -> str:
-        nonlocal any_virtual
+        nonlocal any_changed
         full = match.group(0)
         raw_target = match.group(1).strip()
-        mapped, was_virtual = _map_virtual_sandbox_path(
+        mapped, _was_virtual = _map_virtual_sandbox_path(
             raw_target,
             work_dir=work_dir,
             readonly_dir=readonly_dir,
             allow_readonly=False,
         )
-        if mapped not in targets:
-            targets.append(mapped)
-        if was_virtual:
-            any_virtual = True
+        norm = _normalize_target_lexical(mapped, work_dir)
+        _validate_path_within_roots(norm, (work_dir,), writable=True, scan_dir_tree=False)
+        norm_str = str(norm)
+        if norm_str not in targets:
+            targets.append(norm_str)
+        if raw_target != norm_str:
+            any_changed = True
             prefix = full[: match.start(1) - match.start(0)]
-            return f"{prefix}{mapped}"
+            return f"{prefix}{norm_str}"
         return full
 
     rewritten_patch = _PATCH_TARGET_RE.sub(_replace_header, patch_text)
     if not targets:
         raise ValueError("apply_patch contains no identifiable file targets")
-    overwrites = {str(patch_key): rewritten_patch} if (any_virtual and patch_key) else {}
-    return targets, overwrites
+    return {str(patch_key): rewritten_patch} if (any_changed and patch_key) else {}
 
 
-def _extract_and_map_write_paths(
+def _extract_and_validate_write_paths(
     tool_name: str,
     tool_args: dict[str, Any],
     *,
     work_dir: Path,
     readonly_dir: Path,
-) -> tuple[list[str], dict[str, Any]]:
+) -> dict[str, Any]:
     if tool_name == "apply_patch":
-        return _extract_and_map_patch_targets(
+        return _extract_and_validate_patch_targets(
             tool_args, work_dir=work_dir, readonly_dir=readonly_dir
         )
     keys = NOTEBOOK_PATH_KEYS if tool_name == "edit_notebook" else WRITE_PATH_KEYS
+    _reject_unexpected_path_keys(tool_args, set(keys), tool_name)
     present: list[tuple[str, Any]] = [
         (k, tool_args[k]) for k in keys if k in tool_args and tool_args[k] is not None
     ]
     if not present or any(not isinstance(v, str) or not v.strip() for _, v in present):
         raise ValueError(f"write tool {tool_name!r} target path is missing or ambiguous")
 
-    mapped_pairs: list[tuple[str, str, bool]] = []
+    normalized_pairs: list[tuple[str, str, str]] = []
     for key, raw_val in present:
-        mapped, was_virtual = _map_virtual_sandbox_path(
+        mapped, _was_virtual = _map_virtual_sandbox_path(
             raw_val,
             work_dir=work_dir,
             readonly_dir=readonly_dir,
             allow_readonly=False,
         )
-        mapped_pairs.append((key, mapped, was_virtual))
+        norm = _normalize_target_lexical(mapped, work_dir)
+        _validate_path_within_roots(norm, (work_dir,), writable=True, scan_dir_tree=False)
+        normalized_pairs.append((key, raw_val, str(norm)))
 
-    unique_targets = {m for _, m, _ in mapped_pairs}
+    unique_targets = {norm_str for _, _, norm_str in normalized_pairs}
     if len(unique_targets) != 1:
         raise ValueError(f"write tool {tool_name!r} target path is missing or ambiguous")
-    target = next(iter(unique_targets))
-    overwrites = {key: mapped for key, mapped, was_v in mapped_pairs if was_v}
-    return [target], overwrites
+    return {key: norm_str for key, raw_val, norm_str in normalized_pairs if raw_val != norm_str}
 
 
 def evaluate_pretool_hook(
@@ -443,26 +619,53 @@ def evaluate_pretool_hook(
     except Exception as exc:
         return _deny(f"unexpected session lookup failure: {exc}")
 
-    # Not inside an active registered Research Workspace session -> zero interference.
+    # Genuine non-research session -> zero interference.
     if session is None:
         return _allow()
 
     # Inside an active Research Workspace session -> strictly fail-closed default-deny!
+    has_active_op = False
     try:
         workspace_id = str(session["workspace_id"])
         session_id = str(session["session_id"])
-        record, _key, _mp, _ap, _lp = load_and_verify_workspace(
-            cfg.storage, workspace_id, verify_readonly_snapshot=True
-        )
-        if record["grant_sha256"] != session.get("grant_sha256"):
-            return _deny("session grant_sha256 disagrees with workspace manifest")
-        if record["state"] == "ARCHIVED":
-            return _deny(f"workspace {workspace_id!r} is ARCHIVED")
+        _ws_dir, _mpath, _apath, lock_path = _workspace_paths(cfg.storage.state_root, workspace_id)
+        with _file_lock(lock_path):
+            record, _key, _mp, _ap, _lp = load_and_verify_workspace(
+                cfg.storage, workspace_id, verify_readonly_snapshot=True
+            )
+            if record["grant_sha256"] != session.get("grant_sha256"):
+                return _deny("session grant_sha256 disagrees with workspace manifest")
+            if record["state"] == "ARCHIVED":
+                return _deny(f"workspace {workspace_id!r} is ARCHIVED")
+            if session.get("require_active_session") is True or record.get("active_session") is not None:
+                active_sess = record.get("active_session")
+                if not isinstance(active_sess, dict) or active_sess.get("session_id") != session_id:
+                    return _deny(
+                        f"workspace {workspace_id!r} active_session does not match session {session_id!r}"
+                    )
+                if active_sess.get("phase") == "RUNNING" and not is_process_identity_alive(
+                    active_sess.get("client_process")
+                ):
+                    return _deny(f"active_session {session_id!r} client process is not alive")
 
-        work_dir = Path(record["work_dir"]).resolve(strict=True)
-        readonly_dir = Path(record["readonly_dir"]).resolve(strict=True)
-        if str(work_dir) != session.get("work_dir") or str(readonly_dir) != session.get("readonly_dir"):
-            return _deny("session directory binding disagrees with workspace manifest")
+            work_dir = Path(record["work_dir"]).resolve(strict=True)
+            readonly_dir = Path(record["readonly_dir"]).resolve(strict=True)
+            if str(work_dir) != session.get("work_dir") or str(readonly_dir) != session.get("readonly_dir"):
+                return _deny("session directory binding disagrees with workspace manifest")
+            verify_workspace_no_customization_dirs(work_dir, readonly_dir)
+
+            expected_hook_fp = session.get("hook_fingerprint")
+            if expected_hook_fp is not None:
+                hooks_path = cfg.agy_hooks_path or (Path.home() / ".gemini" / "config" / "hooks.json")
+                hook_exe_raw = session.get("hook_exe_realpath")
+                hook_exe = Path(str(hook_exe_raw)) if hook_exe_raw else Path(_resolve_rw_exec_prefix(cfg)[0])
+                actual_hook_fp = compute_agy_hook_fingerprint(hooks_path, hook_exe)
+                if actual_hook_fp != expected_hook_fp:
+                    return _deny("AGY hook configuration or guard binary changed mid-session")
+
+            has_active_op = (
+                record.get("active_execution") is not None or record.get("active_delivery") is not None
+            )
     except WorkspaceError as exc:
         return _deny(f"workspace verification failed ({exc.code}): {exc.reason}")
     except Exception as exc:
@@ -499,7 +702,11 @@ def evaluate_pretool_hook(
     if tool_name in UI_ONLY_TOOLS:
         return _allow()
 
-    # 2. File & directory read tools (supports direct host paths and virtual /work/research & /work/readonly).
+    # Prevent parallel file-tool vs sandbox-exec/deliver TOCTOU races.
+    if tool_name in (READ_TOOLS | WRITE_TOOLS | SHELL_TOOLS) and has_active_op:
+        return _deny("cannot run file or shell tool while another sandbox execution or delivery is active")
+
+    # 2. File & directory read tools (canonicalize paths via overwrite, zero symlinks/hardlinks).
     if tool_name in READ_TOOLS:
         try:
             default_cwd = None
@@ -509,50 +716,44 @@ def evaluate_pretool_hook(
                 default_cwd = cand
             elif tool_name in READ_DIR_TOOLS:
                 default_cwd = work_dir
-            raw_targets, overwrites = _extract_and_map_read_paths(
+            overwrites = _extract_and_validate_read_paths(
                 tool_name,
                 tool_args,
                 default_cwd,
+                base_dir=base_dir,
                 work_dir=work_dir,
                 readonly_dir=readonly_dir,
             )
-            for raw_target in raw_targets:
-                norm_target = _normalize_target_lexical(raw_target, base_dir)
-                _validate_path_within_roots(
-                    norm_target,
-                    (work_dir, readonly_dir),
-                    writable=False,
-                    scan_dir_tree=True,
-                )
         except ValueError as exc:
             return _deny(str(exc))
         return _allow(overwrite=overwrites or None)
 
-    # 3. File write tools (strictly inside work_dir only, zero symlinks/hardlinks, no .agents/.gemini).
+    # 3. File write tools (strictly inside work_dir only, zero symlinks/hardlinks, no .agents/.gemini/.git).
     if tool_name in WRITE_TOOLS:
         try:
-            raw_targets, overwrites = _extract_and_map_write_paths(
+            overwrites = _extract_and_validate_write_paths(
                 tool_name,
                 tool_args,
                 work_dir=work_dir,
                 readonly_dir=readonly_dir,
             )
-            for raw_target in raw_targets:
-                norm_target = _normalize_target_lexical(raw_target, work_dir)
-                _validate_path_within_roots(
-                    norm_target,
-                    (work_dir,),
-                    writable=True,
-                    scan_dir_tree=False,
-                )
         except ValueError as exc:
             return _deny(str(exc))
         return _allow(overwrite=overwrites or None)
 
-    # 4. Shell execution tool: forbid IsDaemon, propagate validated Cwd via --rel-cwd, rewrite CommandLine.
+    # 4. Shell execution tool: forbid IsDaemon, canonicalize Cwd, propagate --rel-cwd, rewrite CommandLine.
     if tool_name in SHELL_TOOLS:
         if tool_args.get("IsDaemon") is True or tool_args.get("isDaemon") is True:
             return _deny("IsDaemon is forbidden in Research Workspace mode")
+        try:
+            _reject_unexpected_path_keys(tool_args, {"Cwd", "cwd"}, tool_name)
+        except ValueError as exc:
+            return _deny(str(exc))
+        if "CommandLine" in tool_args and "command" in tool_args:
+            return _deny("ambiguous run_command arguments: both CommandLine and command provided")
+        if "Cwd" in tool_args and "cwd" in tool_args:
+            return _deny("ambiguous run_command arguments: both Cwd and cwd provided")
+
         cmd_key = "CommandLine" if "CommandLine" in tool_args else ("command" if "command" in tool_args else None)
         cmd_val = tool_args.get(cmd_key) if cmd_key else None
         if not isinstance(cmd_val, str) or not cmd_val.strip() or "\x00" in cmd_val:
@@ -561,12 +762,12 @@ def evaluate_pretool_hook(
         cwd_key = "Cwd" if "Cwd" in tool_args else ("cwd" if "cwd" in tool_args else None)
         override_cwd = tool_args.get(cwd_key) if cwd_key else None
         rel_cwd: str | None = None
-        overwrites: dict[str, Any] = {}
+        overwrites = {}
         if override_cwd is not None:
             if not isinstance(override_cwd, str) or not override_cwd.strip():
                 return _deny("invalid Cwd in run_command")
             try:
-                mapped_cwd, was_virtual = _map_virtual_sandbox_path(
+                mapped_cwd, _was_virtual = _map_virtual_sandbox_path(
                     override_cwd,
                     work_dir=work_dir,
                     readonly_dir=readonly_dir,
@@ -577,7 +778,7 @@ def evaluate_pretool_hook(
                 rel = norm_cwd.relative_to(work_dir).as_posix()
                 if rel and rel != ".":
                     rel_cwd = rel
-                if was_virtual and cwd_key:
+                if cwd_key and override_cwd != str(norm_cwd):
                     overwrites[cwd_key] = str(norm_cwd)
             except ValueError as exc:
                 return _deny(f"run_command Cwd refused: {exc}")
@@ -616,7 +817,7 @@ def run_guard_hook(
     try:
         raw_input = in_stream.read()
         if not raw_input.strip():
-            # Still check lineage: non-research sessions return allow; research sessions fail closed!
+            # Still check lineage: genuine non-research sessions return allow; research sessions fail closed!
             session = find_matching_ancestor_session(cfg.storage, start_pid=cfg.start_pid)
             decision = _allow() if session is None else _deny("empty hook payload")
         else:
@@ -637,11 +838,17 @@ def run_guard_hook(
 
 __all__ = [
     "FORBIDDEN_WRITE_DIRS",
+    "GUARD_HOOK_PROTOCOL",
+    "GUARD_HOOK_PROTOCOL_VERSION",
     "READ_TOOLS",
     "SHELL_TOOLS",
+    "TOOL_VERSION",
     "UI_ONLY_TOOLS",
     "WRITE_TOOLS",
     "GuardConfig",
+    "compute_agy_hook_fingerprint",
     "evaluate_pretool_hook",
+    "guard_protocol_info",
+    "is_safe_owner_and_mode",
     "run_guard_hook",
 ]

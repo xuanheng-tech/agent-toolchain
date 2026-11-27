@@ -2,7 +2,7 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.2.0**.
+Current source version: **1.2.1**.
 
 ## Overview
 
@@ -11,8 +11,8 @@ Current source version: **1.2.0**.
 - **`tool-skill-sync`**: Validates `toolchain_compatibility.json` (contract v6) and `ToolSkillManifest` v2 pins across `context-loader`, `snapshot-runner`, and `git-finalizer`; manages atomic `ToolReleaseBundle` staging, production activation/rollback, multi-client Skill exposure (`codex`, `claude`, `gemini`, `cursor`, `qoder`, `qoder-cn`), and read-only `doctor` deployment/instruction/Research-Workspace diagnostics (including external `worktree-controller` runtime checks).
 - **`tool-temp-dir`**: Creates and safely cleans up user-owned, registered `/tmp/tool-task-<prefix>-<hex>` task directories with strict symlink, device/inode, mount-point, active Unix socket, and explicit pytest basetemp guards.
 - **`wc-deliver`**: Chains `worktree-controller`, `snapshot-runner`, and `git-finalize` for one committed task across `submit` (first-push `--publish-existing-branch` or fast-forward `--resume-publish`, never force-push) and `land` (exact mainline baseline check, strict `branch-review` verification that never auto-accepts `bounded`/truncated snapshots, optional opt-in `--register-reproducible-venv` for verified `.venv/` directories, leased main publication, and 4-stage closeout verification with distinct exit codes `0/1/3/4/5`).
-- **`research-workspace`**: Manages formal `research-workspace/v1` isolated off-repo research workspaces backed by host-only `0600` HMAC authority, hash-chained audit logs, audited read-only input snapshots (`--readonly-file`, `--readonly-git-export`, `--readonly-dir`), fail-closed `/usr/bin/bwrap` `--tmpfs /` + `--unshare-net` execution with Worktree Controller `host-execution` admission, DNS-pinned lossless binary AF_UNIX `public-data` egress, folder-ID-bound Drive delivery with overwrite refusal and remote MD5 readback, and live-process-safe crash recovery.
-- **`agent-session`**: Three-mode session router (`canonical-readonly`, `managed-worktree`, `research-workspace`) enforcing fixed launch-time isolation, Model-Only HTTP CONNECT egress for isolated AGY research sessions, `/proc`-lineage HMAC session bindings for the authoritative `PreToolUse` guard (`research-workspace guard-hook`), and hard refusal of forbidden clients (`qoder-cn`).
+- **`research-workspace`**: Manages formal `research-workspace/v1` isolated off-repo research workspaces backed by host-only `0600` HMAC authority, hash-chained audit logs, audited read-only input snapshots (`--readonly-file`, `--readonly-git-export`, `--readonly-dir`), fail-closed `/usr/bin/bwrap` `--tmpfs /` + `--unshare-net` execution with Worktree Controller `host-execution` admission, DNS-pinned lossless binary AF_UNIX `public-data` egress (up to 50 MiB responses with SHA-256 verification, allowlist-checked `Referer`, and strictly bounded public-query `POST`), folder-ID-bound Drive delivery with overwrite refusal and remote MD5 readback, post-archive `0500`/`0400` sealing, and live-process-safe crash recovery.
+- **`agent-session`**: Three-mode session router (`canonical-readonly`, `managed-worktree`, `research-workspace`) enforcing fixed launch-time isolation, fail-closed AGY hook/protocol/version preflight, single active research session slot per workspace, `PR_SET_PDEATHSIG(SIGKILL)` + PGID lifecycle control, Model-Only HTTP CONNECT egress for isolated AGY research sessions, `/proc`-lineage + cmdline HMAC session bindings for the authoritative `PreToolUse` guard (`research-workspace guard-hook`), and hard refusal of forbidden clients (`qoder-cn`). Note: outer AGY isolation is a cooperative fence on a trusted AGY client paired with kernel-isolated `/usr/bin/bwrap` inner execution (not full kernel isolation of the outer AGY process itself) and must not be extended to untrusted clients.
 
 ## Requirements
 
@@ -24,13 +24,13 @@ Current source version: **1.2.0**.
 Install from a built wheel or source checkout:
 
 ```bash
-uv tool install 'coding-agent-toolchain==1.2.0'
+uv tool install 'coding-agent-toolchain==1.2.1'
 ```
 
 Or using `pip`:
 
 ```bash
-pip install 'coding-agent-toolchain==1.2.0'
+pip install 'coding-agent-toolchain==1.2.1'
 ```
 
 From a local source checkout, thin executable wrappers are available directly at the repository root:

@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -14,6 +16,7 @@ import tomllib
 from typing import Any
 
 # INTEGRATION-ADAPTER: workflow-deployment-health (single site; read-only installed runtime probes)
+from . import research_guard as _research_guard
 from . import tool_skill_sync as sync
 
 
@@ -572,11 +575,98 @@ def research_workspace_state(
                     f"(strictly {len(expected_qcn)} managed links allowed): {', '.join(unexpected)}"
                 )
 
+    hooks_path = home_dir / ".gemini" / "config" / "hooks.json"
+    agy_hook_info: dict[str, Any] = {
+        "path": str(hooks_path),
+        "hooks_file_present": False,
+        "registered": False,
+        "enabled": None,
+        "matcher_ok": None,
+        "executable": None,
+        "executable_ok": None,
+    }
+    if hooks_path.exists() or hooks_path.is_symlink():
+        agy_hook_info["hooks_file_present"] = True
+        try:
+            hst = hooks_path.lstat()
+            if (
+                stat.S_ISLNK(hst.st_mode)
+                or not stat.S_ISREG(hst.st_mode)
+                or not _research_guard.is_safe_owner_and_mode(hst, allow_root=False)
+            ):
+                errors.append(f"AGY hooks.json ownership/permissions unsafe: {hooks_path}")
+            else:
+                hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+                if not isinstance(hooks_data, dict):
+                    errors.append(f"AGY hooks.json is not a JSON object: {hooks_path}")
+                elif "research-workspace-guard" in hooks_data:
+                    agy_hook_info["registered"] = True
+                    entry = hooks_data["research-workspace-guard"]
+                    if not isinstance(entry, dict):
+                        errors.append("AGY research-workspace-guard hook entry is not a JSON object")
+                    else:
+                        enabled = entry.get("enabled", True)
+                        enabled_ok = type(enabled) is bool and enabled
+                        agy_hook_info["enabled"] = enabled_ok
+                        if not enabled_ok:
+                            errors.append("AGY research-workspace-guard hook is disabled in hooks.json")
+                        pre_entries = entry.get("PreToolUse")
+                        found_exe: Path | None = None
+                        if isinstance(pre_entries, list):
+                            for item in pre_entries:
+                                if not isinstance(item, dict) or item.get("matcher") not in ("*", ""):
+                                    continue
+                                handlers = item.get("hooks")
+                                if not isinstance(handlers, list):
+                                    continue
+                                for handler in handlers:
+                                    if not isinstance(handler, dict):
+                                        continue
+                                    if handler.get("type", "command") != "command":
+                                        continue
+                                    cmd = handler.get("command")
+                                    if (
+                                        isinstance(cmd, str)
+                                        and cmd.strip()
+                                        and not re.search(r"[;&|<>\x60$\n\r\x00]", cmd)
+                                    ):
+                                        tokens = shlex.split(cmd)
+                                        if len(tokens) == 2 and tokens[1] == "guard-hook":
+                                            found_exe = Path(tokens[0])
+                                            break
+                                if found_exe is not None:
+                                    break
+                        agy_hook_info["matcher_ok"] = found_exe is not None
+                        if found_exe is None:
+                            errors.append(
+                                "AGY research-workspace-guard hook lacks a broad ('*'/'') PreToolUse guard-hook command"
+                            )
+                        else:
+                            agy_hook_info["executable"] = str(found_exe)
+                            exe_ok = False
+                            if found_exe.is_absolute():
+                                try:
+                                    exe_real = found_exe.resolve(strict=True)
+                                    est = exe_real.stat()
+                                    exe_ok = (
+                                        stat.S_ISREG(est.st_mode)
+                                        and os.access(exe_real, os.X_OK)
+                                        and _research_guard.is_safe_owner_and_mode(est, allow_root=True)
+                                    )
+                                except OSError:
+                                    exe_ok = False
+                            agy_hook_info["executable_ok"] = exe_ok
+                            if not exe_ok:
+                                errors.append(f"AGY research-workspace-guard executable invalid: {found_exe}")
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            errors.append(f"AGY hooks.json inspection failed: {exc}")
+
     return {
         "status": "FAIL" if errors else "PASS",
         "bwrap": bwrap_info,
         "state_dir": state_info,
         "qoder_cn": qcn_info,
+        "agy_hook": agy_hook_info,
         "warnings": warnings,
         "errors": errors,
     }
@@ -683,6 +773,6 @@ def summary(result: dict[str, Any]) -> dict[str, Any]:
         rw = result["research_workspace"]
         out["research_workspace"] = {
             k: rw.get(k)
-            for k in ("status", "bwrap", "state_dir", "qoder_cn", "warnings", "errors")
+            for k in ("status", "bwrap", "state_dir", "qoder_cn", "agy_hook", "warnings", "errors")
         }
     return out
