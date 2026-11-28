@@ -34,12 +34,14 @@ import select
 import socket
 import socketserver
 import ssl
+import struct
 import threading
 from typing import Any
 import urllib.parse
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 50 * 1024 * 1024
+HARD_MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 MAX_POST_BODY_BYTES = 8 * 1024
 MAX_REFERER_BYTES = 2048
 MAX_REDIRECTS = 3
@@ -61,6 +63,7 @@ ALLOWED_UDS_REQUEST_KEYS = frozenset(
         "referer",
         "content_type",
         "body_b64",
+        "stream",
     }
 )
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -425,9 +428,14 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 def _default_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
+
+
+class _ClientDisconnectError(Exception):
+    """Internal signal that the local UDS streaming client disconnected early."""
 
 
 def _request_target(parsed: urllib.parse.ParseResult) -> str:
@@ -524,6 +532,7 @@ def perform_controlled_fetch(
     resolver: Callable[..., list[Any]] = socket.getaddrinfo,
     connector: Callable[[tuple[str, int], float], socket.socket] = socket.create_connection,
     ssl_context: ssl.SSLContext | None = None,
+    chunk_callback: Callable[[bytes], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one DNS-pinned, proxy-free HTTPS GET/HEAD/POST fetch with binary integrity."""
     norm_method = method.upper()
@@ -539,10 +548,10 @@ def perform_controlled_fetch(
             f"timeout must be in (0, {MAX_TIMEOUT_SECONDS}]",
             400,
         )
-    if max_bytes < 1 or max_bytes > MAX_RESPONSE_BYTES:
+    if max_bytes < 1 or max_bytes > HARD_MAX_RESPONSE_BYTES:
         raise EgressPolicyError(
             "EGRESS_INVALID_MAX_BYTES",
-            f"max_bytes must be in [1, {MAX_RESPONSE_BYTES}]",
+            f"max_bytes must be in [1, {HARD_MAX_RESPONSE_BYTES}]",
             400,
         )
 
@@ -648,7 +657,85 @@ def perform_controlled_fetch(
                 }
 
             if norm_method == "HEAD":
-                resp_body = b""
+                resp_body: bytes | None = b""
+                body_bytes_len = 0
+                body_sha = hashlib.sha256(b"").hexdigest()
+            elif chunk_callback is not None:
+                hasher = hashlib.sha256()
+                body_bytes_len = 0
+                emit_chunks = status < 400
+                try:
+                    while True:
+                        remaining = (max_bytes + 1) - body_bytes_len
+                        chunk = resp.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        if body_bytes_len + len(chunk) > max_bytes:
+                            return {
+                                "ok": False,
+                                "status": status,
+                                "code": "EGRESS_RESPONSE_TOO_LARGE",
+                                "reason": f"response exceeded max_bytes limit ({max_bytes})",
+                                "final_url": current_url,
+                                "resolved_ips": resolved_ips,
+                                "connected_ip": connected_ip,
+                                "content_type": resp_content_type,
+                                "declared_content_length": declared_len,
+                                "body_bytes_len": max_bytes,
+                                "complete": False,
+                                "truncated": True,
+                            }
+                        hasher.update(chunk)
+                        body_bytes_len += len(chunk)
+                        if emit_chunks:
+                            chunk_callback(chunk)
+                except http.client.IncompleteRead as exc:
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "code": "EGRESS_INCOMPLETE_RESPONSE",
+                        "reason": f"upstream closed before full response: {exc}",
+                        "final_url": current_url,
+                        "resolved_ips": resolved_ips,
+                        "connected_ip": connected_ip,
+                        "content_type": resp_content_type,
+                        "declared_content_length": declared_len,
+                        "body_bytes_len": body_bytes_len + len(exc.partial),
+                        "complete": False,
+                        "truncated": True,
+                    }
+                if declared_len is not None and body_bytes_len != declared_len:
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "code": "EGRESS_INCOMPLETE_RESPONSE",
+                        "reason": f"upstream closed early ({body_bytes_len} of {declared_len} bytes)",
+                        "final_url": current_url,
+                        "resolved_ips": resolved_ips,
+                        "connected_ip": connected_ip,
+                        "content_type": resp_content_type,
+                        "declared_content_length": declared_len,
+                        "body_bytes_len": body_bytes_len,
+                        "complete": False,
+                        "truncated": True,
+                    }
+                if resp.chunked and not resp.isclosed():
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "code": "EGRESS_INCOMPLETE_RESPONSE",
+                        "reason": "chunked response ended before final terminator",
+                        "final_url": current_url,
+                        "resolved_ips": resolved_ips,
+                        "connected_ip": connected_ip,
+                        "content_type": resp_content_type,
+                        "declared_content_length": declared_len,
+                        "body_bytes_len": body_bytes_len,
+                        "complete": False,
+                        "truncated": True,
+                    }
+                resp_body = None
+                body_sha = hasher.hexdigest()
             else:
                 buf = bytearray()
                 try:
@@ -690,18 +777,19 @@ def perform_controlled_fetch(
                     }
 
                 resp_body = bytes(buf)
-                if declared_len is not None and len(resp_body) != declared_len:
+                body_bytes_len = len(resp_body)
+                if declared_len is not None and body_bytes_len != declared_len:
                     return {
                         "ok": False,
                         "status": status,
                         "code": "EGRESS_INCOMPLETE_RESPONSE",
-                        "reason": f"upstream closed early ({len(resp_body)} of {declared_len} bytes)",
+                        "reason": f"upstream closed early ({body_bytes_len} of {declared_len} bytes)",
                         "final_url": current_url,
                         "resolved_ips": resolved_ips,
                         "connected_ip": connected_ip,
                         "content_type": resp_content_type,
                         "declared_content_length": declared_len,
-                        "body_bytes_len": len(resp_body),
+                        "body_bytes_len": body_bytes_len,
                         "complete": False,
                         "truncated": True,
                     }
@@ -716,12 +804,12 @@ def perform_controlled_fetch(
                         "connected_ip": connected_ip,
                         "content_type": resp_content_type,
                         "declared_content_length": declared_len,
-                        "body_bytes_len": len(resp_body),
+                        "body_bytes_len": body_bytes_len,
                         "complete": False,
                         "truncated": True,
                     }
+                body_sha = hashlib.sha256(resp_body).hexdigest()
 
-            body_sha = hashlib.sha256(resp_body).hexdigest()
             if status >= 400:
                 return {
                     "ok": False,
@@ -733,13 +821,13 @@ def perform_controlled_fetch(
                     "connected_ip": connected_ip,
                     "content_type": resp_content_type,
                     "declared_content_length": declared_len,
-                    "body_bytes_len": len(resp_body),
+                    "body_bytes_len": body_bytes_len,
                     "body_sha256": body_sha,
                     "complete": True,
                     "truncated": False,
                 }
 
-            return {
+            result: dict[str, Any] = {
                 "ok": True,
                 "status": status,
                 "final_url": current_url,
@@ -747,13 +835,17 @@ def perform_controlled_fetch(
                 "connected_ip": connected_ip,
                 "content_type": resp_content_type,
                 "declared_content_length": declared_len,
-                "body_bytes_len": len(resp_body),
+                "body_bytes_len": body_bytes_len,
                 "body_sha256": body_sha,
-                "body_b64": base64.b64encode(resp_body).decode("ascii"),
                 "complete": True,
                 "truncated": False,
             }
-        except EgressPolicyError:
+            if resp_body is not None:
+                result["body_b64"] = base64.b64encode(resp_body).decode("ascii")
+            else:
+                result["streamed"] = True
+            return result
+        except (EgressPolicyError, _ClientDisconnectError):
             raise
         except TimeoutError as exc:
             raise EgressPolicyError("EGRESS_TIMEOUT", f"upstream timed out: {exc}", 504) from exc
@@ -822,6 +914,8 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
             )
             return
 
+        req_stream_raw = payload.get("stream", False)
+        req_stream = req_stream_raw is True
         unknown_keys = sorted(set(payload.keys()) - ALLOWED_UDS_REQUEST_KEYS)
         if unknown_keys:
             is_header_attempt = any(
@@ -840,7 +934,8 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
                     "reason": f"unsupported or forbidden request fields: {', '.join(unknown_keys)}",
                     "complete": False,
                     "truncated": False,
-                }
+                },
+                stream_frame=req_stream,
             )
             return
 
@@ -849,6 +944,18 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
         referer = payload.get("referer")
         req_content_type = payload.get("content_type")
         req_body_b64 = payload.get("body_b64")
+        if not isinstance(req_stream_raw, bool):
+            self._reply(
+                {
+                    "ok": False,
+                    "status": 400,
+                    "code": "EGRESS_INVALID_REQUEST",
+                    "reason": "stream must be a boolean",
+                    "complete": False,
+                    "truncated": False,
+                }
+            )
+            return
         req_body_bytes: bytes | None = None
         try:
             req_timeout = float(payload.get("timeout", DEFAULT_TIMEOUT_SECONDS))
@@ -867,7 +974,8 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
                             "reason": f"POST request body exceeds {MAX_POST_BODY_BYTES} bytes",
                             "complete": False,
                             "truncated": False,
-                        }
+                        },
+                        stream_frame=req_stream,
                     )
                     return
                 req_body_bytes = base64.b64decode(req_body_b64.encode("ascii"), validate=True)
@@ -880,7 +988,8 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
                     "reason": f"invalid request field: {exc}",
                     "complete": False,
                     "truncated": False,
-                }
+                },
+                stream_frame=req_stream,
             )
             return
 
@@ -891,8 +1000,21 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
             "url": url,
             "has_referer": referer is not None,
             "request_body_bytes": len(req_body_bytes) if req_body_bytes is not None else 0,
+            "stream": req_stream,
         }
         try:
+            chunk_cb: Callable[[bytes], None] | None = None
+            if req_stream:
+                def _write_chunk(chunk: bytes) -> None:
+                    try:
+                        self.wfile.write(struct.pack("!I", len(chunk)))
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except OSError as exc:
+                        raise _ClientDisconnectError(str(exc)) from exc
+
+                chunk_cb = _write_chunk
+
             response = perform_controlled_fetch(
                 url,
                 method=method,
@@ -905,6 +1027,7 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
                 resolver=server.resolver,
                 connector=server.connector,
                 ssl_context=server.ssl_context,
+                chunk_callback=chunk_cb,
             )
             audit_entry.update(
                 allowed=True,
@@ -918,7 +1041,9 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
                 complete=response.get("complete"),
                 truncated=response.get("truncated"),
             )
-            self._reply(response)
+            self._reply(response, stream_frame=req_stream)
+        except _ClientDisconnectError as exc:
+            audit_entry.update(allowed=True, ok=False, status=499, code="EGRESS_CLIENT_DISCONNECTED", reason=str(exc))
         except EgressPolicyError as exc:
             audit_entry.update(allowed=False, status=exc.status, code=exc.code, reason=exc.reason)
             self._reply(
@@ -929,17 +1054,21 @@ class _UnixEgressHandler(socketserver.StreamRequestHandler):
                     "reason": exc.reason,
                     "complete": False,
                     "truncated": False,
-                }
+                },
+                stream_frame=req_stream,
             )
         finally:
             if server.audit_callback is not None:
                 with suppress(Exception):
                     server.audit_callback(audit_entry)
 
-    def _reply(self, body: dict[str, Any]) -> None:
-        encoded = (json.dumps(body, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        self.wfile.write(encoded)
-        self.wfile.flush()
+    def _reply(self, body: dict[str, Any], *, stream_frame: bool = False) -> None:
+        with suppress(OSError):
+            if stream_frame:
+                self.wfile.write(struct.pack("!I", 0))
+            encoded = (json.dumps(body, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            self.wfile.write(encoded)
+            self.wfile.flush()
 
 
 class EphemeralEgressProxy:
@@ -955,14 +1084,26 @@ class EphemeralEgressProxy:
         resolver: Callable[..., list[Any]] = socket.getaddrinfo,
         connector: Callable[[tuple[str, int], float], socket.socket] = socket.create_connection,
         ssl_context: ssl.SSLContext | None = None,
+        trusted_ca_files: tuple[Path, ...] = (),
+        trusted_ca_pems: tuple[str, ...] = (),
     ) -> None:
         self.socket_path = socket_path
         self.allowed_domains = allowed_domains
-        self.max_bytes = max_bytes
+        self.max_bytes = min(max(1, int(max_bytes)), HARD_MAX_RESPONSE_BYTES)
         self.audit_callback = audit_callback
         self.resolver = resolver
         self.connector = connector
-        self.ssl_context = ssl_context
+        if ssl_context is not None:
+            self.ssl_context: ssl.SSLContext | None = ssl_context
+        elif trusted_ca_pems or trusted_ca_files:
+            ctx = _default_ssl_context()
+            for pem_text in trusted_ca_pems:
+                ctx.load_verify_locations(cadata=pem_text)
+            for ca_path in trusted_ca_files:
+                ctx.load_verify_locations(cadata=Path(ca_path).read_text(encoding="utf-8"))
+            self.ssl_context = ctx
+        else:
+            self.ssl_context = None
         self._server: _UnixEgressServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -1302,6 +1443,7 @@ __all__ = [
     "ALLOWED_POST_CONTENT_TYPES",
     "DEFAULT_TIMEOUT_SECONDS",
     "DEFAULT_UPSTREAM_MODEL_PROXY",
+    "HARD_MAX_RESPONSE_BYTES",
     "MAX_POST_BODY_BYTES",
     "MAX_REDIRECTS",
     "MAX_REFERER_BYTES",

@@ -2,17 +2,17 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.3.0**.
+Current source version: **1.4.0**.
 
 ## Overview
 
 `agent-toolchain` extracts the shared toolchain governance and workspace utilities into an independent package (`agent_toolchain`, published on PyPI as `coding-agent-toolchain`) decoupled from Git Finalizer's delivery engine while preserving full CLI and schema compatibility:
 
-- **`tool-skill-sync`**: Validates `toolchain_compatibility.json` (contract v6) and `ToolSkillManifest` v2 pins across `context-loader`, `snapshot-runner`, and `git-finalizer`; manages atomic `ToolReleaseBundle` staging, production activation/rollback, multi-client Skill exposure (`codex`, `claude`, `gemini`, `cursor`, `qoder`, `qoder-cn`), and read-only `doctor` deployment/instruction/Research-Workspace diagnostics (including external `worktree-controller` runtime checks).
+- **`tool-skill-sync`**: Validates `toolchain_compatibility.json` (contract v6) and `ToolSkillManifest` v2 pins across `context-loader`, `snapshot-runner`, and `git-finalizer`; manages atomic `ToolReleaseBundle` staging, production activation/rollback, multi-client Skill exposure (`codex`, `claude`, `gemini`, `cursor`, `qoder`, `qoder-cn`), and read-only `doctor` deployment/instruction/Research-Workspace/Research-Jobs diagnostics (including external `worktree-controller` runtime checks).
 - **`tool-temp-dir`**: Creates and safely cleans up user-owned, registered `/tmp/tool-task-<prefix>-<hex>` task directories with strict symlink, device/inode, mount-point, active Unix socket, and explicit pytest basetemp guards.
 - **`wc-deliver`**: Chains `worktree-controller`, `snapshot-runner`, and `git-finalize` for one committed task across `submit` (first-push `--publish-existing-branch` or fast-forward `--resume-publish`, never force-push) and `land` (exact mainline baseline check, strict `branch-review` verification that never auto-accepts `bounded`/truncated snapshots, optional opt-in `--register-reproducible-venv` for verified `.venv/` directories, leased main publication, and 4-stage closeout verification with distinct exit codes `0/1/3/4/5`).
-- **`research-workspace`**: Manages formal `research-workspace/v1` isolated off-repo research workspaces backed by host-only `0600` HMAC authority, hash-chained audit logs, audited read-only input snapshots (`--readonly-file`, `--readonly-git-export`, `--readonly-dir`), fail-closed `/usr/bin/bwrap` `--tmpfs /` + `--unshare-net` execution with Worktree Controller `host-execution` admission, DNS-pinned lossless binary AF_UNIX `public-data` egress (up to 50 MiB responses with SHA-256 verification, allowlist-checked `Referer`, and strictly bounded public-query `POST`), folder-ID-bound Drive delivery with overwrite refusal and remote MD5 readback, post-archive `0500`/`0400` sealing, and live-process-safe crash recovery.
-- **`agent-session`**: Unified task admission, readiness, three-mode session router (`canonical-readonly`, `managed-worktree`, `research-workspace`), reusable scoped Drive target grant registry (`drive-grant/v1`), cross-mode controlled artifact delivery, and legacy-session artifact recovery (`task-admission/v1`, `artifact-delivery/v1`). Enforces fixed launch-time isolation, fail-closed AGY hook/protocol/version preflight, single active research session slot per workspace, guarded `canonical-readonly` outbox fencing without relaxing canonical guard, `PR_SET_PDEATHSIG(SIGKILL)` + PGID lifecycle control, Model-Only HTTP CONNECT egress, `/proc`-lineage + cmdline HMAC session bindings, idempotent lost-receipt recovery with remote Size + MD5 readback, and hard refusal of forbidden clients (`qoder-cn`). Note: outer AGY isolation is a cooperative fence on a trusted AGY client paired with kernel-isolated `/usr/bin/bwrap` inner execution (not full kernel isolation of the outer AGY process itself) and must not be extended to untrusted clients.
+- **`research-workspace`**: Manages formal `research-workspace/v1` isolated off-repo research workspaces, host-signed `research-policy/v1` authorization policies (`policy register/inspect/list/revoke`), and autonomous end-to-end `research-job/v1` job lifecycle orchestration (`job submit/run/status/recover/cancel/result/list`). Backed by host-only `0600` HMAC authority, hash-chained audit logs, streaming audited read-only input snapshots (up to policy-bounded 128 MiB single file / 512 MiB total with overlapping-window secret scanning and strict public X.509 `.pem` verification while hard-refusing private keys), host-verified public intermediate TLS CA injection, fail-closed `/usr/bin/bwrap` `--tmpfs /` + `--unshare-net` execution with Worktree Controller `host-execution` admission, binary-framed streaming AF_UNIX `public-data` egress (up to 128 MiB with SHA-256 verification), automatic independent Drive folder creation & Folder-ID binding, bounded single-AGY continuation and crash recovery, overwrite-refusing Drive delivery with partial-failure reconciliation and remote Size + MD5 readback, and post-archive `0500`/`0400` sealing.
+- **`agent-session`**: Unified task admission, readiness, three-mode session router (`canonical-readonly`, `managed-worktree`, `research-workspace`), reusable scoped Drive target grant registry (`drive-grant/v1`), cross-mode controlled artifact delivery, and legacy-session artifact recovery (`task-admission/v1`, `artifact-delivery/v1`). Enforces fixed launch-time isolation, fail-closed AGY hook/protocol/version preflight, single active research session slot per workspace, guarded `canonical-readonly` outbox fencing and strictly whitelisted `research-workspace job` submission without relaxing canonical guard, `PR_SET_PDEATHSIG(SIGKILL)` + PGID lifecycle control, Model-Only HTTP CONNECT egress, `/proc`-lineage + cmdline HMAC session bindings, idempotent lost-receipt recovery with remote Size + MD5 readback, and hard refusal of forbidden clients (`qoder-cn`). Note: outer AGY isolation is a cooperative fence on a trusted AGY client paired with kernel-isolated `/usr/bin/bwrap` inner execution (not full kernel isolation of the outer AGY process itself) and must not be extended to untrusted clients.
 
 ## Requirements
 
@@ -24,13 +24,13 @@ Current source version: **1.3.0**.
 Install from a built wheel or source checkout:
 
 ```bash
-uv tool install 'coding-agent-toolchain==1.3.0'
+uv tool install 'coding-agent-toolchain==1.4.0'
 ```
 
 Or using `pip`:
 
 ```bash
-pip install 'coding-agent-toolchain==1.3.0'
+pip install 'coding-agent-toolchain==1.4.0'
 ```
 
 From a local source checkout, thin executable wrappers are available directly at the repository root:

@@ -31,7 +31,7 @@ class PackageAndCliContractTests(unittest.TestCase):
         self.assertEqual(data["build-system"]["build-backend"], "uv_build")
         project = data["project"]
         self.assertEqual(project["name"], "coding-agent-toolchain")
-        self.assertEqual(project["version"], "1.3.0")
+        self.assertEqual(project["version"], "1.4.0")
         self.assertEqual(project["version"], __version__)
         self.assertEqual(TOOL_NAME, "agent-toolchain")
         self.assertEqual(project["requires-python"], ">=3.12,<3.15")
@@ -70,6 +70,7 @@ class PackageAndCliContractTests(unittest.TestCase):
                 "research_egress.py",
                 "research_egress_client.py",
                 "research_guard.py",
+                "research_jobs.py",
                 "research_workspace.py",
                 "tool_skill_sync.py",
                 "tool_temp_dir.py",
@@ -220,6 +221,7 @@ class PackageAndCliContractTests(unittest.TestCase):
 
         self.assertEqual((ROOT / ".python-version").read_text(encoding="utf-8").strip(), "3.12")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## 1.4.0 - 2026-11-28", changelog)
         self.assertIn("## 1.3.0 - 2026-11-28", changelog)
         self.assertIn("## 1.2.1 - 2026-11-28", changelog)
         self.assertIn("## 1.2.0 - 2026-11-27", changelog)
@@ -261,14 +263,16 @@ class PackageAndCliContractTests(unittest.TestCase):
 
     def test_tool_temp_dir_module_version_matches_package_version(self) -> None:
         from agent_toolchain import artifact_delivery as delivery_mod
+        from agent_toolchain import research_jobs as jobs_mod
 
-        self.assertEqual(temp_tool.TOOL_VERSION, "1.3.0")
-        self.assertEqual(deliver_tool.TOOL_VERSION, "1.3.0")
-        self.assertEqual(research_tool.TOOL_VERSION, "1.3.0")
-        self.assertEqual(session_tool.TOOL_VERSION, "1.3.0")
-        self.assertEqual(delivery_mod.TOOL_VERSION, "1.3.0")
-        self.assertEqual(sync.VERSION, "1.3.0")
-        self.assertEqual(json.loads(json.dumps({"v": __version__}))["v"], "1.3.0")
+        self.assertEqual(temp_tool.TOOL_VERSION, "1.4.0")
+        self.assertEqual(deliver_tool.TOOL_VERSION, "1.4.0")
+        self.assertEqual(research_tool.TOOL_VERSION, "1.4.0")
+        self.assertEqual(session_tool.TOOL_VERSION, "1.4.0")
+        self.assertEqual(delivery_mod.TOOL_VERSION, "1.4.0")
+        self.assertEqual(jobs_mod.TOOL_VERSION, "1.4.0")
+        self.assertEqual(sync.VERSION, "1.4.0")
+        self.assertEqual(json.loads(json.dumps({"v": __version__}))["v"], "1.4.0")
 
 
 if __name__ == "__main__":

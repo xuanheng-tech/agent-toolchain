@@ -702,11 +702,53 @@ def research_workspace_state(
                 if not gkey_ok:
                     errors.append(f"Governance authority key permissions/size invalid: {gkey}")
 
+    jobs_root = home_dir / ".local" / "state" / "agent-toolchain" / "research-jobs" / "v1"
+    jobs_present = jobs_root.exists() or jobs_root.is_symlink()
+    jobs_info: dict[str, Any] = {
+        "path": str(jobs_root),
+        "present": jobs_present,
+        "mode_ok": None,
+        "authority_key_ok": None,
+    }
+    if jobs_present:
+        try:
+            jst = jobs_root.lstat()
+        except OSError as exc:
+            errors.append(f"Research Jobs state root unreadable: {exc}")
+            jobs_info["mode_ok"] = False
+        else:
+            jmode_ok = (
+                not stat.S_ISLNK(jst.st_mode)
+                and stat.S_ISDIR(jst.st_mode)
+                and jst.st_uid == os.getuid()
+                and stat.S_IMODE(jst.st_mode) == 0o700
+            )
+            jobs_info["mode_ok"] = jmode_ok
+            if not jmode_ok:
+                errors.append(f"Research Jobs state root must be a UID-owned 0700 directory: {jobs_root}")
+            jkey = jobs_root / ".authority.key"
+            if jkey.exists() or jkey.is_symlink():
+                try:
+                    jkst = jkey.lstat()
+                    jkey_ok = (
+                        not stat.S_ISLNK(jkst.st_mode)
+                        and stat.S_ISREG(jkst.st_mode)
+                        and jkst.st_uid == os.getuid()
+                        and stat.S_IMODE(jkst.st_mode) == 0o600
+                        and jkst.st_size == 32
+                    )
+                except OSError:
+                    jkey_ok = False
+                jobs_info["authority_key_ok"] = jkey_ok
+                if not jkey_ok:
+                    errors.append(f"Research Jobs authority key permissions/size invalid: {jkey}")
+
     return {
         "status": "FAIL" if errors else "PASS",
         "bwrap": bwrap_info,
         "state_dir": state_info,
         "governance_dir": gov_info,
+        "jobs_dir": jobs_info,
         "qoder_cn": qcn_info,
         "agy_hook": agy_hook_info,
         "warnings": warnings,
@@ -820,6 +862,7 @@ def summary(result: dict[str, Any]) -> dict[str, Any]:
                 "bwrap",
                 "state_dir",
                 "governance_dir",
+                "jobs_dir",
                 "qoder_cn",
                 "agy_hook",
                 "warnings",

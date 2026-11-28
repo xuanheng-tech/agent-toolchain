@@ -4,6 +4,14 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.0 - 2026-11-28
+
+- Added: autonomous Research Job orchestration and HMAC-signed host policy authority (`src/agent_toolchain/research_jobs.py`, `research-policy/v1` and `research-job/v1`) exposed via `research-workspace policy {register,inspect,list,revoke}` (host-admin only) and `research-workspace job {submit,status,run,recover,cancel,result,list}` (callable safely from protected canonical checkouts without consuming Git worktrees or writer slots).
+- Added: end-to-end automated research task lifecycle including idempotent contract pinning & immutable revisions, automatic Google Drive file retrieval by authorized File ID, streaming audited input staging, automatic independent Drive destination folder creation & real Folder ID binding (protecting existing archives), real in-sandbox environment preflight (`preflight_report.json`), single isolated AGY execution (`--print`) with bounded continuation and finite retries, `/proc`-liveness-verified crash recovery without privilege escalation, and automatic dry-run + upload + Size/MD5 remote readback verification.
+- Changed: upgraded `research_workspace.py` readonly ingestion and delivery staging to chunked streaming copy/hashing with overlap-window secret scanning, bounded policy-configurable large-file quotas (up to 128 MiB per file / 512 MiB total), strict separation of verified public X.509 `.pem` certificates (`public_x509_certificate`) from private keys (private keys, mixed/invalid PEMs, and `.key`/`.p12`/`.pfx`/`.jks`/`.kdbx` remain hard-refused), and host-controlled verified public intermediate CA supply (`trusted_tls_ca_paths`, verified `CA:TRUE` + OS trust store chain) pinned in immutable workspace grants.
+- Changed: added streaming binary framing (`"stream": true`, up to 128 MiB bounded ceiling) and host-supplied verified intermediate CA loading to `research_egress.py` and `research_egress_client.py` `download_file`, eliminating large-PDF base64 RAM spikes while preserving strict TLS (`CERT_REQUIRED`, hostname checks, TLS >= 1.2) and SHA-256 completeness checks.
+- Changed: admitted strictly validated single-stage `research-workspace job` calls in `research_guard.py` (`canonical-readonly` mode only; isolated `research-workspace` sessions continue to hard-deny nested job calls) and added read-only `jobs_dir` health checks to `workflow_health.py`.
+
 ## 1.3.0 - 2026-11-28
 
 - Added: unified task admission, reusable scoped Drive target grants, cross-mode controlled artifact delivery, and legacy-session artifact recovery module (`src/agent_toolchain/artifact_delivery.py`) implementing `drive-grant/v1`, `task-admission/v1`, and `artifact-delivery/v1` backed by host-only `0700`/`0600` HMAC authority and hash-chained signed audit logs under `~/.local/state/agent-toolchain/governance/v1/`.

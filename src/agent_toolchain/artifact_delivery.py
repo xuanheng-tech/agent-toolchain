@@ -725,6 +725,31 @@ def find_matching_active_drive_grant(
     return matches[0] if len(matches) == 1 else None
 
 
+def _assert_no_revoked_drive_grant_for_target(
+    config: GovernanceConfig,
+    *,
+    remote: str,
+    target_folder_id: str,
+) -> None:
+    """Refuse one-off prefix/folder deliveries targeting a (remote, folder_id) whose registered grants are ALL REVOKED."""
+    grants_dir = config.governance_root / "grants"
+    key_path = config.governance_root / ".authority.key"
+    if not grants_dir.is_dir() or not key_path.is_file():
+        return
+    listed = list_drive_grants(config)["grants"]
+    matching = [
+        g
+        for g in listed
+        if g.get("grant", {}).get("remote") == remote
+        and g.get("grant", {}).get("target_folder_id") == target_folder_id
+    ]
+    if matching and all(g.get("status") != "ACTIVE" for g in matching):
+        raise GovernanceError(
+            "DRIVE_GRANT_REVOKED",
+            f"registered drive-grant/v1 authorization for {remote} target_folder_id={target_folder_id!r} has been REVOKED",
+        )
+
+
 def _resolve_drive_authorization(
     config: GovernanceConfig,
     *,
@@ -823,6 +848,11 @@ def _resolve_drive_authorization(
                     "allow_symlinks": False,
                     "allowed_modes": [mode],
                 }
+            _assert_no_revoked_drive_grant_for_target(
+                config,
+                remote=str(grant_dict["remote"]),
+                target_folder_id=str(grant_dict["target_folder_id"]),
+            )
     else:
         raise GovernanceError(
             "DRIVE_DELIVERY_NOT_GRANTED",
@@ -1055,6 +1085,7 @@ def evaluate_readiness(
         "repo_ref": repo_ref if target_repo else None,
         "commit_oid": None,
         "subpath": repo_subpath.strip().strip("/"),
+        "inspection_mode": None,
         "worktree_path": str(target_wt) if target_wt else None,
         "allocation_id": None,
         "checkout_kind": None,
@@ -1118,11 +1149,68 @@ def evaluate_readiness(
                 {"code": "INVALID_PATH", "reason": "canonical-readonly requires an existing repository --repo/--path"}
             )
         else:
-            repo_scope["repo_path"] = str(can_candidate.resolve(strict=True))
+            can_resolved = can_candidate.resolve(strict=True)
+            repo_scope["repo_path"] = str(can_resolved)
             repo_scope["checkout_kind"] = "canonical"
             repo_scope["canonical_protected"] = True
-            with suppress(GovernanceError):
-                repo_scope["commit_oid"] = _resolve_git_head_oid(can_candidate, repo_ref)
+            repo_scope["inspection_mode"] = "live_working_tree"
+            if repo_ref != "HEAD":
+                research_blockers.append(
+                    {
+                        "code": "CANONICAL_PINNED_REF_REQUIRES_RESEARCH_WORKSPACE",
+                        "reason": (
+                            f"canonical-readonly inspects live working tree HEAD only; pinned --repo-ref {repo_ref!r} "
+                            "requires research-workspace mode (pinned git-export)"
+                        ),
+                    }
+                )
+            else:
+                try:
+                    repo_scope["commit_oid"] = _resolve_git_head_oid(can_resolved, "HEAD")
+                except GovernanceError as exc:
+                    research_blockers.append({"code": exc.code, "reason": exc.reason})
+            sub = repo_scope["subpath"]
+            if sub:
+                if any(ch in sub for ch in ("\x00", "\r", "\n")) or any(
+                    p in {"", ".", "..", ".git"} for p in sub.split("/")
+                ):
+                    research_blockers.append(
+                        {"code": "INVALID_PATH", "reason": f"invalid repo_subpath for canonical-readonly: {repo_subpath!r}"}
+                    )
+                else:
+                    cur_sub = can_resolved
+                    sub_ok = True
+                    for part in sub.split("/"):
+                        cur_sub = cur_sub / part
+                        try:
+                            cst = cur_sub.lstat()
+                        except OSError:
+                            research_blockers.append(
+                                {
+                                    "code": "INVALID_PATH",
+                                    "reason": f"repo_subpath does not exist inside canonical checkout: {sub!r}",
+                                }
+                            )
+                            sub_ok = False
+                            break
+                        if stat.S_ISLNK(cst.st_mode):
+                            research_blockers.append(
+                                {
+                                    "code": "INVALID_PATH",
+                                    "reason": f"symlink component refused in repo_subpath: {sub!r}",
+                                }
+                            )
+                            sub_ok = False
+                            break
+                    if sub_ok:
+                        sub_res = cur_sub.resolve(strict=True)
+                        if sub_res != can_resolved and not sub_res.is_relative_to(can_resolved):
+                            research_blockers.append(
+                                {
+                                    "code": "INVALID_PATH",
+                                    "reason": f"repo_subpath escapes canonical checkout: {sub!r}",
+                                }
+                            )
     elif selected_mode == "research-workspace":
         if network_profile not in rw.NETWORK_PROFILES:
             research_blockers.append(
@@ -1139,6 +1227,15 @@ def evaluate_readiness(
                     {"code": "INVALID_PATH", "reason": f"repository path not found: {target_repo}"}
                 )
             else:
+                repo_scope["inspection_mode"] = "pinned_git_export"
+                sub_rw = repo_scope["subpath"]
+                if sub_rw and (
+                    any(ch in sub_rw for ch in ("\x00", "\r", "\n"))
+                    or any(p in {"", ".", "..", ".git"} for p in sub_rw.split("/"))
+                ):
+                    research_blockers.append(
+                        {"code": "INVALID_PATH", "reason": f"invalid repo_subpath for git-export: {repo_subpath!r}"}
+                    )
                 try:
                     repo_scope["commit_oid"] = _resolve_git_head_oid(target_repo, repo_ref)
                     repo_scope["repo_path"] = str(target_repo.resolve(strict=True))
@@ -1261,6 +1358,8 @@ def evaluate_readiness(
                         "remote": grant_dict["remote"],
                         "allowed_prefix": grant_dict["allowed_prefix"],
                         "target_folder_id": grant_dict["target_folder_id"],
+                        "max_file_bytes": grant_dict.get("max_file_bytes"),
+                        "max_total_bytes": grant_dict.get("max_total_bytes"),
                         "destination": norm_dest,
                         "reused_existing_grant": resolved_gid is not None,
                     }
@@ -1469,6 +1568,25 @@ def admit_task(
                     f"requested network grant ({network_profile!r}, {req_domains!r}) conflicts with "
                     f"existing workspace {eff_wid!r} grant ({ws_net!r}, {ws_domains!r})",
                 )
+            if repo_scope.get("repo_path"):
+                ws_ro_inputs = ws_grant.get("readonly_inputs") or []
+                req_repo = str(repo_scope["repo_path"])
+                req_oid = str(repo_scope.get("commit_oid") or "")
+                req_sub = str(repo_scope.get("subpath") or "")
+                matched_export = any(
+                    isinstance(inp, dict)
+                    and inp.get("kind") == "git-export"
+                    and str(inp.get("repo") or "") == req_repo
+                    and str(inp.get("commit_oid") or "") == req_oid
+                    and str(inp.get("subpath") or "") == req_sub
+                    for inp in ws_ro_inputs
+                )
+                if not matched_export:
+                    raise GovernanceError(
+                        "WORKSPACE_GRANT_MISMATCH",
+                        f"existing workspace {eff_wid!r} lacks matching pinned git-export for "
+                        f"repo={req_repo!r} commit={req_oid!r} subpath={req_sub!r}",
+                    )
             eff_net_profile = ws_net
             eff_allowed_domains = ws_domains
         else:
@@ -1480,6 +1598,9 @@ def admit_task(
                 git_exports.append(spec)
             ws_drive_prefix: str | None = None
             ws_drive_fid: str | None = None
+            ws_drive_auth_ref: dict[str, Any] | None = None
+            ws_drive_max_file = int(delivery_info.get("max_file_bytes") or rw.DEFAULT_MAX_FILE_BYTES)
+            ws_drive_max_total = int(delivery_info.get("max_total_bytes") or rw.DEFAULT_MAX_TOTAL_BYTES)
             if (
                 delivery_required
                 and readiness["artifact_delivery_readiness"] == "READY"
@@ -1488,6 +1609,12 @@ def admit_task(
             ):
                 ws_drive_prefix = f"{delivery_info['remote']}{delivery_info['allowed_prefix']}"
                 ws_drive_fid = delivery_info.get("target_folder_id")
+                if delivery_info.get("drive_grant_id"):
+                    ws_drive_auth_ref = {
+                        "kind": "drive-grant/v1",
+                        "grant_id": str(delivery_info["drive_grant_id"]),
+                        "governance_root": str(config.governance_root),
+                    }
             try:
                 reg = rw.register_workspace(
                     config=config.storage,
@@ -1500,6 +1627,9 @@ def admit_task(
                     allow_domains=list(allow_domains or []),
                     drive_grant_prefix=ws_drive_prefix,
                     drive_folder_id=ws_drive_fid,
+                    drive_max_file_bytes=ws_drive_max_file,
+                    drive_max_total_bytes=ws_drive_max_total,
+                    drive_authority_ref=ws_drive_auth_ref,
                     memory_bytes=memory_bytes,
                 )
             except rw.WorkspaceError as exc:
@@ -2829,6 +2959,12 @@ def execute_delivery(
                     "GRANT_INTEGRITY_VIOLATION",
                     f"delivery {did!r} disagrees with active Drive grant {record['drive_grant_id']!r}",
                 )
+        else:
+            _assert_no_revoked_drive_grant_for_target(
+                config,
+                remote=str(record["remote"]),
+                target_folder_id=str(record["target_folder_id"]),
+            )
 
         sealed_items = _verify_sealed_payload(pdir, list(record["files"]))
         _verify_original_sources_unchanged(list(record["files"]), allow_missing_source=allow_missing_source)

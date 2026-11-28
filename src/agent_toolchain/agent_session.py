@@ -131,6 +131,8 @@ _AGY_VALUE_FLAGS = frozenset(
     {
         "-p",
         "--prompt",
+        "--print",
+        "--print-timeout",
         "-m",
         "--model",
         "--mode",
@@ -933,11 +935,33 @@ def _launch_governed_canonical_readonly(
     session_id: str | None,
     client_args: list[str],
     config: SessionLaunchConfig,
+    repo_subpath: str = "",
 ) -> int:
     """Launch a guarded Canonical Read-only AGY session with /proc-lineage HMAC session binding."""
     resolved = target_path.expanduser().resolve(strict=True)
     if not resolved.is_dir():
         raise SessionError("INVALID_PATH", f"target path must be a directory: {resolved}")
+    norm_subpath = repo_subpath.strip().strip("/")
+    launch_cwd = resolved
+    if norm_subpath:
+        if any(ch in norm_subpath for ch in ("\x00", "\r", "\n")) or any(
+            p in {"", ".", "..", ".git"} for p in norm_subpath.split("/")
+        ):
+            raise SessionError("INVALID_PATH", f"invalid repo_subpath for canonical-readonly: {repo_subpath!r}")
+        cur_sub = resolved
+        for part in norm_subpath.split("/"):
+            cur_sub = cur_sub / part
+            try:
+                cst = cur_sub.lstat()
+            except OSError as exc:
+                raise SessionError("INVALID_PATH", f"repo_subpath not found: {norm_subpath!r}") from exc
+            if stat.S_ISLNK(cst.st_mode):
+                raise SessionError("INVALID_PATH", f"symlink refused in repo_subpath: {norm_subpath!r}")
+        sub_res = cur_sub.resolve(strict=True)
+        if sub_res != resolved and not sub_res.is_relative_to(resolved):
+            raise SessionError("INVALID_PATH", f"repo_subpath escapes canonical checkout: {norm_subpath!r}")
+        if sub_res.is_dir():
+            launch_cwd = sub_res
     if client != "agy":
         raise SessionError(
             "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH",
@@ -1110,7 +1134,7 @@ def _launch_governed_canonical_readonly(
                     str(os.getpid()),
                     json.dumps(agy_argv),
                 ],
-                cwd=str(resolved),
+                cwd=str(launch_cwd),
                 env=child_env,
                 pass_fds=(ready_w, go_r),
                 start_new_session=True,
@@ -1147,6 +1171,7 @@ def _launch_governed_canonical_readonly(
                         "start_ticks": proc_ident["start_ticks"],
                         "exe_realpath": agy_realpath,
                         "canonical_root": str(resolved),
+                        "repo_subpath": norm_subpath,
                         "outbox_dir": str(resolved_outbox) if resolved_outbox is not None else None,
                         "settings_path": str(settings_path),
                         "hook_fingerprint": preflight["hook_fingerprint"],
@@ -1248,7 +1273,8 @@ def launch_admitted_task(
             config=scfg,
         )
     elif mode == "canonical-readonly":
-        repo_raw = (task.get("repository_scope") or {}).get("repo_path")
+        repo_scope_dict = task.get("repository_scope") or {}
+        repo_raw = repo_scope_dict.get("repo_path")
         if not isinstance(repo_raw, str) or not repo_raw:
             raise SessionError("TASK_AUTH_INVALID", f"task {task_id!r} missing repository_scope.repo_path")
         outbox_raw = (task.get("write_scope") or {}).get("outbox_dir")
@@ -1261,6 +1287,7 @@ def launch_admitted_task(
             session_id=sid,
             client_args=extra_args,
             config=scfg,
+            repo_subpath=str(repo_scope_dict.get("subpath") or ""),
         )
     elif mode == "managed-worktree":
         wt_raw = (task.get("repository_scope") or {}).get("worktree_path")

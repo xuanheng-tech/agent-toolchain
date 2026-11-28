@@ -33,16 +33,19 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import fcntl
+import grp
 import hashlib
 import hmac
 import io
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shutil
 import signal
+import ssl
 import stat
 import subprocess
 import sys
@@ -72,6 +75,12 @@ DEFAULT_MAX_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_READONLY_FILES = 10_000
 MAX_READONLY_FILE_BYTES = 50 * 1024 * 1024
 MAX_READONLY_TOTAL_BYTES = 200 * 1024 * 1024
+HARD_MAX_READONLY_FILE_BYTES = 128 * 1024 * 1024
+HARD_MAX_READONLY_TOTAL_BYTES = 512 * 1024 * 1024
+HARD_MAX_DELIVERY_FILE_BYTES = 128 * 1024 * 1024
+HARD_MAX_DELIVERY_TOTAL_BYTES = 512 * 1024 * 1024
+HARD_MAX_EGRESS_RESPONSE_BYTES = 128 * 1024 * 1024
+MAX_PEM_CERT_BYTES = 1 * 1024 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 
 # Belt-and-suspenders hard deny token (never the sole control; folder-ID binding enforces scope).
@@ -1350,6 +1359,305 @@ def _scan_bytes_for_secrets(raw: bytes, label: str) -> None:
             )
 
 
+_PEM_BLOCK_RE = re.compile(
+    r"(?m)^-----BEGIN ([A-Z0-9 ]+)-----\r?\n([A-Za-z0-9+/=\r\n]+)-----END ([A-Z0-9 ]+)-----\r?$"
+)
+
+
+def _extract_public_x509_pem_blocks(raw: bytes, *, allow_comments: bool = True) -> list[str] | None:
+    """Return list of normalized public X.509 CERTIFICATE PEM blocks iff ``raw`` contains ONLY valid certs."""
+    if not raw or len(raw) > MAX_PEM_CERT_BYTES:
+        return None
+    for _rule_name, pattern in SENSITIVE_PATTERNS:
+        if pattern.search(raw):
+            return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    blocks: list[str] = []
+    pos = 0
+    for match in _PEM_BLOCK_RE.finditer(text):
+        between = text[pos : match.start()]
+        for line in between.splitlines():
+            stripped = line.strip()
+            if stripped and not (allow_comments and stripped.startswith("#")):
+                return None
+        start_label = match.group(1).strip()
+        end_label = match.group(3).strip()
+        if start_label != "CERTIFICATE" or end_label != "CERTIFICATE":
+            return None
+        block = match.group(0).replace("\r\n", "\n").strip()
+        try:
+            der = ssl.PEM_cert_to_DER_cert(block)
+        except ValueError:
+            return None
+        if not der:
+            return None
+        blocks.append(block)
+        pos = match.end()
+    if not blocks:
+        return None
+    trailing = text[pos:]
+    for line in trailing.splitlines():
+        stripped = line.strip()
+        if stripped and not (allow_comments and stripped.startswith("#")):
+            return None
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cadata="\n".join(blocks) + "\n")
+    except (ssl.SSLError, ValueError):
+        return None
+    return blocks
+
+
+def is_valid_public_x509_pem_bytes(raw: bytes) -> bool:
+    """Return True iff ``raw`` contains ONLY valid public X.509 CERTIFICATE PEM block(s) and zero secrets."""
+    return _extract_public_x509_pem_blocks(raw, allow_comments=True) is not None
+
+
+def _verify_all_ca_blocks_chain_to_os(blocks: list[str], label: str) -> None:
+    """Verify EVERY certificate block asserts CA:TRUE and chains cleanly to the OS trust store via stdin."""
+    # 1. Verify EVERY certificate individually asserts CA:TRUE (no multi-cert PEM smuggling!).
+    for idx, block in enumerate(blocks, start=1):
+        bc = subprocess.run(
+            ["openssl", "x509", "-noout", "-ext", "basicConstraints"],
+            input=block + "\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if bc.returncode != 0 or "CA:TRUE" not in bc.stdout:
+            raise WorkspaceError(
+                "INVALID_TLS_CA",
+                f"trusted TLS CA certificate #{idx} must assert CA:TRUE basicConstraints: {label}",
+            )
+
+    # 2. Iteratively verify every certificate chains to OS trust store (supporting ordered/unordered multi-intermediate chains).
+    verified_blocks: list[str] = []
+    remaining = list(enumerate(blocks, start=1))
+    last_err = ""
+    while remaining:
+        progressed = False
+        next_remaining: list[tuple[int, str]] = []
+        untrusted_path: Path | None = None
+        try:
+            if verified_blocks:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    prefix="at-ca-chain-",
+                    suffix=".pem",
+                    delete=False,
+                ) as tf:
+                    os.chmod(tf.name, 0o600)
+                    tf.write("\n".join(verified_blocks) + "\n")
+                    untrusted_path = Path(tf.name)
+            for idx, block in remaining:
+                cmd = ["openssl", "verify"]
+                if untrusted_path is not None:
+                    cmd.extend(["-untrusted", str(untrusted_path)])
+                ver = subprocess.run(
+                    cmd,
+                    input=block + "\n",
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if ver.returncode == 0 and ": OK" in ver.stdout:
+                    verified_blocks.append(block)
+                    progressed = True
+                else:
+                    last_err = f"cert #{idx}: {(ver.stderr or ver.stdout).strip()[:160]}"
+                    next_remaining.append((idx, block))
+        finally:
+            if untrusted_path is not None:
+                untrusted_path.unlink(missing_ok=True)
+        if not progressed:
+            raise WorkspaceError(
+                "INVALID_TLS_CA",
+                f"trusted TLS CA certificate failed system trust-store verification ({last_err}): {label}",
+            )
+        remaining = next_remaining
+
+
+def is_safe_owner_and_mode(st: os.stat_result, *, allow_root: bool = False) -> bool:
+    """Verify file is owned by current UID (or root if allowed) and not writable by other users.
+
+    Allows standard Linux User Private Group (`umask 0002`, e.g. `0775` created by `uv tool install`
+    on Ubuntu) ONLY when `st_uid == os.getuid()`, `st_gid == os.getgid()`, and the group has no
+    other members. World-writable (`0o002`) or shared-group-writable files are always refused.
+    """
+    uid = os.getuid()
+    allowed_uids = (0, uid) if allow_root else (uid,)
+    if st.st_uid not in allowed_uids:
+        return False
+    if st.st_mode & 0o002:
+        return False
+    if (st.st_mode & 0o020) == 0:
+        return True
+    if st.st_uid != uid or st.st_gid != os.getgid():
+        return False
+    try:
+        user_name = pwd.getpwuid(uid).pw_name
+        group_entry = grp.getgrgid(st.st_gid)
+    except KeyError:
+        return False
+    other_members = [m for m in group_entry.gr_mem if m != user_name]
+    return not other_members
+
+
+def validate_trusted_tls_ca_file(path: Path, *, include_pem: bool = False) -> dict[str, Any]:
+    """Verify a host-controlled public intermediate X.509 CA PEM chaining cleanly to OS trust store."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise WorkspaceError("INVALID_TLS_CA", f"trusted TLS CA path must be clean absolute: {path}")
+    _assert_no_symlink_components(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC)
+    except OSError as exc:
+        raise WorkspaceError("INVALID_TLS_CA", f"trusted TLS CA file unavailable: {path}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
+            raise WorkspaceError("INVALID_TLS_CA", f"trusted TLS CA must be a non-hardlinked regular file: {path}")
+        if not is_safe_owner_and_mode(fst, allow_root=True):
+            raise WorkspaceError("INVALID_TLS_CA", f"trusted TLS CA owner or permissions unsafe: {path}")
+        if fst.st_size <= 0 or fst.st_size > MAX_PEM_CERT_BYTES:
+            raise WorkspaceError("INVALID_TLS_CA", f"trusted TLS CA file size invalid: {path}")
+        buf = bytearray()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > MAX_PEM_CERT_BYTES:
+                raise WorkspaceError("INVALID_TLS_CA", f"trusted TLS CA grew beyond limit: {path}")
+    finally:
+        os.close(fd)
+
+    raw = bytes(buf)
+    blocks = _extract_public_x509_pem_blocks(raw, allow_comments=False)
+    if blocks is None:
+        raise WorkspaceError(
+            "SENSITIVE_CONTENT_BLOCKED",
+            f"trusted TLS CA file failed strict public X.509 certificate verification: {path}",
+        )
+    _verify_all_ca_blocks_chain_to_os(blocks, str(path))
+    info: dict[str, Any] = {
+        "path": str(path),
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "cert_count": len(blocks),
+    }
+    if include_pem:
+        info["pem_data"] = "\n".join(blocks) + "\n"
+    return info
+
+
+def _stream_copy_hash_and_scan(
+    src_fd: int,
+    dest_path: Path,
+    *,
+    max_file_bytes: int,
+    label: str,
+    is_pem: bool = False,
+    scan_content: bool = True,
+    seal_mode: int = 0o400,
+) -> tuple[int, str, str, str | None]:
+    """Stream-copy ``src_fd`` to sealed ``dest_path`` with bounded RAM, overlap secret scan, and X.509 PEM validation."""
+    if is_pem:
+        pem_limit = min(max_file_bytes, MAX_PEM_CERT_BYTES)
+        buf = bytearray()
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > pem_limit:
+                raise WorkspaceError(
+                    "SENSITIVE_CONTENT_BLOCKED",
+                    f"PEM file exceeds public certificate size limit ({pem_limit}): {label}",
+                )
+        raw = bytes(buf)
+        if not is_valid_public_x509_pem_bytes(raw):
+            raise WorkspaceError(
+                "SENSITIVE_CONTENT_BLOCKED",
+                f"PEM file is not a strictly public X.509 certificate (private keys/secrets refused): {label}",
+            )
+        dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_CLOEXEC | _O_NOFOLLOW
+        old_umask = os.umask(0o077)
+        try:
+            out_fd = os.open(dest_path, flags, seal_mode)
+        finally:
+            os.umask(old_umask)
+        try:
+            view = memoryview(raw)
+            pos = 0
+            while pos < len(raw):
+                pos += os.write(out_fd, view[pos:])
+            os.fsync(out_fd)
+            os.fchmod(out_fd, seal_mode)
+        except Exception:
+            os.close(out_fd)
+            dest_path.unlink(missing_ok=True)
+            raise
+        os.close(out_fd)
+        return (
+            len(raw),
+            hashlib.sha256(raw).hexdigest(),
+            hashlib.md5(raw, usedforsecurity=False).hexdigest(),
+            "public_x509_certificate",
+        )
+
+    dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_CLOEXEC | _O_NOFOLLOW
+    old_umask = os.umask(0o077)
+    try:
+        out_fd = os.open(dest_path, flags, 0o600)
+    finally:
+        os.umask(old_umask)
+    sha = hashlib.sha256()
+    md5 = hashlib.md5(usedforsecurity=False)
+    total = 0
+    overlap = b""
+    overlap_at_line_start = True
+    try:
+        while True:
+            chunk = os.read(src_fd, 262144)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_file_bytes:
+                raise WorkspaceError(
+                    "READONLY_INPUT_TOO_LARGE",
+                    f"file exceeds max_file_bytes ({max_file_bytes}): {label}",
+                )
+            if scan_content:
+                window = overlap + chunk
+                scan_buf = window if overlap_at_line_start else (b" " + window)
+                _scan_bytes_for_secrets(scan_buf, label)
+                if len(window) > 4096:
+                    overlap_at_line_start = window[-4097:-4096] == b"\n"
+                    overlap = window[-4096:]
+                else:
+                    overlap = window
+            sha.update(chunk)
+            md5.update(chunk)
+            view = memoryview(chunk)
+            pos = 0
+            while pos < len(chunk):
+                pos += os.write(out_fd, view[pos:])
+        os.fsync(out_fd)
+        os.fchmod(out_fd, seal_mode)
+    except Exception:
+        os.close(out_fd)
+        dest_path.unlink(missing_ok=True)
+        raise
+    os.close(out_fd)
+    return total, sha.hexdigest(), md5.hexdigest(), None
+
+
 def _normalize_domains(raw_domains: list[str], network_profile: str) -> list[str]:
     if network_profile == "offline":
         if raw_domains:
@@ -1507,11 +1815,15 @@ def _ingest_readonly_file(
     readonly_root: Path,
     state_root: Path,
     running_counts: list[int],
+    *,
+    max_file_bytes: int = MAX_READONLY_FILE_BYTES,
+    max_total_bytes: int = MAX_READONLY_TOTAL_BYTES,
 ) -> dict[str, Any]:
     host_path = Path(os.path.expanduser(raw_path))
     if not host_path.is_absolute():
         raise WorkspaceError("INVALID_READONLY_INPUT", f"--readonly-file must be absolute: {raw_path!r}")
-    if _is_forbidden_sensitive_host_path(host_path, state_root):
+    is_pem = host_path.name.lower().endswith(".pem")
+    if not is_pem and _is_forbidden_sensitive_host_path(host_path, state_root):
         raise WorkspaceError("SENSITIVE_MOUNT_REFUSED", f"refusing sensitive host file: {host_path}")
     # Open without following the final symlink component and verify parent path safety.
     try:
@@ -1524,47 +1836,51 @@ def _ingest_readonly_file(
         raise WorkspaceError("INVALID_READONLY_INPUT", f"--readonly-file must be a regular file: {raw_path!r}")
     if lst.st_nlink > 1:
         raise WorkspaceError("READONLY_HARDLINK_REFUSED", f"hardlinked file refused (st_nlink={lst.st_nlink}): {raw_path!r}")
-    if lst.st_size > MAX_READONLY_FILE_BYTES:
+    if lst.st_size > max_file_bytes:
         raise WorkspaceError("READONLY_INPUT_TOO_LARGE", f"readonly file exceeds limit: {raw_path!r}")
 
     resolved = host_path.resolve(strict=True)
-    if _is_forbidden_sensitive_host_path(resolved, state_root):
+    if is_pem:
+        # Still refuse .pem inside forbidden sensitive roots (~/.ssh, ~/.config/rclone, etc.).
+        if _is_forbidden_sensitive_host_path(resolved.parent, state_root):
+            raise WorkspaceError("SENSITIVE_MOUNT_REFUSED", f"refusing sensitive host file: {resolved}")
+    elif _is_forbidden_sensitive_host_path(resolved, state_root):
         raise WorkspaceError("SENSITIVE_MOUNT_REFUSED", f"refusing sensitive host file: {resolved}")
 
+    dest = readonly_root / alias
     fd = os.open(host_path, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC)
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
             raise WorkspaceError("READONLY_TOCTOU_REFUSED", f"file identity changed while ingesting: {raw_path!r}")
-        buf = bytearray()
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if len(buf) > MAX_READONLY_FILE_BYTES:
-                raise WorkspaceError("READONLY_INPUT_TOO_LARGE", f"readonly file grew beyond limit: {raw_path!r}")
+        file_bytes, file_sha, _file_md5, cert_class = _stream_copy_hash_and_scan(
+            fd,
+            dest,
+            max_file_bytes=max_file_bytes,
+            label=f"readonly-file:{alias}",
+            is_pem=is_pem,
+            seal_mode=0o400,
+        )
     finally:
         os.close(fd)
 
-    raw = bytes(buf)
     running_counts[0] += 1
-    running_counts[1] += len(raw)
-    if running_counts[0] > MAX_READONLY_FILES or running_counts[1] > MAX_READONLY_TOTAL_BYTES:
+    running_counts[1] += file_bytes
+    if running_counts[0] > MAX_READONLY_FILES or running_counts[1] > max_total_bytes:
+        dest.unlink(missing_ok=True)
         raise WorkspaceError("READONLY_INPUT_TOO_LARGE", "readonly inputs exceeded total file/byte limit")
-    _scan_bytes_for_secrets(raw, f"readonly-file:{alias}")
 
-    dest = readonly_root / alias
-    _write_sealed_file(dest, raw)
-    file_sha = hashlib.sha256(raw).hexdigest()
-    return {
+    out: dict[str, Any] = {
         "kind": "file",
         "alias": alias,
         "source_path": str(resolved),
         "sandbox_path": f"/work/readonly/{alias}",
-        "bytes": len(raw),
+        "bytes": file_bytes,
         "sha256": file_sha,
     }
+    if cert_class is not None:
+        out["classification"] = cert_class
+    return out
 
 
 def _ingest_readonly_git_export(
@@ -1573,6 +1889,9 @@ def _ingest_readonly_git_export(
     readonly_root: Path,
     state_root: Path,
     running_counts: list[int],
+    *,
+    max_file_bytes: int = MAX_READONLY_FILE_BYTES,
+    max_total_bytes: int = MAX_READONLY_TOTAL_BYTES,
 ) -> dict[str, Any]:
     if "@" not in raw_spec:
         raise WorkspaceError(
@@ -1657,17 +1976,17 @@ def _ingest_readonly_git_export(
                 raise WorkspaceError("READONLY_UNSAFE_ENTRY", f"non-regular archive member refused: {name}")
             if any(_is_sensitive_filename(part) for part in parts):
                 raise WorkspaceError("SENSITIVE_CONTENT_BLOCKED", f"sensitive filename refused in git export: {name}")
-            if member.size > MAX_READONLY_FILE_BYTES:
+            if member.size > max_file_bytes:
                 raise WorkspaceError("READONLY_INPUT_TOO_LARGE", f"git export file exceeds limit: {name}")
             extracted = tf.extractfile(member)
             if extracted is None:
                 raise WorkspaceError("GIT_EXPORT_FAILED", f"failed reading archive member: {name}")
-            raw = extracted.read(MAX_READONLY_FILE_BYTES + 1)
-            if len(raw) > MAX_READONLY_FILE_BYTES:
+            raw = extracted.read(max_file_bytes + 1)
+            if len(raw) > max_file_bytes:
                 raise WorkspaceError("READONLY_INPUT_TOO_LARGE", f"git export file exceeds limit: {name}")
             running_counts[0] += 1
             running_counts[1] += len(raw)
-            if running_counts[0] > MAX_READONLY_FILES or running_counts[1] > MAX_READONLY_TOTAL_BYTES:
+            if running_counts[0] > MAX_READONLY_FILES or running_counts[1] > max_total_bytes:
                 raise WorkspaceError("READONLY_INPUT_TOO_LARGE", "readonly inputs exceeded total file/byte limit")
             _scan_bytes_for_secrets(raw, f"readonly-git-export:{alias}/{name}")
             _write_sealed_file(dest_dir / Path(*parts), raw)
@@ -1697,6 +2016,9 @@ def _ingest_readonly_dir(
     readonly_root: Path,
     state_root: Path,
     running_counts: list[int],
+    *,
+    max_file_bytes: int = MAX_READONLY_FILE_BYTES,
+    max_total_bytes: int = MAX_READONLY_TOTAL_BYTES,
 ) -> dict[str, Any]:
     host_dir = Path(os.path.expanduser(raw_dir))
     if not host_dir.is_absolute():
@@ -1721,6 +2043,7 @@ def _ingest_readonly_dir(
 
     dest_dir = readonly_root / alias
     dest_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    public_certs: list[str] = []
 
     src_root_fd = os.open(host_dir, os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
     try:
@@ -1735,7 +2058,8 @@ def _ingest_readonly_dir(
                         "RAW_GIT_REPO_MOUNT_REFUSED",
                         f"nested .git entry refused ({rel_prefix / name}); use --readonly-git-export",
                     )
-                if _is_sensitive_filename(name):
+                is_pem = name.lower().endswith(".pem")
+                if not is_pem and _is_sensitive_filename(name):
                     raise WorkspaceError(
                         "SENSITIVE_CONTENT_BLOCKED",
                         f"sensitive filename refused in --readonly-dir: {rel_prefix / name}",
@@ -1759,30 +2083,29 @@ def _ingest_readonly_dir(
                 elif stat.S_ISREG(st.st_mode):
                     if st.st_nlink > 1:
                         raise WorkspaceError("READONLY_HARDLINK_REFUSED", f"hardlink refused: {rel_path}")
-                    if st.st_size > MAX_READONLY_FILE_BYTES:
+                    if st.st_size > max_file_bytes:
                         raise WorkspaceError("READONLY_INPUT_TOO_LARGE", f"file exceeds size limit: {rel_path}")
                     ffd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
                     try:
                         fst = os.fstat(ffd)
                         if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
                             raise WorkspaceError("READONLY_TOCTOU_REFUSED", f"file changed during ingest: {rel_path}")
-                        buf = bytearray()
-                        while True:
-                            chunk = os.read(ffd, 65536)
-                            if not chunk:
-                                break
-                            buf.extend(chunk)
-                            if len(buf) > MAX_READONLY_FILE_BYTES:
-                                raise WorkspaceError("READONLY_INPUT_TOO_LARGE", f"file grew beyond limit: {rel_path}")
+                        file_bytes, _sha, _md5, cert_class = _stream_copy_hash_and_scan(
+                            ffd,
+                            dest_dir / rel_path,
+                            max_file_bytes=max_file_bytes,
+                            label=f"readonly-dir:{alias}/{rel_path.as_posix()}",
+                            is_pem=is_pem,
+                            seal_mode=0o400,
+                        )
                     finally:
                         os.close(ffd)
-                    raw = bytes(buf)
                     running_counts[0] += 1
-                    running_counts[1] += len(raw)
-                    if running_counts[0] > MAX_READONLY_FILES or running_counts[1] > MAX_READONLY_TOTAL_BYTES:
+                    running_counts[1] += file_bytes
+                    if running_counts[0] > MAX_READONLY_FILES or running_counts[1] > max_total_bytes:
                         raise WorkspaceError("READONLY_INPUT_TOO_LARGE", "readonly inputs exceeded total file/byte limit")
-                    _scan_bytes_for_secrets(raw, f"readonly-dir:{alias}/{rel_path.as_posix()}")
-                    _write_sealed_file(dest_dir / rel_path, raw)
+                    if cert_class is not None:
+                        public_certs.append(rel_path.as_posix())
                 else:
                     raise WorkspaceError("READONLY_UNSAFE_ENTRY", f"unsupported file type refused: {rel_path}")
 
@@ -1791,7 +2114,7 @@ def _ingest_readonly_dir(
         os.close(src_root_fd)
 
     tree_sha, file_count, total_bytes = compute_tree_snapshot_sha256(dest_dir)
-    return {
+    out: dict[str, Any] = {
         "kind": "dir",
         "alias": alias,
         "source_path": str(resolved),
@@ -1800,6 +2123,9 @@ def _ingest_readonly_dir(
         "total_bytes": total_bytes,
         "tree_sha256": tree_sha,
     }
+    if public_certs:
+        out["public_x509_certificates"] = sorted(public_certs)
+    return out
 
 
 def _materialize_readonly_inputs(
@@ -1809,6 +2135,8 @@ def _materialize_readonly_inputs(
     readonly_git_exports: list[str],
     readonly_dirs: list[str],
     state_root: Path,
+    max_file_bytes: int = MAX_READONLY_FILE_BYTES,
+    max_total_bytes: int = MAX_READONLY_TOTAL_BYTES,
 ) -> tuple[list[dict[str, Any]], str]:
     old_umask = os.umask(0o077)
     try:
@@ -1824,21 +2152,51 @@ def _materialize_readonly_inputs(
         if alias in seen_aliases:
             raise WorkspaceError("INVALID_READONLY_INPUT", f"duplicate readonly alias: {alias!r}")
         seen_aliases.add(alias)
-        inputs.append(_ingest_readonly_file(alias, src, readonly_root, state_root, running_counts))
+        inputs.append(
+            _ingest_readonly_file(
+                alias,
+                src,
+                readonly_root,
+                state_root,
+                running_counts,
+                max_file_bytes=max_file_bytes,
+                max_total_bytes=max_total_bytes,
+            )
+        )
 
     for spec in readonly_git_exports:
         alias, src = _parse_alias_spec(spec, "--readonly-git-export")
         if alias in seen_aliases:
             raise WorkspaceError("INVALID_READONLY_INPUT", f"duplicate readonly alias: {alias!r}")
         seen_aliases.add(alias)
-        inputs.append(_ingest_readonly_git_export(alias, src, readonly_root, state_root, running_counts))
+        inputs.append(
+            _ingest_readonly_git_export(
+                alias,
+                src,
+                readonly_root,
+                state_root,
+                running_counts,
+                max_file_bytes=max_file_bytes,
+                max_total_bytes=max_total_bytes,
+            )
+        )
 
     for spec in readonly_dirs:
         alias, src = _parse_alias_spec(spec, "--readonly-dir")
         if alias in seen_aliases:
             raise WorkspaceError("INVALID_READONLY_INPUT", f"duplicate readonly alias: {alias!r}")
         seen_aliases.add(alias)
-        inputs.append(_ingest_readonly_dir(alias, src, readonly_root, state_root, running_counts))
+        inputs.append(
+            _ingest_readonly_dir(
+                alias,
+                src,
+                readonly_root,
+                state_root,
+                running_counts,
+                max_file_bytes=max_file_bytes,
+                max_total_bytes=max_total_bytes,
+            )
+        )
 
     inputs.sort(key=lambda item: item["alias"])
     _seal_readonly_tree(readonly_root)
@@ -2474,45 +2832,46 @@ def _stage_single_file(
             "DELIVER_FILE_TOO_LARGE",
             f"file exceeds max_file_bytes ({st.st_size} > {max_file_bytes}): {upload_rel}",
         )
-    if _is_sensitive_filename(name):
+    is_pem = name.lower().endswith(".pem")
+    if not is_pem and _is_sensitive_filename(name):
         raise WorkspaceError("SENSITIVE_CONTENT_BLOCKED", f"sensitive filename refused during delivery: {upload_rel}")
 
+    out_path = staging_root / upload_rel
     fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=parent_fd)
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
             raise WorkspaceError("DELIVER_TOCTOU_REFUSED", f"file identity changed while staging: {upload_rel}")
-        data = bytearray()
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            data.extend(chunk)
-            if len(data) > max_file_bytes:
-                raise WorkspaceError("DELIVER_FILE_TOO_LARGE", f"file grew beyond max_file_bytes: {upload_rel}")
+        try:
+            file_bytes, file_sha, file_md5, _cert_class = _stream_copy_hash_and_scan(
+                fd,
+                out_path,
+                max_file_bytes=max_file_bytes,
+                label=upload_rel.as_posix(),
+                is_pem=is_pem,
+                scan_content=scan_content,
+                seal_mode=0o600,
+            )
+        except WorkspaceError as exc:
+            if exc.code == "READONLY_INPUT_TOO_LARGE":
+                raise WorkspaceError("DELIVER_FILE_TOO_LARGE", exc.reason) from exc
+            raise
     finally:
         os.close(fd)
 
-    raw = bytes(data)
-    running_total[0] += len(raw)
+    running_total[0] += file_bytes
     if running_total[0] > max_total_bytes:
+        out_path.unlink(missing_ok=True)
         raise WorkspaceError(
             "DELIVER_TOTAL_TOO_LARGE",
             f"delivery total exceeds max_total_bytes ({running_total[0]} > {max_total_bytes})",
         )
-    if scan_content:
-        _scan_bytes_for_secrets(raw, upload_rel.as_posix())
-
-    out_path = staging_root / upload_rel
-    out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    out_path.write_bytes(raw)
-    os.chmod(out_path, 0o600)
     staged_files.append(
         {
             "relative_path": upload_rel.as_posix(),
-            "bytes": len(raw),
-            "sha256": hashlib.sha256(raw).hexdigest(),
-            "md5": hashlib.md5(raw, usedforsecurity=False).hexdigest(),
+            "bytes": file_bytes,
+            "sha256": file_sha,
+            "md5": file_md5,
         }
     )
 
@@ -2883,10 +3242,15 @@ def register_workspace(
     readonly_dirs: list[str] | None = None,
     network_profile: str = "offline",
     allow_domains: list[str] | None = None,
+    trusted_tls_ca_paths: list[str] | None = None,
+    readonly_max_file_bytes: int = MAX_READONLY_FILE_BYTES,
+    readonly_max_total_bytes: int = MAX_READONLY_TOTAL_BYTES,
+    egress_max_response_bytes: int = MAX_READONLY_FILE_BYTES,
     drive_grant_prefix: str | None = None,
     drive_folder_id: str | None = None,
     drive_max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     drive_max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+    drive_authority_ref: dict[str, Any] | None = None,
     memory_bytes: int = DEFAULT_MEMORY_BYTES,
 ) -> dict[str, Any]:
     if client_id in FORBIDDEN_CLIENTS or client_id not in ALLOWED_CLIENTS:
@@ -2898,6 +3262,19 @@ def register_workspace(
         raise WorkspaceError("INVALID_NETWORK_GRANT", f"unsupported network_profile: {network_profile!r}")
     if memory_bytes < 64 * 1024 * 1024:
         raise WorkspaceError("INVALID_MEMORY_GRANT", "memory_bytes must be at least 64 MiB")
+    if not (1024 <= readonly_max_file_bytes <= HARD_MAX_READONLY_FILE_BYTES):
+        raise WorkspaceError("INVALID_QUOTA", f"readonly_max_file_bytes out of bounds: {readonly_max_file_bytes}")
+    if not (readonly_max_file_bytes <= readonly_max_total_bytes <= HARD_MAX_READONLY_TOTAL_BYTES):
+        raise WorkspaceError("INVALID_QUOTA", f"readonly_max_total_bytes out of bounds: {readonly_max_total_bytes}")
+    if not (1024 <= egress_max_response_bytes <= HARD_MAX_EGRESS_RESPONSE_BYTES):
+        raise WorkspaceError("INVALID_QUOTA", f"egress_max_response_bytes out of bounds: {egress_max_response_bytes}")
+    if not (1024 <= drive_max_file_bytes <= HARD_MAX_DELIVERY_FILE_BYTES):
+        raise WorkspaceError("INVALID_QUOTA", f"drive_max_file_bytes out of bounds: {drive_max_file_bytes}")
+    if not (drive_max_file_bytes <= drive_max_total_bytes <= HARD_MAX_DELIVERY_TOTAL_BYTES):
+        raise WorkspaceError("INVALID_QUOTA", f"drive_max_total_bytes out of bounds: {drive_max_total_bytes}")
+    verified_tls_cas: list[dict[str, Any]] = []
+    for raw_ca in trusted_tls_ca_paths or []:
+        verified_tls_cas.append(validate_trusted_tls_ca_file(Path(os.path.expanduser(raw_ca))))
 
     wid = workspace_id or f"rws-{name}-{secrets.token_hex(4)}"
     ws_state_dir, manifest_path, audit_path, _lock_path = _workspace_paths(config.state_root, wid)
@@ -2979,6 +3356,8 @@ def register_workspace(
             readonly_git_exports=list(readonly_git_exports or []),
             readonly_dirs=list(readonly_dirs or []),
             state_root=config.state_root,
+            max_file_bytes=readonly_max_file_bytes,
+            max_total_bytes=readonly_max_total_bytes,
         )
         allowed_domains = _normalize_domains(list(allow_domains or []), network_profile)
         drive_grant = _build_drive_grant(
@@ -2988,6 +3367,8 @@ def register_workspace(
             max_file_bytes=drive_max_file_bytes,
             max_total_bytes=drive_max_total_bytes,
         )
+        if drive_grant is not None and drive_authority_ref is not None:
+            drive_grant["authority_ref"] = dict(drive_authority_ref)
 
         work_stat = work_dir.lstat()
         ro_stat = readonly_dir.lstat()
@@ -2999,6 +3380,14 @@ def register_workspace(
             "drive_delivery_grant": drive_grant,
             "memory_bytes": int(memory_bytes),
         }
+        if verified_tls_cas:
+            grant["trusted_tls_ca_files"] = verified_tls_cas
+        if readonly_max_file_bytes != MAX_READONLY_FILE_BYTES:
+            grant["readonly_max_file_bytes"] = int(readonly_max_file_bytes)
+        if readonly_max_total_bytes != MAX_READONLY_TOTAL_BYTES:
+            grant["readonly_max_total_bytes"] = int(readonly_max_total_bytes)
+        if egress_max_response_bytes != MAX_READONLY_FILE_BYTES:
+            grant["egress_max_response_bytes"] = int(egress_max_response_bytes)
         grant_sha = compute_grant_sha256(grant)
         now = _now_iso()
         record: dict[str, Any] = {
@@ -3208,12 +3597,24 @@ def execute_in_workspace(
     try:
         egress_sock: Path | None = None
         if grant["network_profile"] == "public-data":
+            trusted_ca_pems: list[str] = []
+            for ca_entry in grant.get("trusted_tls_ca_files") or []:
+                ca_p = Path(str(ca_entry["path"]))
+                live_ca = validate_trusted_tls_ca_file(ca_p, include_pem=True)
+                if live_ca["sha256"] != ca_entry.get("sha256"):
+                    raise WorkspaceError(
+                        "TLS_CA_TAMPERED",
+                        f"trusted TLS CA file digest changed since registration: {ca_p}",
+                    )
+                trusted_ca_pems.append(str(live_ca["pem_data"]))
             egress_tmp_dir = Path(tempfile.mkdtemp(prefix="rws-egress-"))
             os.chmod(egress_tmp_dir, 0o700)
             egress_sock = egress_tmp_dir / "research-egress.sock"
             egress_ctx = EphemeralEgressProxy(
                 egress_sock,
                 allowed_domains=tuple(grant["allowed_domains"]),
+                max_bytes=int(grant.get("egress_max_response_bytes", MAX_READONLY_FILE_BYTES)),
+                trusted_ca_pems=tuple(trusted_ca_pems),
                 audit_callback=lambda item: _append_audit_chained(
                     audit_path, key, {**item, "workspace_id": workspace_id, "run_id": run_id}
                 ),
@@ -3543,6 +3944,94 @@ def recover_workspace(config: StorageConfig, workspace_id: str) -> dict[str, Any
     }
 
 
+def _verify_drive_grant_authority_active(drive_grant: dict[str, Any], config: StorageConfig) -> None:
+    """Enforce revocation propagation from drive-grant/v1 and research-policy/v1 into direct workspace delivery."""
+    auth_ref = drive_grant.get("authority_ref")
+    if isinstance(auth_ref, dict):
+        kind = str(auth_ref.get("kind") or "")
+        if kind == "drive-grant/v1":
+            from agent_toolchain import artifact_delivery as _ad
+
+            gid = str(auth_ref.get("grant_id") or "")
+            gov_root_raw = auth_ref.get("governance_root")
+            gcfg = _ad.GovernanceConfig(
+                governance_root=Path(str(gov_root_raw)) if gov_root_raw else _ad.default_governance_root(),
+                storage=config,
+            )
+            try:
+                grec = _ad.load_and_verify_drive_grant(gcfg, gid, require_active=True)
+            except _ad.GovernanceError as exc:
+                raise WorkspaceError(exc.code, exc.reason) from exc
+            gbody = grec["grant"]
+            if (
+                gbody.get("remote") != drive_grant.get("remote")
+                or gbody.get("allowed_prefix") != drive_grant.get("allowed_prefix")
+                or gbody.get("target_folder_id") != drive_grant.get("target_folder_id")
+            ):
+                raise WorkspaceError(
+                    "GRANT_INTEGRITY_VIOLATION",
+                    f"workspace Drive grant disagrees with source drive-grant/v1 {gid!r}",
+                )
+            return
+        if kind == "research-policy/v1":
+            from agent_toolchain import research_jobs as _rj
+
+            pid = str(auth_ref.get("policy_id") or "")
+            psha = str(auth_ref.get("policy_sha256") or "")
+            jroot_raw = auth_ref.get("jobs_state_root")
+            jcfg = _rj.JobStorageConfig(
+                state_root=Path(str(jroot_raw)) if jroot_raw else _rj.default_jobs_state_root(),
+                ws_config=config,
+                skip_caller_boundary_check_for_test=True,
+            )
+            try:
+                pol, _k = _rj._load_and_verify_policy(jcfg, pid)
+            except _rj.JobError as exc:
+                raise WorkspaceError(exc.code, exc.reason) from exc
+            if pol.get("status") != "ACTIVE" or pol.get("policy_sha256") != psha:
+                raise WorkspaceError(
+                    "POLICY_CHANGED_OR_REVOKED",
+                    f"source research-policy/v1 {pid!r} was revoked or modified; workspace delivery refused",
+                )
+            dpg = pol.get("drive_parent_grant") or {}
+            if dpg.get("drive_grant_id"):
+                from agent_toolchain import artifact_delivery as _ad
+
+                dg_root = dpg.get("governance_root")
+                gcfg = _ad.GovernanceConfig(
+                    governance_root=Path(str(dg_root)) if dg_root else _ad.default_governance_root(),
+                    storage=config,
+                )
+                try:
+                    _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=True)
+                except _ad.GovernanceError as exc:
+                    raise WorkspaceError(exc.code, exc.reason) from exc
+            return
+
+    # Belt-and-suspenders: for direct legacy workspace grants without authority_ref, refuse if
+    # governance/v1/grants has matching grants for this exact (remote, target_folder_id) and ALL are REVOKED.
+    from agent_toolchain import artifact_delivery as _ad
+
+    default_gov = _ad.default_governance_root()
+    if (default_gov / "grants").is_dir() and (default_gov / ".authority.key").is_file():
+        gcfg = _ad.GovernanceConfig(governance_root=default_gov, storage=config)
+        try:
+            listed = _ad.list_drive_grants(gcfg)["grants"]
+        except _ad.GovernanceError:
+            listed = []
+        matching = [
+            g
+            for g in listed
+            if g.get("grant", {}).get("remote") == drive_grant.get("remote")
+            and g.get("grant", {}).get("target_folder_id") == drive_grant.get("target_folder_id")
+        ]
+        if matching and all(g.get("status") != "ACTIVE" for g in matching):
+            raise WorkspaceError(
+                "DRIVE_GRANT_REVOKED",
+                f"matching drive-grant/v1 authorization for target_folder_id={drive_grant.get('target_folder_id')!r} has been REVOKED",
+            )
+
+
 def deliver_from_workspace(
     config: StorageConfig,
     workspace_id: str,
@@ -3570,6 +4059,7 @@ def deliver_from_workspace(
         grant = record["grant"]
         try:
             norm_dest, remote, sub_rel, target_folder_id = _validate_delivery_destination(destination, grant)
+            _verify_drive_grant_authority_active(dict(grant["drive_delivery_grant"]), config)
         except WorkspaceError as exc:
             _append_audit_chained(
                 audit_path,
@@ -4250,6 +4740,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--readonly-dir", action="append", default=[])
     p_reg.add_argument("--network-profile", choices=NETWORK_PROFILES, default="offline")
     p_reg.add_argument("--allow-domain", action="append", default=[])
+    p_reg.add_argument("--trusted-tls-ca", action="append", default=[])
+    p_reg.add_argument("--readonly-max-file-bytes", type=int, default=MAX_READONLY_FILE_BYTES)
+    p_reg.add_argument("--readonly-max-total-bytes", type=int, default=MAX_READONLY_TOTAL_BYTES)
+    p_reg.add_argument("--egress-max-response-bytes", type=int, default=MAX_READONLY_FILE_BYTES)
     p_reg.add_argument("--drive-grant-prefix", default=None)
     p_reg.add_argument("--drive-folder-id", default=None)
     p_reg.add_argument("--drive-max-file-bytes", type=int, default=DEFAULT_MAX_FILE_BYTES)
@@ -4304,6 +4798,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sexec.add_argument("--rel-cwd", default=None)
     p_sexec.add_argument("--timeout", type=float, default=None)
 
+    from agent_toolchain.research_jobs import add_job_and_policy_subparsers
+
+    add_job_and_policy_subparsers(sub)
+
     return parser
 
 
@@ -4312,6 +4810,11 @@ def main(argv: list[str] | None = None, *, _config: StorageConfig | None = None)
     args = parser.parse_args(argv)
     config = _config if _config is not None else StorageConfig()
     try:
+        if args.subcommand in {"job", "policy"}:
+            from agent_toolchain.research_jobs import JobStorageConfig, dispatch_job_or_policy_cli
+
+            return dispatch_job_or_policy_cli(args, JobStorageConfig(ws_config=config))
+
         if args.subcommand == "guard-hook":
             from agent_toolchain.research_guard import (
                 GuardConfig,
@@ -4346,6 +4849,10 @@ def main(argv: list[str] | None = None, *, _config: StorageConfig | None = None)
                 readonly_dirs=args.readonly_dir,
                 network_profile=args.network_profile,
                 allow_domains=args.allow_domain,
+                trusted_tls_ca_paths=args.trusted_tls_ca,
+                readonly_max_file_bytes=args.readonly_max_file_bytes,
+                readonly_max_total_bytes=args.readonly_max_total_bytes,
+                egress_max_response_bytes=args.egress_max_response_bytes,
                 drive_grant_prefix=args.drive_grant_prefix,
                 drive_folder_id=args.drive_folder_id,
                 drive_max_file_bytes=args.drive_max_file_bytes,

@@ -1220,6 +1220,336 @@ class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):
             )
         self.assertEqual(ctx_launch_ho.exception.code, "TASK_HANDED_OFF")
 
+    def test_drive_grant_revocation_blocks_direct_workspace_deliver_after_admit(self) -> None:
+        # HIGH-19: revoking drive-grant/v1 blocks direct `research-workspace deliver` on admitted workspaces.
+        ad.register_drive_grant(
+            self.gov_cfg,
+            grant_id="grant-rev-direct",
+            prefix="gdrive:research-out",
+            folder_id="folder_id_valid_001",
+        )
+        admitted = ad.admit_task(
+            self.gov_cfg,
+            task_id="task-rev-ws-direct",
+            client_id="agy",
+            needs_compute=True,
+            needs_repo_read=True,
+            repo_path=self.repo,
+            delivery_required=True,
+            drive_grant_id="grant-rev-direct",
+            destination="gdrive:research-out/sub-rev",
+        )
+        wid = admitted["task"]["research_workspace_scope"]["workspace_id"]
+        ws_dir = Path(admitted["task"]["research_workspace_scope"]["work_dir"])
+        (ws_dir / "report.md").write_text("# Report\nReady for delivery.\n", encoding="utf-8")
+
+        ws_rec = rw.inspect_workspace(self.storage, wid)["workspace"]
+        auth_ref = ws_rec["grant"]["drive_delivery_grant"].get("authority_ref")
+        self.assertIsInstance(auth_ref, dict)
+        self.assertEqual(auth_ref["kind"], ad.DRIVE_GRANT_CONTRACT)
+        self.assertEqual(auth_ref["grant_id"], "grant-rev-direct")
+
+        # Revoke the parent drive-grant/v1 -> direct workspace delivery MUST fail closed!
+        ad.revoke_drive_grant(self.gov_cfg, "grant-rev-direct", reason="security revocation")
+        with self.assertRaises(rw.WorkspaceError) as ctx_rev:
+            rw.deliver_from_workspace(
+                self.storage,
+                wid,
+                source="report.md",
+                destination="gdrive:research-out/sub-rev",
+            )
+        self.assertEqual(ctx_rev.exception.code, "DRIVE_GRANT_REVOKED")
+
+        # HIGH-19 (one-off bypass prevention): omitting --drive-grant-id with --drive-grant-prefix + --drive-folder-id
+        # for a revoked (remote, target_folder_id) MUST also fail closed at adopt/submit AND at execute_delivery!
+        legacy_dir = self.root / "rev-oneoff"
+        legacy_dir.mkdir()
+        lf = legacy_dir / "oneoff.md"
+        lf_bytes = b"# One-off Bypass Attempt\n"
+        lf.write_bytes(lf_bytes)
+        with self.assertRaises(ad.GovernanceError) as ctx_oo:
+            ad.adopt_legacy_artifact(
+                self.gov_cfg,
+                source_file=lf,
+                expected_bytes=len(lf_bytes),
+                expected_sha256=hashlib.sha256(lf_bytes).hexdigest(),
+                origin_task_id="oo-task",
+                origin_session_id="oo-sess",
+                drive_grant_prefix="gdrive:research-out",
+                drive_folder_id="folder_id_valid_001",
+            )
+        self.assertEqual(ctx_oo.exception.code, "DRIVE_GRANT_REVOKED")
+
+        # Also test a one-off delivery created BEFORE a grant for the same folder_id was registered & revoked.
+        lf2 = legacy_dir / "oneoff_pre.md"
+        lf2_bytes = b"# Pre-existing One-off\n"
+        lf2.write_bytes(lf2_bytes)
+        adopted_pre = ad.adopt_legacy_artifact(
+            self.gov_cfg,
+            source_file=lf2,
+            expected_bytes=len(lf2_bytes),
+            expected_sha256=hashlib.sha256(lf2_bytes).hexdigest(),
+            origin_task_id="oo-task-2",
+            origin_session_id="oo-sess-2",
+            drive_grant_prefix="gdrive:team/u3-2a-r1",
+            drive_folder_id="folder_id_valid_002",
+            delivery_id="dlv-oneoff-pre-rev",
+        )
+        self.assertIsNone(adopted_pre["delivery"]["drive_grant_id"])
+        ad.register_drive_grant(
+            self.gov_cfg,
+            grant_id="grant-team-rev",
+            prefix="gdrive:team/u3-2a-r1",
+            folder_id="folder_id_valid_002",
+        )
+        ad.revoke_drive_grant(self.gov_cfg, "grant-team-rev", reason="revoked after submit")
+        with self.assertRaises(ad.GovernanceError) as ctx_ex_rev:
+            ad.execute_delivery(self.gov_cfg, delivery_id="dlv-oneoff-pre-rev")
+        self.assertEqual(ctx_ex_rev.exception.code, "DRIVE_GRANT_REVOKED")
+
+    def test_canonical_readonly_pinned_ref_subpath_enforcement_and_workspace_git_export_match(self) -> None:
+        # Create a 2-commit repo with `src/engine.py`, `docs/guide.md`, and `README.md`.
+        first_oid = _git(self.repo, "rev-parse", "HEAD")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "guide.md").write_text("# Guide\nRestricted sibling doc.\n", encoding="utf-8")
+        (self.repo / "src" / "engine.py").write_text("def score():\n    return 99\n", encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "-c", "commit.gpgsign=false", "commit", "-qm", "second commit")
+        head_oid = _git(self.repo, "rev-parse", "HEAD")
+        self.assertNotEqual(first_oid, head_oid)
+
+        # HIGH-20: canonical-readonly refuses non-HEAD --repo-ref and records inspection_mode.
+        ev_head = ad.evaluate_readiness(
+            self.gov_cfg,
+            client_id="agy",
+            mode="canonical-readonly",
+            repo_path=self.repo,
+            repo_ref="HEAD",
+            repo_subpath="src",
+        )
+        self.assertEqual(ev_head["research_execution_readiness"], "READY")
+        self.assertEqual(ev_head["repository_scope"]["inspection_mode"], "live_working_tree")
+        self.assertEqual(ev_head["repository_scope"]["commit_oid"], head_oid)
+
+        ev_pinned = ad.evaluate_readiness(
+            self.gov_cfg,
+            client_id="agy",
+            mode="canonical-readonly",
+            repo_path=self.repo,
+            repo_ref=first_oid,
+        )
+        self.assertEqual(ev_pinned["research_execution_readiness"], "BLOCKED")
+        self.assertEqual(
+            ev_pinned["research_blockers"][0]["code"],
+            "CANONICAL_PINNED_REF_REQUIRES_RESEARCH_WORKSPACE",
+        )
+        with self.assertRaises(ad.GovernanceError) as ctx_pin:
+            ad.admit_task(
+                self.gov_cfg,
+                task_id="task-crs-pinned-ref",
+                client_id="agy",
+                mode="canonical-readonly",
+                repo_path=self.repo,
+                repo_ref=first_oid,
+            )
+        self.assertEqual(ctx_pin.exception.code, "CANONICAL_PINNED_REF_REQUIRES_RESEARCH_WORKSPACE")
+
+        # Research-workspace mode uses pinned_git_export and accepts historical refs.
+        ev_rw = ad.evaluate_readiness(
+            self.gov_cfg,
+            client_id="agy",
+            mode="research-workspace",
+            repo_path=self.repo,
+            repo_ref=first_oid,
+            repo_subpath="src",
+        )
+        self.assertEqual(ev_rw["research_execution_readiness"], "READY")
+        self.assertEqual(ev_rw["repository_scope"]["inspection_mode"], "pinned_git_export")
+        self.assertEqual(ev_rw["repository_scope"]["commit_oid"], first_oid)
+
+        # HIGH-20: canonical-readonly enforces repo_subpath across read_file, rg, git show, git diff, git cat-file.
+        ad_sub = ad.admit_task(
+            self.gov_cfg,
+            task_id="task-crs-subpath",
+            client_id="agy",
+            mode="canonical-readonly",
+            repo_path=self.repo,
+            repo_subpath="src",
+        )
+        self.assertEqual(ad_sub["task"]["repository_scope"]["subpath"], "src")
+        self.assertEqual(ad_sub["task"]["repository_scope"]["inspection_mode"], "live_working_tree")
+
+        probe_sub = self.root / "crs_subpath_probe.json"
+        repo_s = str(self.repo.resolve())
+        src_s = str((self.repo / "src").resolve())
+        readme_blob_oid = _git(self.repo, "rev-parse", "HEAD:README.md")
+        root_tree_oid = _git(self.repo, "rev-parse", "HEAD^{tree}")
+        docs_tree_oid = _git(self.repo, "rev-parse", "HEAD:docs")
+        stub_sub = self._create_stub_agy(
+            "stub-agy-crs-subpath",
+            body=(
+                "import json, os, pathlib, sys\n"
+                f"sys.path.insert(0, {str(SRC)!r})\n"
+                "from agent_toolchain import research_guard as guard, research_workspace as rw\n"
+                f"storage = rw.StorageConfig(state_root=pathlib.Path({str(self.state_root)!r}), data_root=pathlib.Path({str(self.data_root)!r}))\n"
+                f"gcfg = guard.GuardConfig(storage=storage, agy_hooks_path=pathlib.Path({str(self.valid_hooks_path)!r}))\n"
+                f"repo_s = {repo_s!r}\n"
+                f"src_s = {src_s!r}\n"
+                f"readme_blob = {readme_blob_oid!r}\n"
+                f"root_tree = {root_tree_oid!r}\n"
+                f"docs_tree = {docs_tree_oid!r}\n"
+                "def call_read(p):\n"
+                "    return guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': src_s, 'toolCall': {'name': 'read_file', 'args': {'Path': p}}}, config=gcfg)\n"
+                "def call_cmd(cmd, cwd=src_s):\n"
+                "    return guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': cwd, 'toolCall': {'name': 'run_command', 'args': {'CommandLine': cmd}}}, config=gcfg)\n"
+                "res = {\n"
+                "    'launch_cwd': os.getcwd(),\n"
+                "    'read_in_sub': call_read(str(pathlib.Path(src_s) / 'engine.py')),\n"
+                "    'read_root_readme': call_read(str(pathlib.Path(repo_s) / 'README.md')),\n"
+                "    'read_sibling_docs': call_read(str(pathlib.Path(repo_s) / 'docs' / 'guide.md')),\n"
+                "    'rg_in_sub': call_cmd('rg score engine.py'),\n"
+                "    'rg_out_readme': call_cmd(f'rg Sample {repo_s}/README.md'),\n"
+                "    'rg_out_docs': call_cmd(f'rg Guide {repo_s}/docs'),\n"
+                "    'git_show_in_sub': call_cmd('git show HEAD:src/engine.py'),\n"
+                "    'git_show_head': call_cmd('git show HEAD'),\n"
+                "    'git_show_mixed_rev': call_cmd('git show HEAD:src/engine.py HEAD'),\n"
+                "    'git_show_mixed_dd': call_cmd('git show HEAD:src/engine.py -- src/engine.py'),\n"
+                "    'git_show_blob_oid': call_cmd(f'git show {readme_blob}'),\n"
+                "    'git_show_tree_oid': call_cmd(f'git show {root_tree}'),\n"
+                "    'git_show_out_readme': call_cmd('git show HEAD:README.md'),\n"
+                "    'git_show_root_tree': call_cmd('git show HEAD:'),\n"
+                "    'git_diff_in_sub': call_cmd('git diff -- src/engine.py'),\n"
+                "    'git_diff_out_dd': call_cmd('git diff -- README.md'),\n"
+                "    'git_diff_out_pos': call_cmd('git diff README.md'),\n"
+                "    'git_diff_bare': call_cmd('git diff'),\n"
+                "    'git_cat_file_sub': call_cmd('git cat-file -p HEAD:src/engine.py'),\n"
+                "    'git_cat_file_out': call_cmd('git cat-file -p HEAD:README.md'),\n"
+                "    'git_ls_tree_full': call_cmd(f'git -C {src_s} ls-tree --full-tree -r HEAD'),\n"
+                "    'git_ls_tree_full_root': call_cmd('git ls-tree --full-tree -r HEAD'),\n"
+                "    'git_ls_tree_docs_oid': call_cmd(f'git ls-tree -r {docs_tree}'),\n"
+                "    'git_c_docs': call_cmd(f'git -C {repo_s}/docs status'),\n"
+                "    'git_c_nonexistent_out': call_cmd(f'git -C {repo_s}/no_such_dir status'),\n"
+                "}\n"
+                f"pathlib.Path({str(probe_sub)!r}).write_text(json.dumps(res))\n"
+            ),
+        )
+        dummy_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dummy_s.bind(("127.0.0.1", 0))
+        unused_p = int(dummy_s.getsockname()[1])
+        dummy_s.close()
+        sub_scfg = session_cli.SessionLaunchConfig(
+            storage=self.storage,
+            agy_bin=stub_sub,
+            agy_hooks_path=self.valid_hooks_path,
+            expected_rw_bin=self.stub_rw_bin,
+            expected_exe_realpath=os.path.realpath(sys.executable),
+            upstream_model_proxy=("127.0.0.1", unused_p),
+        )
+        rc_sub, _ = session_cli.launch_admitted_task(
+            task_id="task-crs-subpath",
+            session_config=sub_scfg,
+            gov_config=self.gov_cfg,
+        )
+        self.assertEqual(rc_sub, 0)
+        obs = json.loads(probe_sub.read_text(encoding="utf-8"))
+        self.assertEqual(obs["launch_cwd"], src_s)
+
+        for allow_key in ("read_in_sub", "rg_in_sub", "git_show_in_sub", "git_show_head", "git_diff_in_sub", "git_diff_bare"):
+            self.assertEqual(obs[allow_key]["decision"], "allow", f"{allow_key}: {obs[allow_key]}")
+        self.assertIn("-- src", obs["git_diff_bare"]["overwrite"]["CommandLine"])
+
+        # Live execution verification of rewritten git show/ls-tree commands against real git:
+        # 1) `git show HEAD` MUST show ONLY `src/engine.py` (never `docs/guide.md`).
+        p_show_head = subprocess.run(
+            obs["git_show_head"]["overwrite"]["CommandLine"],
+            shell=True,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_show_head.returncode, 0, p_show_head.stderr)
+        self.assertIn("engine.py", p_show_head.stdout)
+        self.assertNotIn("guide.md", p_show_head.stdout)
+        self.assertNotIn("Restricted sibling doc", p_show_head.stdout)
+
+        # 2) `git show <blob-oid>`, `git show <tree-oid>`, and `git ls-tree -r <docs-tree-oid>` are rewritten with
+        #    `^{commit}`, so git hard-fails (rc=128) and leaks ZERO outside blob/tree content!
+        for pinned_key in ("git_show_blob_oid", "git_show_tree_oid", "git_ls_tree_docs_oid"):
+            dec_p = obs[pinned_key]
+            if dec_p["decision"] == "allow":
+                rewritten_cmd = dec_p["overwrite"]["CommandLine"]
+                self.assertIn("^{commit}", rewritten_cmd)
+                p_live = subprocess.run(rewritten_cmd, shell=True, capture_output=True, text=True, check=False)
+                self.assertNotEqual(p_live.returncode, 0, f"{pinned_key} unexpectedly succeeded: {p_live.stdout}")
+                self.assertNotIn("Sample Repo", p_live.stdout)
+                self.assertNotIn("Restricted sibling doc", p_live.stdout)
+
+        for deny_key in (
+            "read_root_readme",
+            "read_sibling_docs",
+            "rg_out_readme",
+            "rg_out_docs",
+            "git_show_mixed_rev",
+            "git_show_mixed_dd",
+            "git_show_out_readme",
+            "git_show_root_tree",
+            "git_diff_out_dd",
+            "git_diff_out_pos",
+            "git_cat_file_sub",
+            "git_cat_file_out",
+            "git_ls_tree_full",
+            "git_ls_tree_full_root",
+            "git_c_docs",
+            "git_c_nonexistent_out",
+        ):
+            self.assertEqual(obs[deny_key]["decision"], "deny", f"{deny_key}: {obs[deny_key]}")
+            self.assertNotIn("SESSION_AUTH_INVALID", obs[deny_key].get("reason", ""))
+        self.assertIn("outside authorized repo_subpath", obs["git_c_nonexistent_out"].get("reason", ""))
+
+        # MEDIUM-21: attaching to existing workspace_id with mismatched git-export fails WORKSPACE_GRANT_MISMATCH.
+        ad_rw1 = ad.admit_task(
+            self.gov_cfg,
+            task_id="task-rw-export-src",
+            client_id="agy",
+            mode="research-workspace",
+            repo_path=self.repo,
+            repo_ref=head_oid,
+            repo_subpath="src",
+        )
+        wid_src = ad_rw1["task"]["research_workspace_scope"]["workspace_id"]
+
+        # Exact match succeeds!
+        ad_rw_ok = ad.admit_task(
+            self.gov_cfg,
+            task_id="task-rw-export-match",
+            client_id="agy",
+            mode="research-workspace",
+            workspace_id=wid_src,
+            repo_path=self.repo,
+            repo_ref=head_oid,
+            repo_subpath="src",
+        )
+        self.assertTrue(ad_rw_ok["ok"])
+
+        # Mismatched subpath, mismatched commit ref, or wider whole-repo scope MUST fail WORKSPACE_GRANT_MISMATCH!
+        for tid_bad, bad_ref, bad_sub in (
+            ("task-rw-bad-sub", head_oid, "docs"),
+            ("task-rw-bad-ref", first_oid, "src"),
+            ("task-rw-bad-whole", head_oid, ""),
+        ):
+            with self.subTest(tid=tid_bad), self.assertRaises(ad.GovernanceError) as ctx_mm:
+                ad.admit_task(
+                    self.gov_cfg,
+                    task_id=tid_bad,
+                    client_id="agy",
+                    mode="research-workspace",
+                    workspace_id=wid_src,
+                    repo_path=self.repo,
+                    repo_ref=bad_ref,
+                    repo_subpath=bad_sub,
+                )
+            self.assertEqual(ctx_mm.exception.code, "WORKSPACE_GRANT_MISMATCH")
+
 
 if __name__ == "__main__":
     unittest.main()

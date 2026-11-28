@@ -39,12 +39,10 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
-import grp
 import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
 import re
 import shlex
 import shutil
@@ -65,6 +63,7 @@ from agent_toolchain.research_workspace import (
     _workspace_paths,
     find_matching_ancestor_session,
     is_process_identity_alive,
+    is_safe_owner_and_mode,
     load_and_verify_workspace,
     verify_workspace_no_customization_dirs,
 )
@@ -188,32 +187,6 @@ def guard_protocol_info(executable_path: Path | None = None) -> dict[str, Any]:
         "tool_version": TOOL_VERSION,
         "executable_realpath": str(exe.resolve(strict=False)),
     }
-
-
-def is_safe_owner_and_mode(st: os.stat_result, *, allow_root: bool = False) -> bool:
-    """Verify file is owned by current UID (or root if allowed) and not writable by other users.
-
-    Allows standard Linux User Private Group (`umask 0002`, e.g. `0775` created by `uv tool install`
-    on Ubuntu) ONLY when `st_uid == os.getuid()`, `st_gid == os.getgid()`, and the group has no
-    other members. World-writable (`0o002`) or shared-group-writable files are always refused.
-    """
-    uid = os.getuid()
-    allowed_uids = (0, uid) if allow_root else (uid,)
-    if st.st_uid not in allowed_uids:
-        return False
-    if st.st_mode & 0o002:
-        return False
-    if (st.st_mode & 0o020) == 0:
-        return True
-    if st.st_uid != uid or st.st_gid != os.getgid():
-        return False
-    try:
-        user_name = pwd.getpwuid(uid).pw_name
-        group_entry = grp.getgrgid(st.st_gid)
-    except KeyError:
-        return False
-    other_members = [m for m in group_entry.gr_mem if m != user_name]
-    return not other_members
 
 
 def compute_agy_hook_fingerprint(hooks_path: Path, hook_exe_realpath: Path) -> str:
@@ -821,6 +794,194 @@ def _validate_outbox_safe_for_canonical(outbox_path: Path, canonical_root: Path,
     return resolved_outbox
 
 
+_CANONICAL_RESEARCH_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CANONICAL_RESEARCH_JOB_IDEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_CANONICAL_RESEARCH_JOB_B64_RE = re.compile(r"^[A-Za-z0-9+/=]{4,65536}$")
+_CANONICAL_RESEARCH_JOB_STATE_RE = re.compile(r"^[A-Z0-9_]{1,40}$")
+_CANONICAL_RESEARCH_JOB_POSINT_RE = re.compile(r"^[1-9][0-9]{0,3}$")
+_CANONICAL_RESEARCH_JOB_REASON_RE = re.compile(r"^[A-Za-z0-9._:/ -]{1,120}$")
+_CANONICAL_RESEARCH_JOB_ACTIONS: dict[str, dict[str, Any]] = {
+    "submit": {
+        "value_flags": {
+            "--request-file": "request_file",
+            "--request-b64": "b64",
+            "--policy-id": "id",
+            "--task-id": "id",
+            "--idempotency-key": "idem",
+            "--max-segments": "posint",
+        },
+        "bool_flags": frozenset({"--run", "--json", "--wait", "--no-deliver"}),
+        "required_flags": frozenset(),
+        "xor_flags": ("--request-file", "--request-b64"),
+    },
+    "status": {
+        "value_flags": {"--job-id": "id"},
+        "bool_flags": frozenset({"--json", "--verbose"}),
+        "required_flags": frozenset({"--job-id"}),
+        "xor_flags": None,
+    },
+    "run": {
+        "value_flags": {"--job-id": "id", "--max-segments": "posint"},
+        "bool_flags": frozenset({"--json", "--wait", "--no-deliver"}),
+        "required_flags": frozenset({"--job-id"}),
+        "xor_flags": None,
+    },
+    "recover": {
+        "value_flags": {"--job-id": "id", "--max-segments": "posint"},
+        "bool_flags": frozenset({"--json", "--resume", "--deliver"}),
+        "required_flags": frozenset({"--job-id"}),
+        "xor_flags": None,
+    },
+    "cancel": {
+        "value_flags": {"--job-id": "id", "--reason": "reason"},
+        "bool_flags": frozenset({"--json"}),
+        "required_flags": frozenset({"--job-id"}),
+        "xor_flags": None,
+    },
+    "result": {
+        "value_flags": {"--job-id": "id"},
+        "bool_flags": frozenset({"--json"}),
+        "required_flags": frozenset({"--job-id"}),
+        "xor_flags": None,
+    },
+    "list": {
+        "value_flags": {
+            "--task-id": "id",
+            "--policy-id": "id",
+            "--state": "state",
+            "--limit": "posint",
+        },
+        "bool_flags": frozenset({"--json"}),
+        "required_flags": frozenset(),
+        "xor_flags": None,
+    },
+}
+
+
+def _validate_canonical_research_job(
+    args: list[str],
+    *,
+    base_dir: Path,
+    allowed_roots: tuple[Path, ...],
+    forbidden_roots: tuple[Path, ...],
+) -> tuple[bool, str, str | None]:
+    if len(args) < 2 or args[0] != "job":
+        return False, "only `research-workspace job <action>` is permitted in Canonical Read-only mode", None
+    action = args[1]
+    spec = _CANONICAL_RESEARCH_JOB_ACTIONS.get(action)
+    if spec is None:
+        return False, f"disallowed research-workspace job action {action!r}", None
+    home = Path.home().resolve(strict=False)
+    allowed_link_dirs = ((home / "bin").resolve(strict=False), (home / ".local" / "bin").resolve(strict=False))
+    allowed_target_dirs = (
+        *allowed_link_dirs,
+        (home / ".local" / "share" / "uv" / "tools").resolve(strict=False),
+    )
+    cand: Path | None = None
+    for fixed in (home / "bin" / "research-workspace", home / ".local" / "bin" / "research-workspace"):
+        if fixed.exists() or fixed.is_symlink():
+            cand = fixed
+            break
+    if cand is None:
+        located = shutil.which("research-workspace")
+        if not located:
+            return False, "research-workspace binary not found in trusted user bin directories", None
+        cand = Path(located)
+    try:
+        lex_parent = cand.parent.resolve(strict=True)
+        resolved_exe = cand.resolve(strict=True)
+        est = resolved_exe.stat()
+    except OSError:
+        return False, "research-workspace binary unavailable", None
+    if not any(lex_parent == d or lex_parent.is_relative_to(d) for d in allowed_link_dirs):
+        return False, "research-workspace executable is outside trusted user bin directories", None
+    if not any(resolved_exe == d or resolved_exe.is_relative_to(d) for d in allowed_target_dirs):
+        return False, "research-workspace target resolves outside trusted directories", None
+    if not stat.S_ISREG(est.st_mode) or not os.access(resolved_exe, os.X_OK) or not is_safe_owner_and_mode(est, allow_root=True):
+        return False, "research-workspace binary permissions or ownership unsafe", None
+
+    value_flags: dict[str, str] = spec["value_flags"]
+    bool_flags: frozenset[str] = spec["bool_flags"]
+    seen: set[str] = set()
+    clean_args: list[str] = ["job", action]
+    i = 2
+    while i < len(args):
+        tok = args[i]
+        if tok == "--" or not tok.startswith("--"):
+            return False, f"positional or passthrough argument {tok!r} forbidden in research-workspace job", None
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            step = 1
+        elif tok in bool_flags:
+            if tok in seen:
+                return False, f"duplicate flag {tok!r}", None
+            seen.add(tok)
+            clean_args.append(tok)
+            i += 1
+            continue
+        elif tok in value_flags:
+            if i + 1 >= len(args):
+                return False, f"missing value for {tok!r}", None
+            flag, val = tok, args[i + 1]
+            step = 2
+        else:
+            return False, f"disallowed research-workspace job flag {tok!r}", None
+
+        if flag not in value_flags or flag in seen:
+            return False, f"disallowed or duplicate flag {flag!r}", None
+        kind = value_flags[flag]
+        if kind == "request_file":
+            rp = _normalize_target_lexical(val, base_dir)
+            if rp.suffix != ".json":
+                return False, f"unsafe --request-file {val!r}", None
+            try:
+                _assert_no_symlink_components(rp)
+                rres = _validate_canonical_read_path(
+                    str(rp),
+                    base_dir=base_dir,
+                    allowed_roots=allowed_roots,
+                    forbidden_roots=(
+                        *forbidden_roots,
+                        home / ".local" / "state" / "agent-toolchain",
+                    ),
+                    require_regular_file=True,
+                )
+            except (ValueError, WorkspaceError) as exc:
+                reason = exc.reason if isinstance(exc, WorkspaceError) else str(exc)
+                return False, f"disallowed --request-file refused: {reason}", None
+            if rres.suffix != ".json":
+                return False, f"unsafe --request-file {val!r}", None
+            val = str(rres)
+        elif kind == "b64":
+            if not _CANONICAL_RESEARCH_JOB_B64_RE.fullmatch(val):
+                return False, "invalid --request-b64 value", None
+        elif kind == "id":
+            if not _CANONICAL_RESEARCH_JOB_ID_RE.fullmatch(val):
+                return False, f"invalid identifier for {flag!r}", None
+        elif kind == "idem":
+            if not _CANONICAL_RESEARCH_JOB_IDEM_RE.fullmatch(val):
+                return False, f"invalid idempotency key for {flag!r}", None
+        elif kind == "state":
+            if not _CANONICAL_RESEARCH_JOB_STATE_RE.fullmatch(val):
+                return False, f"invalid state filter {val!r}", None
+        elif kind == "posint":
+            if not _CANONICAL_RESEARCH_JOB_POSINT_RE.fullmatch(val):
+                return False, f"invalid positive integer for {flag!r}", None
+        elif kind == "reason":
+            if not _CANONICAL_RESEARCH_JOB_REASON_RE.fullmatch(val):
+                return False, "invalid --reason text", None
+        seen.add(flag)
+        clean_args.extend([flag, val])
+        i += step
+
+    if not spec["required_flags"].issubset(seen):
+        return False, f"missing required flags for research-workspace job {action}", None
+    xor_flags = spec["xor_flags"]
+    if xor_flags is not None and sum(1 for f in xor_flags if f in seen) != 1:
+        return False, "submit requires exactly one of --request-file or --request-b64", None
+    return True, "", shlex.join([str(resolved_exe), *clean_args])
+
+
 def _validate_and_rewrite_canonical_command(
     cmd: str,
     *,
@@ -828,11 +989,14 @@ def _validate_and_rewrite_canonical_command(
     base_dir: Path,
     allowed_roots: tuple[Path, ...],
     forbidden_roots: tuple[Path, ...],
+    repo_subpath: str = "",
+    effective_read_root: Path | None = None,
 ) -> tuple[bool, str, str | None]:
     """Strictly validate one Canonical Read-only command using allowlist-only flag parsing.
 
     Returns ``(ok, error_reason, canonical_rewritten_command)``.
     """
+    eff_repo_root = effective_read_root if effective_read_root is not None else canonical_root
     if not cmd or not cmd.strip() or _CANONICAL_FORBIDDEN_SHELL_CHARS.search(cmd):
         return (
             False,
@@ -852,6 +1016,14 @@ def _validate_and_rewrite_canonical_command(
     args = tokens[1:]
 
     try:
+        if raw_prog == "research-workspace":
+            return _validate_canonical_research_job(
+                args,
+                base_dir=base_dir,
+                allowed_roots=allowed_roots,
+                forbidden_roots=forbidden_roots,
+            )
+
         if raw_prog in {"pwd", "true", "false"}:
             if args:
                 return False, f"{raw_prog!r} accepts no arguments in Canonical Read-only mode", None
@@ -1069,12 +1241,22 @@ def _validate_and_rewrite_canonical_command(
                 if a == "-C":
                     if i + 1 >= len(args):
                         return False, "missing git -C argument", None
+                    cand_c = _normalize_target_lexical(args[i + 1], base_dir)
+                    if repo_subpath and cand_c != canonical_root and not (
+                        cand_c == eff_repo_root or cand_c.is_relative_to(eff_repo_root)
+                    ):
+                        return False, f"git -C target outside authorized repo_subpath {repo_subpath!r} refused", None
+                    allowed_git_c_roots = (canonical_root,) if not repo_subpath else (canonical_root, eff_repo_root)
                     git_dir_target = _validate_canonical_read_path(
-                        args[i + 1],
+                        str(cand_c),
                         base_dir=base_dir,
-                        allowed_roots=(canonical_root,),
+                        allowed_roots=allowed_git_c_roots,
                         forbidden_roots=forbidden_roots,
                     )
+                    if repo_subpath and git_dir_target != canonical_root and not (
+                        git_dir_target == eff_repo_root or git_dir_target.is_relative_to(eff_repo_root)
+                    ):
+                        return False, f"git -C target outside authorized repo_subpath {repo_subpath!r} refused", None
                     if not git_dir_target.is_dir():
                         return False, "git -C target must be a directory inside canonical_root", None
                     i += 2
@@ -1089,11 +1271,33 @@ def _validate_and_rewrite_canonical_command(
                 break
             if subcmd not in _CANONICAL_GIT_READONLY_SUBCMDS:
                 return False, f"git subcommand {subcmd!r} is forbidden in Canonical Read-only mode", None
+            if repo_subpath and subcmd == "cat-file":
+                return False, "git cat-file is forbidden when canonical-readonly is confined to repo_subpath", None
 
             allowed_bool, allowed_val = _GIT_ALLOWED_SUBCMD_FLAGS[subcmd]
             clean_sub_args: list[str] = []
             j = 0
             after_dd = False
+            pos_before_dd: list[str] = []
+            pos_before_dd_indices: list[int] = []
+            pathspecs_after_dd: list[str] = []
+            has_rev_colon_path = False
+
+            def _in_authorized_subpath(rel_candidate: str, anchor: Path) -> bool:
+                if not repo_subpath:
+                    return True
+                norm_c = Path(os.path.normpath(str(anchor / rel_candidate)))
+                return norm_c == eff_repo_root or norm_c.is_relative_to(eff_repo_root)
+
+            def _pin_commit_ref(ref_spec: str) -> str:
+                for sep in ("...", ".."):
+                    if sep in ref_spec:
+                        left, right = ref_spec.split(sep, 1)
+                        left_p = f"{left}^{{commit}}" if left else ""
+                        right_p = f"{right}^{{commit}}" if right else ""
+                        return f"{left_p}{sep}{right_p}"
+                return f"{ref_spec}^{{commit}}"
+
             while j < len(sub_args):
                 sa = sub_args[j]
                 if not after_dd and sa == "--":
@@ -1111,6 +1315,8 @@ def _validate_and_rewrite_canonical_command(
                         j += 1
                         continue
                     if sa in allowed_bool:
+                        if repo_subpath and subcmd == "ls-tree" and sa == "--full-tree":
+                            return False, f"git ls-tree --full-tree is forbidden under repo_subpath {repo_subpath!r}", None
                         clean_sub_args.append(sa)
                         j += 1
                         continue
@@ -1128,24 +1334,82 @@ def _validate_and_rewrite_canonical_command(
                 if sa.startswith(("/", "~")) or ".." in sa.split("/"):
                     return False, f"git {subcmd} argument outside canonical_root refused: {sa!r}", None
                 if ":" in sa:
+                    has_rev_colon_path = True
                     _rev_part, path_part = sa.split(":", 1)
                     if path_part.startswith(("/", "~")) or ".." in path_part.split("/"):
                         return False, f"git {subcmd} ref:path traversal refused: {sa!r}", None
                     if path_part and is_protected_or_sensitive_path(canonical_root / path_part, extra_forbidden_roots=forbidden_roots):
                         return False, f"git {subcmd} protected/sensitive path refused: {sa!r}", None
+                    if repo_subpath and (not path_part or not _in_authorized_subpath(path_part, canonical_root)):
+                        return False, f"git {subcmd} ref:path {sa!r} is outside authorized repo_subpath {repo_subpath!r}", None
                 else:
                     if is_protected_or_sensitive_path(git_dir_target / sa, extra_forbidden_roots=forbidden_roots):
                         return False, f"git {subcmd} protected/sensitive path refused: {sa!r}", None
+                    if after_dd and repo_subpath and not _in_authorized_subpath(sa, git_dir_target):
+                        return False, f"git {subcmd} pathspec {sa!r} is outside authorized repo_subpath {repo_subpath!r}", None
                     cand_fs = git_dir_target / sa
                     if cand_fs.exists() or cand_fs.is_symlink():
                         _validate_canonical_read_path(
                             str(cand_fs),
                             base_dir=git_dir_target,
-                            allowed_roots=(canonical_root,),
+                            allowed_roots=(eff_repo_root,) if repo_subpath else (canonical_root,),
                             forbidden_roots=forbidden_roots,
                         )
+                if after_dd:
+                    pathspecs_after_dd.append(sa)
+                else:
+                    pos_before_dd.append(sa)
+                    pos_before_dd_indices.append(len(clean_sub_args))
                 clean_sub_args.append(sa)
                 j += 1
+
+            if repo_subpath:
+                rel_sub = (
+                    eff_repo_root.relative_to(git_dir_target).as_posix()
+                    if eff_repo_root.is_relative_to(git_dir_target)
+                    else "."
+                )
+                if subcmd == "blame":
+                    target_candidates = pathspecs_after_dd or pos_before_dd[-1:]
+                    if not target_candidates or not all(
+                        _in_authorized_subpath(p, git_dir_target) for p in target_candidates
+                    ):
+                        return False, f"git blame target must be inside authorized repo_subpath {repo_subpath!r}", None
+                elif subcmd == "ls-tree":
+                    if len(pos_before_dd) < 1:
+                        return False, "git ls-tree requires a tree-ish ref", None
+                    tree_ref = pos_before_dd[0]
+                    if ":" not in tree_ref:
+                        clean_sub_args[pos_before_dd_indices[0]] = f"{tree_ref}^{{commit}}"
+                    if len(pos_before_dd) == 1 and not pathspecs_after_dd:
+                        if ":" not in tree_ref:
+                            clean_sub_args.append(rel_sub)
+                    else:
+                        for p in pos_before_dd[1:] + pathspecs_after_dd:
+                            if not _in_authorized_subpath(p, git_dir_target):
+                                return False, f"git ls-tree path {p!r} is outside authorized repo_subpath {repo_subpath!r}", None
+                elif subcmd in {"status", "diff", "log", "ls-files", "grep"}:
+                    if not after_dd:
+                        clean_sub_args.extend(["--", rel_sub])
+                    elif not pathspecs_after_dd:
+                        clean_sub_args.append(rel_sub)
+                elif subcmd == "show":
+                    if has_rev_colon_path:
+                        if after_dd or pathspecs_after_dd or any(":" not in p for p in pos_before_dd):
+                            return (
+                                False,
+                                f"git show cannot mix ref:path with bare revisions or pathspecs under repo_subpath {repo_subpath!r}",
+                                None,
+                            )
+                    else:
+                        for idx_pos, sa_ref in zip(pos_before_dd_indices, pos_before_dd, strict=True):
+                            cand_ref_fs = git_dir_target / sa_ref
+                            if not (cand_ref_fs.exists() or cand_ref_fs.is_symlink()):
+                                clean_sub_args[idx_pos] = _pin_commit_ref(sa_ref)
+                        if not after_dd:
+                            clean_sub_args.extend(["--", rel_sub])
+                        elif not pathspecs_after_dd:
+                            clean_sub_args.append(rel_sub)
 
             rewritten = [
                 "git",
@@ -1188,6 +1452,29 @@ def _evaluate_canonical_readonly_hook(
         if not canonical_root.is_dir():
             return _deny("canonical_root is not a directory")
 
+        repo_subpath_raw = session.get("repo_subpath")
+        repo_subpath = ""
+        effective_read_root = canonical_root
+        if repo_subpath_raw is not None:
+            if not isinstance(repo_subpath_raw, str):
+                return _deny("canonical-readonly session has malformed repo_subpath")
+            repo_subpath = repo_subpath_raw.strip().strip("/")
+            if repo_subpath:
+                if any(ch in repo_subpath for ch in ("\x00", "\r", "\n")) or any(
+                    p in {"", ".", "..", ".git"} for p in repo_subpath.split("/")
+                ):
+                    return _deny(f"canonical-readonly session has invalid repo_subpath: {repo_subpath!r}")
+                cur_sub = canonical_root
+                for part in repo_subpath.split("/"):
+                    cur_sub = cur_sub / part
+                    cst = cur_sub.lstat()
+                    if stat.S_ISLNK(cst.st_mode):
+                        return _deny(f"canonical-readonly repo_subpath contains symlink: {repo_subpath!r}")
+                sub_res = cur_sub.resolve(strict=True)
+                if sub_res != canonical_root and not sub_res.is_relative_to(canonical_root):
+                    return _deny(f"canonical-readonly repo_subpath escapes canonical_root: {repo_subpath!r}")
+                effective_read_root = sub_res
+
         outbox_raw = session.get("outbox_dir")
         outbox_dir: Path | None = None
         if outbox_raw is not None:
@@ -1225,23 +1512,24 @@ def _evaluate_canonical_readonly_hook(
     if tool_name in UI_ONLY_TOOLS:
         return _allow()
 
-    allowed_read_roots = (canonical_root, outbox_dir) if outbox_dir is not None else (canonical_root,)
+    allowed_read_roots = (effective_read_root, outbox_dir) if outbox_dir is not None else (effective_read_root,)
+    default_repo_base = effective_read_root if effective_read_root.is_dir() else effective_read_root.parent
 
     raw_cwd = payload.get("cwd")
     cwd_valid = False
-    base_dir = canonical_root
+    base_dir = default_repo_base
     if isinstance(raw_cwd, str) and raw_cwd.strip():
         try:
             base_dir = _validate_canonical_read_path(
                 raw_cwd,
-                base_dir=canonical_root,
+                base_dir=default_repo_base,
                 allowed_roots=allowed_read_roots,
                 forbidden_roots=forbidden_roots,
             )
             cwd_valid = True
         except ValueError:
             cwd_valid = False
-            base_dir = canonical_root
+            base_dir = default_repo_base
 
     if tool_name in READ_TOOLS:
         try:
@@ -1355,6 +1643,8 @@ def _evaluate_canonical_readonly_hook(
             base_dir=eff_base,
             allowed_roots=allowed_read_roots,
             forbidden_roots=forbidden_roots,
+            repo_subpath=repo_subpath,
+            effective_read_root=effective_read_root,
         )
         if not ok_cmd or rewritten_cmd is None:
             return _deny(err_reason)
