@@ -4323,6 +4323,10 @@ def deliver_from_workspace(
             "1",
             "--transfers",
             "2",
+            "--drive-upload-cutoff",
+            "256k",
+            "--drive-chunk-size",
+            "1M",
         ]
         if dry_run:
             rclone_args.append("--dry-run")

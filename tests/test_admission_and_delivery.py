@@ -1634,6 +1634,8 @@ class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):
             ("--retries", "1"),
             ("--low-level-retries", "1"),
             ("--transfers", "2"),
+            ("--drive-upload-cutoff", "256k"),
+            ("--drive-chunk-size", "1M"),
         )
         for argv in captured_copy_args:
             for flag, val in expected_pairs:
