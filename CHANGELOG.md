@@ -4,6 +4,10 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.1 - 2026-11-28
+
+- Fixed: hardened `rclone copy` upload flags in both `research_workspace.deliver_from_workspace` and `artifact_delivery.execute_delivery` from `--timeout 20s --contimeout 10s --retries 1` to `--timeout 120s --contimeout 30s --retries 1 --low-level-retries 1 --transfers 2`, preventing multi-MiB Google Drive uploads over high-latency connections from timing out prematurely or spawning duplicate same-name remote objects via rclone's default low-level retries while preserving strict fail-closed `DRIVE_REMOTE_AMBIGUOUS` readback verification.
+
 ## 1.4.0 - 2026-11-28
 
 - Added: autonomous Research Job orchestration and HMAC-signed host policy authority (`src/agent_toolchain/research_jobs.py`, `research-policy/v1` and `research-job/v1`) exposed via `research-workspace policy {register,inspect,list,revoke}` (host-admin only) and `research-workspace job {submit,status,run,recover,cancel,result,list}` (callable safely from protected canonical checkouts without consuming Git worktrees or writer slots).

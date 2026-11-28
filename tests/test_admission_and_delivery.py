@@ -1550,6 +1550,97 @@ class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):
                 )
             self.assertEqual(ctx_mm.exception.code, "WORKSPACE_GRANT_MISMATCH")
 
+    def test_rclone_copy_uses_non_duplicating_timeout_and_retry_flags(self) -> None:
+        captured_copy_args: list[list[str]] = []
+        base_runner = self.storage.rclone_runner
+
+        def _recording_runner(args: list[str]) -> tuple[int, str, str]:
+            if args and args[0] == "copy":
+                captured_copy_args.append(list(args))
+            return base_runner(args)
+
+        rec_storage = rw.StorageConfig(
+            state_root=self.state_root,
+            data_root=self.data_root,
+            wc_runner=self.fake_wc,
+            rclone_runner=_recording_runner,
+            skip_governed_wc_check_for_test=True,
+        )
+        rec_gov_cfg = ad.GovernanceConfig(
+            governance_root=self.gov_root,
+            outbox_root=self.outbox_root,
+            storage=rec_storage,
+            wc_describe_runner=self._fake_wc_describe,
+            wc_status_runner=self.gov_cfg.wc_status_runner,
+            agy_preflight_runner=self.gov_cfg.agy_preflight_runner,
+        )
+
+        # 1. Verify research_workspace.deliver_from_workspace rclone copy flags.
+        ad.register_drive_grant(
+            rec_gov_cfg,
+            grant_id="grant-rclone-flags",
+            prefix="gdrive:research-out",
+            folder_id="folder_id_valid_001",
+        )
+        admitted = ad.admit_task(
+            rec_gov_cfg,
+            task_id="task-rclone-flags",
+            client_id="agy",
+            needs_compute=True,
+            needs_repo_read=True,
+            repo_path=self.repo,
+            delivery_required=True,
+            drive_grant_id="grant-rclone-flags",
+            destination="gdrive:research-out/sub-flags",
+        )
+        wid = admitted["task"]["research_workspace_scope"]["workspace_id"]
+        ws_dir = Path(admitted["task"]["research_workspace_scope"]["work_dir"])
+        (ws_dir / "payload.md").write_text("# Flags Test\n", encoding="utf-8")
+
+        ws_res = rw.deliver_from_workspace(
+            rec_storage,
+            wid,
+            source="payload.md",
+            destination="gdrive:research-out/sub-flags",
+            dry_run=False,
+        )
+        self.assertEqual(ws_res["receipt"]["status"], "VERIFIED_DELIVERED")
+
+        # 2. Verify artifact_delivery.execute_delivery rclone copy flags.
+        legacy_dir = self.root / "rclone-flags-legacy"
+        legacy_dir.mkdir()
+        lf = legacy_dir / "legacy_flags.md"
+        lf_bytes = b"# Artifact Delivery Flags Test\n"
+        lf.write_bytes(lf_bytes)
+        adopted = ad.adopt_legacy_artifact(
+            rec_gov_cfg,
+            source_file=lf,
+            expected_bytes=len(lf_bytes),
+            expected_sha256=hashlib.sha256(lf_bytes).hexdigest(),
+            origin_task_id="task-flags-ad",
+            origin_session_id="sess-flags-ad",
+            drive_grant_id="grant-rclone-flags",
+            destination="gdrive:research-out/ad-flags",
+            delivery_id="dlv-rclone-flags-ad",
+        )
+        self.assertEqual(adopted["delivery"]["status"], "ADOPTED_READY")
+        ad_res = ad.execute_delivery(rec_gov_cfg, delivery_id="dlv-rclone-flags-ad", dry_run=False)
+        self.assertEqual(ad_res["status"], "VERIFIED_DELIVERED")
+
+        self.assertEqual(len(captured_copy_args), 2)
+        expected_pairs = (
+            ("--timeout", "120s"),
+            ("--contimeout", "30s"),
+            ("--retries", "1"),
+            ("--low-level-retries", "1"),
+            ("--transfers", "2"),
+        )
+        for argv in captured_copy_args:
+            for flag, val in expected_pairs:
+                self.assertIn(flag, argv, f"missing {flag} in {argv}")
+                idx = argv.index(flag)
+                self.assertEqual(argv[idx + 1], val, f"unexpected {flag} value in {argv}")
+
 
 if __name__ == "__main__":
     unittest.main()

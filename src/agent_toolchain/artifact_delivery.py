@@ -3200,11 +3200,15 @@ def execute_delivery(
             "--ignore-existing",
             "--copy-links=false",
             "--timeout",
-            "20s",
+            "120s",
             "--contimeout",
-            "10s",
+            "30s",
             "--retries",
             "1",
+            "--low-level-retries",
+            "1",
+            "--transfers",
+            "2",
         ]
         if dry_run:
             rclone_args.append("--dry-run")
