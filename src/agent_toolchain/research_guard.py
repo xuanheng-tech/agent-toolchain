@@ -72,7 +72,19 @@ TOOL_VERSION = __version__
 GUARD_HOOK_PROTOCOL = "research-guard-hook/v1"
 GUARD_HOOK_PROTOCOL_VERSION = 1
 
-UI_ONLY_TOOLS = frozenset({"ask_question", "update_steps"})
+UI_ONLY_TOOLS = frozenset(
+    {
+        "ask_question",
+        "update_steps",
+        "AskUserQuestion",
+        "TodoRead",
+        "TodoWrite",
+        "TaskList",
+        "TaskGet",
+        "todo_read",
+        "todo_write",
+    }
+)
 
 READ_FILE_TOOLS = frozenset(
     {
@@ -80,6 +92,9 @@ READ_FILE_TOOLS = frozenset(
         "view_file",
         "view_file_outline",
         "view_code_item",
+        "Read",
+        "NotebookRead",
+        "hashline_read",
     }
 )
 READ_DIR_TOOLS = frozenset(
@@ -87,6 +102,11 @@ READ_DIR_TOOLS = frozenset(
         "find_by_name",
         "grep_search",
         "list_dir",
+        "Glob",
+        "Grep",
+        "LS",
+        "grep",
+        "search_tool",
     }
 )
 READ_TOOLS = READ_FILE_TOOLS | READ_DIR_TOOLS
@@ -101,10 +121,30 @@ WRITE_TOOLS = frozenset(
         "delete_file",
         "edit_notebook",
         "apply_patch",
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        "EditNotebook",
+        "StrReplace",
+        "search_replace",
+        "hashline_edit",
+        "write",
     }
 )
 
-SHELL_TOOLS = frozenset({"run_command"})
+SHELL_TOOLS = frozenset(
+    {
+        "run_command",
+        "Bash",
+        "Shell",
+        "exec_command",
+        "run_terminal_command",
+    }
+)
+
+NOTEBOOK_WRITE_TOOLS = frozenset({"edit_notebook", "NotebookEdit", "EditNotebook"})
+NOTEBOOK_READ_TOOLS = frozenset({"NotebookRead"})
 
 READ_PATH_KEYS = (
     "Path",
@@ -116,12 +156,13 @@ READ_PATH_KEYS = (
     "File",
     "path",
     "file_path",
+    "notebook_path",
     "dir",
     "directory",
     "root",
 )
-WRITE_PATH_KEYS = ("Path", "AbsolutePath", "TargetFile", "file_path", "path")
-NOTEBOOK_PATH_KEYS = ("Path", "TargetNotebook", "notebook_path", "file_path", "path")
+WRITE_PATH_KEYS = ("Path", "AbsolutePath", "TargetFile", "file_path", "path", "target_file")
+NOTEBOOK_PATH_KEYS = ("Path", "TargetNotebook", "notebook_path", "target_notebook", "file_path", "path")
 FORBIDDEN_WRITE_DIRS = FORBIDDEN_WORKSPACE_DIRS
 
 # Known path-carrying parameter names across file/dir/shell tools; any key in this set
@@ -171,6 +212,187 @@ class GuardConfig:
     start_pid: int | None = None
     rw_exec_prefix: tuple[str, ...] | None = None
     agy_hooks_path: Path | None = None
+    client_id: str | None = None
+
+
+_GROK_EVENT_MAP: dict[str, str] = {
+    "session_start": "SessionStart",
+    "pre_tool_use": "PreToolUse",
+    "session_end": "SessionEnd",
+    "stop": "Stop",
+    "SessionStart": "SessionStart",
+    "PreToolUse": "PreToolUse",
+    "SessionEnd": "SessionEnd",
+    "Stop": "Stop",
+}
+
+
+def _detect_protocol_client(
+    payload: Any,
+    session: dict[str, Any] | None,
+    config: GuardConfig,
+) -> str:
+    """Detect whether the caller expects AGY (`decision`/`overwrite`) or Claude/Codex/Grok (`hookSpecificOutput`) JSON."""
+    if config.client_id in {"claude", "codex", "grok", "agy"}:
+        return config.client_id
+    if isinstance(payload, dict):
+        if "tool_name" in payload or "hook_event_name" in payload:
+            if isinstance( session, dict) and session.get("client_id") in {"claude", "codex", "grok"}:
+                return str(session["client_id"])
+            return "claude"
+        if "toolName" in payload or payload.get("hookEventName") in {"pre_tool_use", "session_start"}:
+            return "grok"
+        if "toolCall" in payload:
+            return "agy"
+    if isinstance(session, dict):
+        sc = session.get("client_id")
+        if sc in {"claude", "codex", "grok", "agy"}:
+            return str(sc)
+    return "agy"
+
+
+def _parse_hook_event_and_tool(
+    payload: Any,
+    protocol_client: str,
+) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
+    """Normalize hook payload across AGY, Claude Code (`2.1.332`), Codex CLI, and Grok CLI.
+
+    Returns `(event_name, tool_name, tool_args, error_reason)`.
+    """
+    if not isinstance(payload, dict):
+        return None, None, None, "hook payload must be a JSON object"
+
+    raw_event = payload.get("hook_event_name") or payload.get("hookEventName")
+    event_name = _GROK_EVENT_MAP.get(raw_event, raw_event) if isinstance(raw_event, str) else None
+
+    if event_name == "SessionStart":
+        return "SessionStart", None, {}, None
+
+    if event_name != "PreToolUse":
+        return event_name, None, None, f"unexpected hook event: {raw_event!r}"
+
+    # 1. AGY format: `{"hookEventName": "PreToolUse", "toolCall": {"name": "...", "args": {...}}}`
+    if "toolCall" in payload:
+        tool_call = payload.get("toolCall")
+        if not isinstance(tool_call, dict):
+            return "PreToolUse", None, None, "missing toolCall object"
+        t_name = tool_call.get("name")
+        if not isinstance(t_name, str) or not t_name:
+            return "PreToolUse", None, None, "missing toolCall.name"
+        t_args = tool_call.get("args")
+        if t_args is None:
+            t_args = {}
+        if not isinstance(t_args, dict):
+            return "PreToolUse", None, None, "toolCall.args must be a JSON object"
+        return "PreToolUse", t_name, t_args, None
+
+    # 2. Claude Code / Codex / Grok format: `{"hook_event_name": "PreToolUse", "tool_name": "...", "tool_input": {...}}`
+    t_name = payload.get("tool_name") if "tool_name" in payload else payload.get("toolName")
+    if not isinstance(t_name, str) or not t_name:
+        if protocol_client == "agy":
+            return "PreToolUse", None, None, "missing toolCall object"
+        return "PreToolUse", None, None, "missing tool_name in PreToolUse payload"
+    raw_input = payload.get("tool_input") if "tool_input" in payload else payload.get("toolInput")
+    if raw_input is None:
+        t_args = {}
+    elif isinstance(raw_input, dict):
+        t_args = raw_input
+    elif isinstance(raw_input, str) and t_name == "apply_patch":
+        t_args = {"patch": raw_input}
+    else:
+        return "PreToolUse", t_name, None, "tool_input must be a JSON object"
+    return "PreToolUse", t_name, t_args, None
+
+
+def _format_client_decision(
+    decision: dict[str, Any],
+    protocol_client: str,
+    *,
+    original_tool_input: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Format internal guard decision for the target client (`agy` vs `claude`/`codex`/`grok`).
+
+    For Claude Code `2.1.332` (and compatible Codex/Grok `PreToolUse` hooks), emits:
+      `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"|"deny", ...}}`
+    plus top-level `"decision"` and `"reason"` / `"overwrite"` for backwards-compatible callers.
+    """
+    if protocol_client == "agy" or "hookSpecificOutput" in decision:
+        return decision
+
+    is_allow = decision.get("decision") == "allow"
+    overwrite = decision.get("overwrite")
+    reason = str(decision.get("reason") or "")
+
+    hook_out: dict[str, Any] = {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "allow" if is_allow else "deny",
+    }
+    if not is_allow and reason:
+        hook_out["permissionDecisionReason"] = reason
+    if is_allow and isinstance(overwrite, dict) and overwrite:
+        merged_input = dict(original_tool_input) if isinstance(original_tool_input, dict) else {}
+        merged_input.update(overwrite)
+        hook_out["updatedInput"] = merged_input
+
+    out: dict[str, Any] = {
+        "decision": "allow" if is_allow else "deny",
+        "hookSpecificOutput": hook_out,
+    }
+    if not is_allow and reason:
+        out["reason"] = reason
+    if is_allow and isinstance(overwrite, dict) and overwrite:
+        out["overwrite"] = overwrite
+    return out
+
+
+def _evaluate_session_start_hook(
+    session: dict[str, Any] | None,
+    payload: Any,
+    protocol_client: str,
+) -> dict[str, Any]:
+    """Handle `SessionStart` hook payloads for Claude, Codex, and Grok (including continuation brief)."""
+    out: dict[str, Any] = {"continue": True, "decision": "allow"}
+    brief_path_raw = os.environ.get("AGENT_SESSION_CONTINUATION_BRIEF", "").strip()
+    if not brief_path_raw and isinstance(session, dict):
+        brief_path_raw = str(session.get("continuation_brief_path") or "").strip()
+
+    additional_lines: list[str] = []
+    if isinstance(session, dict):
+        smode = str(session.get("session_mode") or "research-workspace")
+        sid = str(session.get("session_id") or "")
+        additional_lines.append(
+            f"[Agent Toolchain Guarded Session] mode={smode} client={protocol_client} session_id={sid}"
+        )
+
+    if brief_path_raw:
+        bp = Path(brief_path_raw)
+        try:
+            st = bp.lstat()
+            if (
+                not stat.S_ISLNK(st.st_mode)
+                and stat.S_ISREG(st.st_mode)
+                and st.st_uid == os.getuid()
+                and st.st_size <= 65536
+            ):
+                doc = json.loads(bp.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and doc.get("contract") == "task-continuation-brief/v1":
+                    tid = str(doc.get("task_id") or "")
+                    cont = doc.get("continuation") if isinstance(doc.get("continuation"), dict) else {}
+                    summary = str(cont.get("summary") or cont.get("note") or "")
+                    ref_h = cont.get("reference_handoff") if isinstance(cont.get("reference_handoff"), dict) else {}
+                    frozen = str(ref_h.get("frozen_commit") or ref_h.get("head") or "")
+                    additional_lines.append(
+                        f"[Continuation Brief] task_id={tid} frozen_commit={frozen} summary={summary[:200]}"
+                    )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+    if additional_lines:
+        out["hookSpecificOutput"] = {
+            "hookEventName": "SessionStart",
+            "additionalContext": "\n".join(additional_lines),
+        }
+    return out
 
 
 def guard_protocol_info(executable_path: Path | None = None) -> dict[str, Any]:
@@ -556,7 +778,7 @@ def _extract_and_validate_write_paths(
         return _extract_and_validate_patch_targets(
             tool_args, work_dir=work_dir, readonly_dir=readonly_dir
         )
-    keys = NOTEBOOK_PATH_KEYS if tool_name == "edit_notebook" else WRITE_PATH_KEYS
+    keys = NOTEBOOK_PATH_KEYS if tool_name in NOTEBOOK_WRITE_TOOLS else WRITE_PATH_KEYS
     _reject_unexpected_path_keys(tool_args, set(keys), tool_name)
     present: list[tuple[str, Any]] = [
         (k, tool_args[k]) for k in keys if k in tool_args and tool_args[k] is not None
@@ -1721,85 +1943,155 @@ def _maybe_rewrite_canonical_bwrap_compute(
     return True, shlex.join(argv)
 
 
+def _verify_session_hook_fingerprint(session: dict[str, Any], cfg: GuardConfig) -> None:
+    """Verify the session's `hook_fingerprint` against either AGY `hooks.json` or the `0400` session `--settings` file."""
+    expected_hook_fp = session.get("hook_fingerprint")
+    if expected_hook_fp is None:
+        return
+    hook_exe_raw = session.get("hook_exe_realpath")
+    hook_exe = Path(str(hook_exe_raw)) if hook_exe_raw else Path(_resolve_rw_exec_prefix(cfg)[0])
+    sess_client = str(session.get("client_id") or "agy")
+    settings_raw = session.get("settings_path")
+    if sess_client in {"claude", "codex", "grok"} and isinstance(settings_raw, str) and settings_raw:
+        settings_file = Path(settings_raw)
+        try:
+            sst = settings_file.lstat()
+        except OSError as exc:
+            raise ValueError(f"{sess_client} session settings file unavailable: {settings_file}") from exc
+        if stat.S_ISLNK(sst.st_mode) or not stat.S_ISREG(sst.st_mode) or sst.st_uid != os.getuid():
+            raise ValueError(f"{sess_client} session settings file ownership or type invalid: {settings_file}")
+        if stat.S_IMODE(sst.st_mode) != 0o400:
+            raise ValueError(
+                f"{sess_client} session settings file must remain mode 0400 (got {stat.S_IMODE(sst.st_mode):04o})"
+            )
+        from agent_toolchain.client_adapters import compute_session_hook_fingerprint
+
+        actual_hook_fp = compute_session_hook_fingerprint(settings_file.read_bytes(), hook_exe)
+        if actual_hook_fp != expected_hook_fp:
+            raise ValueError(f"{sess_client} session settings or guard binary changed mid-session")
+        return
+
+    hooks_path = cfg.agy_hooks_path or (Path.home() / ".gemini" / "config" / "hooks.json")
+    actual_hook_fp = compute_agy_hook_fingerprint(hooks_path, hook_exe)
+    if actual_hook_fp != expected_hook_fp:
+        raise ValueError("AGY hook configuration or guard binary changed mid-session")
+
+
+def _extract_shell_command_key_and_val(tool_args: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """Extract `(cmd_key, cmd_val, error_reason)` across AGY (`CommandLine`/`command`) and Codex (`cmd`)."""
+    present_keys = [k for k in ("CommandLine", "command", "cmd") if k in tool_args and tool_args[k] is not None]
+    if len(present_keys) > 1:
+        return None, None, f"ambiguous shell command arguments: {', '.join(present_keys)} provided"
+    if not present_keys:
+        return None, None, "run_command requires a non-empty CommandLine/command string"
+    cmd_key = present_keys[0]
+    cmd_val = tool_args.get(cmd_key)
+    if not isinstance(cmd_val, str) or not cmd_val.strip() or "\x00" in cmd_val:
+        return cmd_key, None, "run_command requires a non-empty CommandLine string without NUL bytes"
+    return cmd_key, cmd_val, None
+
+
 def _evaluate_canonical_readonly_hook(
     session: dict[str, Any],
     payload: Any,
     cfg: GuardConfig,
+    *,
+    protocol_client: str = "agy",
 ) -> dict[str, Any]:
     """Enforce fail-closed Canonical Read-only session fence (read repo, write outbox only, no host exec)."""
     forbidden_roots = (cfg.storage.state_root,)
     try:
         can_raw = session.get("canonical_root")
         if not isinstance(can_raw, str) or not can_raw:
-            return _deny("canonical-readonly session missing canonical_root binding")
+            return _format_client_decision(
+                _deny("canonical-readonly session missing canonical_root binding"), protocol_client
+            )
         canonical_root = Path(can_raw).resolve(strict=True)
         if not canonical_root.is_dir():
-            return _deny("canonical_root is not a directory")
+            return _format_client_decision(_deny("canonical_root is not a directory"), protocol_client)
 
         repo_subpath_raw = session.get("repo_subpath")
         repo_subpath = ""
         effective_read_root = canonical_root
         if repo_subpath_raw is not None:
             if not isinstance(repo_subpath_raw, str):
-                return _deny("canonical-readonly session has malformed repo_subpath")
+                return _format_client_decision(
+                    _deny("canonical-readonly session has malformed repo_subpath"), protocol_client
+                )
             repo_subpath = repo_subpath_raw.strip().strip("/")
             if repo_subpath:
                 if any(ch in repo_subpath for ch in ("\x00", "\r", "\n")) or any(
                     p in {"", ".", "..", ".git"} for p in repo_subpath.split("/")
                 ):
-                    return _deny(f"canonical-readonly session has invalid repo_subpath: {repo_subpath!r}")
+                    return _format_client_decision(
+                        _deny(f"canonical-readonly session has invalid repo_subpath: {repo_subpath!r}"),
+                        protocol_client,
+                    )
                 cur_sub = canonical_root
                 for part in repo_subpath.split("/"):
                     cur_sub = cur_sub / part
                     cst = cur_sub.lstat()
                     if stat.S_ISLNK(cst.st_mode):
-                        return _deny(f"canonical-readonly repo_subpath contains symlink: {repo_subpath!r}")
+                        return _format_client_decision(
+                            _deny(f"canonical-readonly repo_subpath contains symlink: {repo_subpath!r}"),
+                            protocol_client,
+                        )
                 sub_res = cur_sub.resolve(strict=True)
                 if sub_res != canonical_root and not sub_res.is_relative_to(canonical_root):
-                    return _deny(f"canonical-readonly repo_subpath escapes canonical_root: {repo_subpath!r}")
+                    return _format_client_decision(
+                        _deny(f"canonical-readonly repo_subpath escapes canonical_root: {repo_subpath!r}"),
+                        protocol_client,
+                    )
                 effective_read_root = sub_res
 
         outbox_raw = session.get("outbox_dir")
         outbox_dir: Path | None = None
         if outbox_raw is not None:
             if not isinstance(outbox_raw, str) or not outbox_raw:
-                return _deny("canonical-readonly session has malformed outbox_dir")
+                return _format_client_decision(
+                    _deny("canonical-readonly session has malformed outbox_dir"), protocol_client
+                )
             outbox_dir = _validate_outbox_safe_for_canonical(
                 Path(outbox_raw), canonical_root, forbidden_roots
             )
 
-        expected_hook_fp = session.get("hook_fingerprint")
-        if expected_hook_fp is not None:
-            hooks_path = cfg.agy_hooks_path or (Path.home() / ".gemini" / "config" / "hooks.json")
-            hook_exe_raw = session.get("hook_exe_realpath")
-            hook_exe = Path(str(hook_exe_raw)) if hook_exe_raw else Path(_resolve_rw_exec_prefix(cfg)[0])
-            actual_hook_fp = compute_agy_hook_fingerprint(hooks_path, hook_exe)
-            if actual_hook_fp != expected_hook_fp:
-                return _deny("AGY hook configuration or guard binary changed mid-session")
+        _verify_session_hook_fingerprint(session, cfg)
     except Exception as exc:
-        return _deny(f"canonical-readonly session verification error: {exc}")
+        return _format_client_decision(
+            _deny(f"canonical-readonly session verification error: {exc}"), protocol_client
+        )
 
-    if not isinstance(payload, dict) or payload.get("hookEventName") != "PreToolUse":
-        return _deny("invalid hook payload in Canonical Read-only mode")
-    tool_call = payload.get("toolCall")
-    if not isinstance(tool_call, dict):
-        return _deny("missing toolCall object")
-    tool_name = tool_call.get("name")
-    if not isinstance(tool_name, str) or not tool_name:
-        return _deny("missing toolCall.name")
-    tool_args = tool_call.get("args")
-    if tool_args is None:
-        tool_args = {}
-    if not isinstance(tool_args, dict):
-        return _deny("toolCall.args must be a JSON object")
+    event_name, tool_name, tool_args, parse_err = _parse_hook_event_and_tool(payload, protocol_client)
+    if event_name == "SessionStart":
+        return _evaluate_session_start_hook(session, payload, protocol_client)
+    if parse_err is not None or tool_name is None or tool_args is None:
+        return _format_client_decision(
+            _deny(parse_err or "invalid hook payload in Canonical Read-only mode"), protocol_client
+        )
 
     if tool_name in UI_ONLY_TOOLS:
-        return _allow()
+        return _format_client_decision(_allow(), protocol_client, original_tool_input=tool_args)
+
+    if tool_name.startswith("mcp__") or tool_name in {"WebFetch", "WebSearch", "web_fetch", "web_search"}:
+        return _format_client_decision(
+            _deny(
+                f"tool {tool_name!r} is forbidden in Canonical Read-only mode "
+                "(use controlled `agent-session deliver request` rather than unmanaged remote MCP/web connectors)"
+            ),
+            protocol_client,
+            original_tool_input=tool_args,
+        )
+    if tool_name in {"Agent", "Task", "EnterWorktree"}:
+        return _format_client_decision(
+            _deny(f"subagent/worktree escape tool {tool_name!r} is forbidden in Canonical Read-only mode"),
+            protocol_client,
+            original_tool_input=tool_args,
+        )
 
     allowed_read_roots = (effective_read_root, outbox_dir) if outbox_dir is not None else (effective_read_root,)
     default_repo_base = effective_read_root if effective_read_root.is_dir() else effective_read_root.parent
 
-    raw_cwd = payload.get("cwd")
+    raw_cwd = payload.get("cwd") if isinstance(payload, dict) else None
     cwd_valid = False
     base_dir = default_repo_base
     if isinstance(raw_cwd, str) and raw_cwd.strip():
@@ -1865,12 +2157,18 @@ def _evaluate_canonical_readonly_hook(
                         f"read tool {tool_name!r} missing required path argument (or payload cwd is outside allowed roots)"
                     )
         except ValueError as exc:
-            return _deny(str(exc))
-        return _allow(overwrite=overwrites or None)
+            return _format_client_decision(_deny(str(exc)), protocol_client, original_tool_input=tool_args)
+        return _format_client_decision(
+            _allow(overwrite=overwrites or None), protocol_client, original_tool_input=tool_args
+        )
 
     if tool_name in WRITE_TOOLS:
         if outbox_dir is None:
-            return _deny("write tools are forbidden in Canonical Read-only mode without an admitted outbox")
+            return _format_client_decision(
+                _deny("write tools are forbidden in Canonical Read-only mode without an admitted outbox"),
+                protocol_client,
+                original_tool_input=tool_args,
+            )
         try:
             overwrites = _extract_and_validate_write_paths(
                 tool_name,
@@ -1879,30 +2177,51 @@ def _evaluate_canonical_readonly_hook(
                 readonly_dir=canonical_root,
             )
         except ValueError as exc:
-            return _deny(f"canonical-readonly write refused (writes permitted only in admitted outbox): {exc}")
-        return _allow(overwrite=overwrites or None)
+            return _format_client_decision(
+                _deny(f"canonical-readonly write refused (writes permitted only in admitted outbox): {exc}"),
+                protocol_client,
+                original_tool_input=tool_args,
+            )
+        return _format_client_decision(
+            _allow(overwrite=overwrites or None), protocol_client, original_tool_input=tool_args
+        )
 
     if tool_name in SHELL_TOOLS:
-        if tool_args.get("IsDaemon") is True or tool_args.get("isDaemon") is True:
-            return _deny("IsDaemon is forbidden in Canonical Read-only mode")
+        if (
+            tool_args.get("IsDaemon") is True
+            or tool_args.get("isDaemon") is True
+            or tool_args.get("run_in_background") is True
+        ):
+            return _format_client_decision(
+                _deny("IsDaemon / background shell execution is forbidden in Canonical Read-only mode"),
+                protocol_client,
+                original_tool_input=tool_args,
+            )
         try:
-            _reject_unexpected_path_keys(tool_args, {"Cwd", "cwd"}, tool_name)
+            _reject_unexpected_path_keys(tool_args, {"Cwd", "cwd", "workdir"}, tool_name)
         except ValueError as exc:
-            return _deny(str(exc))
-        if "CommandLine" in tool_args and "command" in tool_args:
-            return _deny("ambiguous run_command arguments: both CommandLine and command provided")
-        if "Cwd" in tool_args and "cwd" in tool_args:
-            return _deny("ambiguous run_command arguments: both Cwd and cwd provided")
-        cmd_key = "CommandLine" if "CommandLine" in tool_args else ("command" if "command" in tool_args else None)
-        cmd_val = tool_args.get(cmd_key) if cmd_key else None
-        if not isinstance(cmd_val, str) or not cmd_val.strip():
-            return _deny("run_command requires a non-empty CommandLine string")
-        cwd_key = "Cwd" if "Cwd" in tool_args else ("cwd" if "cwd" in tool_args else None)
+            return _format_client_decision(_deny(str(exc)), protocol_client, original_tool_input=tool_args)
+        if sum(1 for k in ("Cwd", "cwd", "workdir") if k in tool_args and tool_args[k] is not None) > 1:
+            return _format_client_decision(
+                _deny("ambiguous run_command arguments: multiple Cwd/cwd/workdir keys provided"),
+                protocol_client,
+                original_tool_input=tool_args,
+            )
+        cmd_key, cmd_val, cmd_err = _extract_shell_command_key_and_val(tool_args)
+        if cmd_err is not None or cmd_key is None or cmd_val is None:
+            return _format_client_decision(
+                _deny(cmd_err or "run_command requires a non-empty CommandLine string"),
+                protocol_client,
+                original_tool_input=tool_args,
+            )
+        cwd_key = next((k for k in ("Cwd", "cwd", "workdir") if k in tool_args and tool_args[k] is not None), None)
         override_cwd = tool_args.get(cwd_key) if cwd_key else None
         overwrites = {}
         if override_cwd is not None:
             if not isinstance(override_cwd, str) or not override_cwd.strip():
-                return _deny("invalid Cwd in run_command")
+                return _format_client_decision(
+                    _deny("invalid Cwd in run_command"), protocol_client, original_tool_input=tool_args
+                )
             try:
                 eff_base = _validate_canonical_read_path(
                     override_cwd,
@@ -1911,14 +2230,22 @@ def _evaluate_canonical_readonly_hook(
                     forbidden_roots=forbidden_roots,
                 )
             except ValueError as exc:
-                return _deny(f"run_command Cwd refused: {exc}")
+                return _format_client_decision(
+                    _deny(f"run_command Cwd refused: {exc}"), protocol_client, original_tool_input=tool_args
+                )
             if not eff_base.is_dir():
-                return _deny("run_command Cwd must be a directory")
+                return _format_client_decision(
+                    _deny("run_command Cwd must be a directory"), protocol_client, original_tool_input=tool_args
+                )
             if cwd_key and override_cwd != str(eff_base):
                 overwrites[cwd_key] = str(eff_base)
         else:
             if not cwd_valid:
-                return _deny("run_command without explicit Cwd refused when session payload cwd is outside allowed roots")
+                return _format_client_decision(
+                    _deny("run_command without explicit Cwd refused when session payload cwd is outside allowed roots"),
+                    protocol_client,
+                    original_tool_input=tool_args,
+                )
             eff_base = base_dir
 
         ok_cmd, err_reason, rewritten_cmd = _validate_and_rewrite_canonical_command(
@@ -1942,12 +2269,18 @@ def _evaluate_canonical_readonly_hook(
                 ok_cmd = True
                 rewritten_cmd = bwrap_rewritten
         if not ok_cmd or rewritten_cmd is None:
-            return _deny(err_reason)
+            return _format_client_decision(_deny(err_reason), protocol_client, original_tool_input=tool_args)
         if cmd_key and rewritten_cmd != cmd_val:
             overwrites[cmd_key] = rewritten_cmd
-        return _allow(overwrite=overwrites or None)
+        return _format_client_decision(
+            _allow(overwrite=overwrites or None), protocol_client, original_tool_input=tool_args
+        )
 
-    return _deny(f"tool {tool_name!r} is forbidden in Canonical Read-only mode")
+    return _format_client_decision(
+        _deny(f"tool {tool_name!r} is forbidden in Canonical Read-only mode"),
+        protocol_client,
+        original_tool_input=tool_args,
+    )
 
 
 def evaluate_pretool_hook(
@@ -1955,21 +2288,37 @@ def evaluate_pretool_hook(
     *,
     config: GuardConfig | None = None,
 ) -> dict[str, Any]:
-    """Evaluate one AGY PreToolUse hook payload using /proc lineage authority."""
+    """Evaluate one AGY, Claude Code (`2.1.332`), Codex, or Grok PreToolUse/SessionStart hook payload."""
     cfg = config if config is not None else GuardConfig()
+    protocol_client = _detect_protocol_client(payload, None, cfg)
     try:
         session = find_matching_ancestor_session(cfg.storage, start_pid=cfg.start_pid)
     except WorkspaceError as exc:
-        return _deny(f"session authority verification failed ({exc.code}): {exc.reason}")
+        return _format_client_decision(
+            _deny(f"session authority verification failed ({exc.code}): {exc.reason}"),
+            protocol_client,
+        )
     except Exception as exc:
-        return _deny(f"unexpected session lookup failure: {exc}")
+        return _format_client_decision(
+            _deny(f"unexpected session lookup failure: {exc}"),
+            protocol_client,
+        )
+
+    protocol_client = _detect_protocol_client(payload, session, cfg)
 
     # Genuine non-guarded session -> zero interference.
     if session is None:
-        return _allow()
+        if isinstance(payload, dict) and (
+            payload.get("hook_event_name") in {"SessionStart", "session_start"}
+            or payload.get("hookEventName") in {"SessionStart", "session_start"}
+        ):
+            return _evaluate_session_start_hook(None, payload, protocol_client)
+        return _format_client_decision(_allow(), protocol_client)
 
     if session.get("session_mode") == "canonical-readonly":
-        return _evaluate_canonical_readonly_hook(session, payload, cfg)
+        return _evaluate_canonical_readonly_hook(
+            session, payload, cfg, protocol_client=protocol_client
+        )
 
     # Inside an active Research Workspace session -> strictly fail-closed default-deny!
     has_active_op = False
@@ -1982,60 +2331,61 @@ def evaluate_pretool_hook(
                 cfg.storage, workspace_id, verify_readonly_snapshot=True
             )
             if record["grant_sha256"] != session.get("grant_sha256"):
-                return _deny("session grant_sha256 disagrees with workspace manifest")
+                return _format_client_decision(
+                    _deny("session grant_sha256 disagrees with workspace manifest"), protocol_client
+                )
             if record["state"] == "ARCHIVED":
-                return _deny(f"workspace {workspace_id!r} is ARCHIVED")
+                return _format_client_decision(
+                    _deny(f"workspace {workspace_id!r} is ARCHIVED"), protocol_client
+                )
             if session.get("require_active_session") is True or record.get("active_session") is not None:
                 active_sess = record.get("active_session")
                 if not isinstance(active_sess, dict) or active_sess.get("session_id") != session_id:
-                    return _deny(
-                        f"workspace {workspace_id!r} active_session does not match session {session_id!r}"
+                    return _format_client_decision(
+                        _deny(
+                            f"workspace {workspace_id!r} active_session does not match session {session_id!r}"
+                        ),
+                        protocol_client,
                     )
                 if active_sess.get("phase") == "RUNNING" and not is_process_identity_alive(
                     active_sess.get("client_process")
                 ):
-                    return _deny(f"active_session {session_id!r} client process is not alive")
+                    return _format_client_decision(
+                        _deny(f"active_session {session_id!r} client process is not alive"),
+                        protocol_client,
+                    )
 
             work_dir = Path(record["work_dir"]).resolve(strict=True)
             readonly_dir = Path(record["readonly_dir"]).resolve(strict=True)
             if str(work_dir) != session.get("work_dir") or str(readonly_dir) != session.get("readonly_dir"):
-                return _deny("session directory binding disagrees with workspace manifest")
+                return _format_client_decision(
+                    _deny("session directory binding disagrees with workspace manifest"),
+                    protocol_client,
+                )
             verify_workspace_no_customization_dirs(work_dir, readonly_dir)
-
-            expected_hook_fp = session.get("hook_fingerprint")
-            if expected_hook_fp is not None:
-                hooks_path = cfg.agy_hooks_path or (Path.home() / ".gemini" / "config" / "hooks.json")
-                hook_exe_raw = session.get("hook_exe_realpath")
-                hook_exe = Path(str(hook_exe_raw)) if hook_exe_raw else Path(_resolve_rw_exec_prefix(cfg)[0])
-                actual_hook_fp = compute_agy_hook_fingerprint(hooks_path, hook_exe)
-                if actual_hook_fp != expected_hook_fp:
-                    return _deny("AGY hook configuration or guard binary changed mid-session")
+            _verify_session_hook_fingerprint(session, cfg)
 
             has_active_op = (
                 record.get("active_execution") is not None or record.get("active_delivery") is not None
             )
     except WorkspaceError as exc:
-        return _deny(f"workspace verification failed ({exc.code}): {exc.reason}")
+        return _format_client_decision(
+            _deny(f"workspace verification failed ({exc.code}): {exc.reason}"), protocol_client
+        )
     except Exception as exc:
-        return _deny(f"workspace verification error: {exc}")
+        return _format_client_decision(
+            _deny(f"workspace verification error: {exc}"), protocol_client
+        )
 
-    if not isinstance(payload, dict):
-        return _deny("hook payload must be a JSON object")
-    if payload.get("hookEventName") != "PreToolUse":
-        return _deny(f"unexpected hookEventName: {payload.get('hookEventName')!r}")
-    tool_call = payload.get("toolCall")
-    if not isinstance(tool_call, dict):
-        return _deny("missing toolCall object")
-    tool_name = tool_call.get("name")
-    if not isinstance(tool_name, str) or not tool_name:
-        return _deny("missing toolCall.name")
-    tool_args = tool_call.get("args")
-    if tool_args is None:
-        tool_args = {}
-    if not isinstance(tool_args, dict):
-        return _deny("toolCall.args must be a JSON object")
+    event_name, tool_name, tool_args, parse_err = _parse_hook_event_and_tool(payload, protocol_client)
+    if event_name == "SessionStart":
+        return _evaluate_session_start_hook(session, payload, protocol_client)
+    if parse_err is not None or tool_name is None or tool_args is None:
+        return _format_client_decision(
+            _deny(parse_err or "invalid hook payload in Research Workspace mode"), protocol_client
+        )
 
-    raw_cwd = payload.get("cwd")
+    raw_cwd = payload.get("cwd") if isinstance(payload, dict) else None
     base_dir = work_dir
     if isinstance(raw_cwd, str) and raw_cwd.strip():
         try:
@@ -2048,11 +2398,33 @@ def evaluate_pretool_hook(
 
     # 1. Pure UI non-I/O tools.
     if tool_name in UI_ONLY_TOOLS:
-        return _allow()
+        return _format_client_decision(_allow(), protocol_client, original_tool_input=tool_args)
+
+    # NotebookEdit / edit_notebook is strictly forbidden in offline/governed RWS sessions by policy
+    # unless explicitly inside work_dir; Claude's settings.json also denies NotebookEdit in offline mode.
+    if tool_name.startswith("mcp__") or tool_name in {"WebFetch", "WebSearch", "web_fetch", "web_search"}:
+        return _format_client_decision(
+            _deny(
+                f"tool {tool_name!r} is forbidden in Research Workspace mode "
+                "(use controlled `agent-session deliver request` or workspace egress proxy rather than unmanaged MCP/web tools)"
+            ),
+            protocol_client,
+            original_tool_input=tool_args,
+        )
+    if tool_name in {"Agent", "Task", "EnterWorktree"}:
+        return _format_client_decision(
+            _deny(f"subagent/worktree escape tool {tool_name!r} is forbidden in Research Workspace mode"),
+            protocol_client,
+            original_tool_input=tool_args,
+        )
 
     # Prevent parallel file-tool vs sandbox-exec/deliver TOCTOU races.
     if tool_name in (READ_TOOLS | WRITE_TOOLS | SHELL_TOOLS) and has_active_op:
-        return _deny("cannot run file or shell tool while another sandbox execution or delivery is active")
+        return _format_client_decision(
+            _deny("cannot run file or shell tool while another sandbox execution or delivery is active"),
+            protocol_client,
+            original_tool_input=tool_args,
+        )
 
     # 2. File & directory read tools (canonicalize paths via overwrite, zero symlinks/hardlinks).
     if tool_name in READ_TOOLS:
@@ -2073,8 +2445,10 @@ def evaluate_pretool_hook(
                 readonly_dir=readonly_dir,
             )
         except ValueError as exc:
-            return _deny(str(exc))
-        return _allow(overwrite=overwrites or None)
+            return _format_client_decision(_deny(str(exc)), protocol_client, original_tool_input=tool_args)
+        return _format_client_decision(
+            _allow(overwrite=overwrites or None), protocol_client, original_tool_input=tool_args
+        )
 
     # 3. File write tools (strictly inside work_dir only, zero symlinks/hardlinks, no .agents/.gemini/.git).
     if tool_name in WRITE_TOOLS:
@@ -2086,34 +2460,51 @@ def evaluate_pretool_hook(
                 readonly_dir=readonly_dir,
             )
         except ValueError as exc:
-            return _deny(str(exc))
-        return _allow(overwrite=overwrites or None)
+            return _format_client_decision(_deny(str(exc)), protocol_client, original_tool_input=tool_args)
+        return _format_client_decision(
+            _allow(overwrite=overwrites or None), protocol_client, original_tool_input=tool_args
+        )
 
-    # 4. Shell execution tool: forbid IsDaemon, canonicalize Cwd, propagate --rel-cwd, rewrite CommandLine.
+    # 4. Shell execution tool: forbid IsDaemon/background, canonicalize Cwd, propagate --rel-cwd, rewrite CommandLine.
     if tool_name in SHELL_TOOLS:
-        if tool_args.get("IsDaemon") is True or tool_args.get("isDaemon") is True:
-            return _deny("IsDaemon is forbidden in Research Workspace mode")
+        if (
+            tool_args.get("IsDaemon") is True
+            or tool_args.get("isDaemon") is True
+            or tool_args.get("run_in_background") is True
+        ):
+            return _format_client_decision(
+                _deny("IsDaemon / background shell execution is forbidden in Research Workspace mode"),
+                protocol_client,
+                original_tool_input=tool_args,
+            )
         try:
-            _reject_unexpected_path_keys(tool_args, {"Cwd", "cwd"}, tool_name)
+            _reject_unexpected_path_keys(tool_args, {"Cwd", "cwd", "workdir"}, tool_name)
         except ValueError as exc:
-            return _deny(str(exc))
-        if "CommandLine" in tool_args and "command" in tool_args:
-            return _deny("ambiguous run_command arguments: both CommandLine and command provided")
-        if "Cwd" in tool_args and "cwd" in tool_args:
-            return _deny("ambiguous run_command arguments: both Cwd and cwd provided")
+            return _format_client_decision(_deny(str(exc)), protocol_client, original_tool_input=tool_args)
+        if sum(1 for k in ("Cwd", "cwd", "workdir") if k in tool_args and tool_args[k] is not None) > 1:
+            return _format_client_decision(
+                _deny("ambiguous run_command arguments: multiple Cwd/cwd/workdir keys provided"),
+                protocol_client,
+                original_tool_input=tool_args,
+            )
 
-        cmd_key = "CommandLine" if "CommandLine" in tool_args else ("command" if "command" in tool_args else None)
-        cmd_val = tool_args.get(cmd_key) if cmd_key else None
-        if not isinstance(cmd_val, str) or not cmd_val.strip() or "\x00" in cmd_val:
-            return _deny("run_command requires a non-empty CommandLine string without NUL bytes")
+        cmd_key, cmd_val, cmd_err = _extract_shell_command_key_and_val(tool_args)
+        if cmd_err is not None or cmd_key is None or cmd_val is None:
+            return _format_client_decision(
+                _deny(cmd_err or "run_command requires a non-empty CommandLine string without NUL bytes"),
+                protocol_client,
+                original_tool_input=tool_args,
+            )
 
-        cwd_key = "Cwd" if "Cwd" in tool_args else ("cwd" if "cwd" in tool_args else None)
+        cwd_key = next((k for k in ("Cwd", "cwd", "workdir") if k in tool_args and tool_args[k] is not None), None)
         override_cwd = tool_args.get(cwd_key) if cwd_key else None
         rel_cwd: str | None = None
         overwrites = {}
         if override_cwd is not None:
             if not isinstance(override_cwd, str) or not override_cwd.strip():
-                return _deny("invalid Cwd in run_command")
+                return _format_client_decision(
+                    _deny("invalid Cwd in run_command"), protocol_client, original_tool_input=tool_args
+                )
             try:
                 mapped_cwd, _was_virtual = _map_virtual_sandbox_path(
                     override_cwd,
@@ -2129,7 +2520,9 @@ def evaluate_pretool_hook(
                 if cwd_key and override_cwd != str(norm_cwd):
                     overwrites[cwd_key] = str(norm_cwd)
             except ValueError as exc:
-                return _deny(f"run_command Cwd refused: {exc}")
+                return _format_client_decision(
+                    _deny(f"run_command Cwd refused: {exc}"), protocol_client, original_tool_input=tool_args
+                )
         elif base_dir != work_dir and base_dir.is_relative_to(work_dir):
             rel = base_dir.relative_to(work_dir).as_posix()
             if rel and rel != ".":
@@ -2147,10 +2540,16 @@ def evaluate_pretool_hook(
         if rel_cwd is not None:
             exec_argv.extend(["--rel-cwd", rel_cwd])
         overwrites[str(cmd_key)] = shlex.join(exec_argv)
-        return _allow(overwrite=overwrites)
+        return _format_client_decision(
+            _allow(overwrite=overwrites), protocol_client, original_tool_input=tool_args
+        )
 
     # 5. Default-deny ALL other tools (network, subagents, workflows, swarm, browser, MCP, unknown).
-    return _deny(f"tool {tool_name!r} is forbidden in Research Workspace mode")
+    return _format_client_decision(
+        _deny(f"tool {tool_name!r} is forbidden in Research Workspace mode"),
+        protocol_client,
+        original_tool_input=tool_args,
+    )
 
 
 def run_guard_hook(
@@ -2162,22 +2561,27 @@ def run_guard_hook(
     in_stream = sys.stdin if stdin is None else stdin
     out_stream = sys.stdout if stdout is None else stdout
     cfg = config if config is not None else GuardConfig()
+    protocol_client = cfg.client_id or "agy"
     try:
         raw_input = in_stream.read()
         if not raw_input.strip():
             # Still check lineage: genuine non-research sessions return allow; research sessions fail closed!
             session = find_matching_ancestor_session(cfg.storage, start_pid=cfg.start_pid)
-            decision = _allow() if session is None else _deny("empty hook payload")
+            protocol_client = _detect_protocol_client(None, session, cfg)
+            base_dec = _allow() if session is None else _deny("empty hook payload")
+            decision = _format_client_decision(base_dec, protocol_client)
         else:
             try:
                 payload = json.loads(raw_input)
             except json.JSONDecodeError as exc:
                 session = find_matching_ancestor_session(cfg.storage, start_pid=cfg.start_pid)
-                decision = _allow() if session is None else _deny(f"corrupt JSON hook payload: {exc}")
+                protocol_client = _detect_protocol_client(None, session, cfg)
+                base_dec = _allow() if session is None else _deny(f"corrupt JSON hook payload: {exc}")
+                decision = _format_client_decision(base_dec, protocol_client)
             else:
                 decision = evaluate_pretool_hook(payload, config=cfg)
     except Exception as exc:
-        decision = _deny(f"guard failed closed: {exc}")
+        decision = _format_client_decision(_deny(f"guard failed closed: {exc}"), protocol_client)
 
     out_stream.write(json.dumps(decision, ensure_ascii=False, separators=(",", ":")) + "\n")
     out_stream.flush()

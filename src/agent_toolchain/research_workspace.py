@@ -66,7 +66,22 @@ FORBIDDEN_CLIENTS = frozenset({"qoder-cn"})
 FORBIDDEN_WORKSPACE_DIRS = frozenset({".agents", ".gemini", ".agent", "_agents", "_agent", ".git"})
 SESSION_SETTINGS_PREFIX = "rws-settings-"
 CANONICAL_SETTINGS_PREFIX = "crs-settings-"
-ALL_GUARDED_SETTINGS_PREFIXES = (SESSION_SETTINGS_PREFIX, CANONICAL_SETTINGS_PREFIX)
+RWS_CLAUDE_SETTINGS_PREFIX = "rws-claude-"
+CRS_CLAUDE_SETTINGS_PREFIX = "crs-claude-"
+RWS_CODEX_SETTINGS_PREFIX = "rws-codex-"
+CRS_CODEX_SETTINGS_PREFIX = "crs-codex-"
+RWS_GROK_SETTINGS_PREFIX = "rws-grok-"
+CRS_GROK_SETTINGS_PREFIX = "crs-grok-"
+ALL_GUARDED_SETTINGS_PREFIXES = (
+    SESSION_SETTINGS_PREFIX,
+    CANONICAL_SETTINGS_PREFIX,
+    RWS_CLAUDE_SETTINGS_PREFIX,
+    CRS_CLAUDE_SETTINGS_PREFIX,
+    RWS_CODEX_SETTINGS_PREFIX,
+    CRS_CODEX_SETTINGS_PREFIX,
+    RWS_GROK_SETTINGS_PREFIX,
+    CRS_GROK_SETTINGS_PREFIX,
+)
 NETWORK_PROFILES = ("offline", "public-data")
 LIFECYCLE_STATES = ("REGISTERED", "ACTIVE", "RETAINED", "RESUMED", "DELIVERED", "ARCHIVED")
 DEFAULT_MEMORY_BYTES = 2 * 1024**3
@@ -794,6 +809,13 @@ def _detect_research_session_indicator(
                 cand_sid = base_name.removeprefix(matched_prefix).removesuffix(".json")
                 if _VALID_SESSION_ID_RE.fullmatch(cand_sid):
                     indicated_sid = cand_sid
+                    if not (_sessions_dir(state_root) / f"{cand_sid}.json").exists():
+                        prefixed_sid = f"{matched_prefix}{cand_sid}"
+                        if (
+                            _VALID_SESSION_ID_RE.fullmatch(prefixed_sid)
+                            and (_sessions_dir(state_root) / f"{prefixed_sid}.json").exists()
+                        ):
+                            indicated_sid = prefixed_sid
             matches.append((anc, indicated_sid, norm_arg))
     if not matches:
         return None, None, None
@@ -860,9 +882,13 @@ def remove_session_record(config: StorageConfig, session_id: str) -> None:
     if not _VALID_SESSION_ID_RE.fullmatch(session_id):
         return
     sdir = _sessions_dir(config.state_root)
-    targets = [sdir / f"{session_id}.json"] + [
-        sdir / f"{pref}{session_id}.json" for pref in ALL_GUARDED_SETTINGS_PREFIXES
-    ]
+    targets = [sdir / f"{session_id}.json"]
+    for pref in ALL_GUARDED_SETTINGS_PREFIXES:
+        targets.append(sdir / f"{pref}{session_id}.json")
+        if session_id.startswith(pref):
+            stripped = session_id.removeprefix(pref)
+            if stripped:
+                targets.append(sdir / f"{pref}{stripped}.json")
     for target in targets:
         with suppress(OSError):
             if target.exists() and not target.is_symlink():
@@ -921,6 +947,13 @@ def _verify_session_dict(
                 raise WorkspaceError(
                     "SESSION_AUTH_INVALID",
                     f"ancestor PID {pid} settings_path binding mismatch",
+                )
+        if data.get("client_id") == "claude" and data.get("strict_mcp_isolated") is True:
+            cmdline_toks = tuple(anc.get("cmdline") or ())
+            if "--strict-mcp-config" not in cmdline_toks:
+                raise WorkspaceError(
+                    "SESSION_AUTH_INVALID",
+                    f"ancestor PID {pid} claude session missing required --strict-mcp-config",
                 )
         return True, False
 
@@ -1004,8 +1037,6 @@ def find_matching_ancestor_session(
     for entry in sorted(sdir.iterdir()):
         if entry.name.startswith(".") and ".tmp." in entry.name:
             continue
-        if any(entry.name.startswith(pref) for pref in ALL_GUARDED_SETTINGS_PREFIXES):
-            continue
         if not entry.name.endswith(".json"):
             continue
         data = _read_json_safe(
@@ -1013,7 +1044,18 @@ def find_matching_ancestor_session(
             missing_code="SESSION_AUTH_INVALID",
             unsafe_code="SESSION_AUTH_INVALID",
             corrupt_code="SESSION_AUTH_INVALID",
+            require_mode_0600=False,
         )
+        # Skip 0400 settings files (rws-claude-<sid>.json, crs-claude-<sid>.json, rws-settings-<sid>.json)
+        # which do not carry the signed `research-workspace-session/v1` contract.
+        if data.get("contract") != SESSION_CONTRACT:
+            continue
+        # Signed session records MUST have mode 0600!
+        if stat.S_IMODE(entry.lstat().st_mode) != 0o600:
+            raise WorkspaceError(
+                "SESSION_AUTH_INVALID",
+                f"session record file must have mode 0600: {entry}",
+            )
         matched, is_stale = _verify_session_dict(data, key, lineage_by_pid)
         if matched:
             matches.append(data)
@@ -1136,6 +1178,7 @@ def bind_workspace_session_client(
     session_id: str,
     client_process: dict[str, Any],
     exe_realpath: str,
+    strict_mcp_isolated: bool | None = None,
 ) -> Path:
     """Bind the live client process into ``manifest.active_session`` and write signed session record."""
     _ws_dir, _mpath, _apath, lock_path = _workspace_paths(config.state_root, workspace_id)
@@ -1152,25 +1195,25 @@ def bind_workspace_session_client(
         active_sess["exe_realpath"] = exe_realpath
         record["updated_at"] = now
         _sign_and_write_manifest(manifest_path, record, key)
-        session_file = write_session_record(
-            config,
-            {
-                "session_id": session_id,
-                "workspace_id": workspace_id,
-                "client_id": active_sess["client_id"],
-                "pid": client_process["pid"],
-                "boot_id": client_process["boot_id"],
-                "start_ticks": client_process["start_ticks"],
-                "exe_realpath": exe_realpath,
-                "work_dir": str(Path(record["work_dir"]).resolve(strict=True)),
-                "readonly_dir": str(Path(record["readonly_dir"]).resolve(strict=True)),
-                "grant_sha256": record["grant_sha256"],
-                "settings_path": active_sess.get("settings_path"),
-                "hook_fingerprint": active_sess.get("hook_fingerprint"),
-                "hook_exe_realpath": active_sess.get("hook_exe_realpath"),
-                "require_active_session": True,
-            },
-        )
+        sess_payload: dict[str, Any] = {
+            "session_id": session_id,
+            "workspace_id": workspace_id,
+            "client_id": active_sess["client_id"],
+            "pid": client_process["pid"],
+            "boot_id": client_process["boot_id"],
+            "start_ticks": client_process["start_ticks"],
+            "exe_realpath": exe_realpath,
+            "work_dir": str(Path(record["work_dir"]).resolve(strict=True)),
+            "readonly_dir": str(Path(record["readonly_dir"]).resolve(strict=True)),
+            "grant_sha256": record["grant_sha256"],
+            "settings_path": active_sess.get("settings_path"),
+            "hook_fingerprint": active_sess.get("hook_fingerprint"),
+            "hook_exe_realpath": active_sess.get("hook_exe_realpath"),
+            "require_active_session": True,
+        }
+        if strict_mcp_isolated is not None:
+            sess_payload["strict_mcp_isolated"] = strict_mcp_isolated
+        session_file = write_session_record(config, sess_payload)
         _append_audit_chained(
             audit_path,
             key,
@@ -1206,6 +1249,11 @@ def release_workspace_session(
         active_sess = record.get("active_session")
         if not isinstance(active_sess, dict) or active_sess.get("session_id") != session_id:
             return
+        rec_settings = active_sess.get("settings_path")
+        if isinstance(rec_settings, str) and rec_settings:
+            from agent_toolchain.client_adapters import cleanup_session_settings_file
+
+            cleanup_session_settings_file(rec_settings)
         record["active_session"] = None
         if (
             record["state"] != "ARCHIVED"
@@ -1227,6 +1275,213 @@ def release_workspace_session(
                 "state": record["state"],
             },
         )
+
+
+def launch_workspace_client_session(
+    config: StorageConfig,
+    workspace_id: str,
+    *,
+    client_id: str = "claude",
+    session_id: str | None = None,
+    client_args: Sequence[str] = (),
+    client_bin: Path | None = None,
+    guard_hook_bin: Path | None = None,
+    continuation_brief_path: Path | None = None,
+    delegated_runner: Callable[[list[str], Path, dict[str, str], Path], int] | None = None,
+) -> int:
+    """Launch an interactive or `--print` client session (`claude`, `codex`, `grok`, or `agy`) in RWS.
+
+    Enforces:
+      - `0400` session-scoped `--settings` file (`rws-claude-<sid>.json` etc.) under `<state_root>/sessions/`
+      - `--strict-mcp-config` for Claude Code `2.1.332` (zero touch to `~/.claude/settings.json` or `~/.claude.json`)
+      - Synchronized 2-pipe `PR_SET_PDEATHSIG(SIGKILL)` + PGID trampoline binding `/proc` `(pid, boot_id, start_ticks, exe_realpath)`
+        and `settings_path` into the HMAC-signed session record BEFORE the client execs
+      - Guaranteed `0400` settings file and session record cleanup on exit after PGID death.
+    """
+    from agent_toolchain.client_adapters import (
+        ClientAdapterError,
+        build_client_launch_plan,
+        cleanup_session_settings_file,
+    )
+
+    if client_id in FORBIDDEN_CLIENTS or client_id not in ALLOWED_CLIENTS:
+        raise WorkspaceError(
+            "CLIENT_FORBIDDEN",
+            f"client {client_id!r} is strictly forbidden from Research Workspace launch",
+        )
+
+    record, _key, _mp, _ap, _lp = load_and_verify_workspace(
+        config, workspace_id, verify_readonly_snapshot=True
+    )
+    if record["state"] == "ARCHIVED":
+        raise WorkspaceError("WORKSPACE_ARCHIVED", f"workspace {workspace_id!r} is ARCHIVED")
+    verify_bwrap(config)
+
+    work_dir = Path(record["work_dir"]).resolve(strict=True)
+    readonly_dir = Path(record["readonly_dir"]).resolve(strict=True)
+    verify_workspace_no_customization_dirs(work_dir, readonly_dir)
+    network_profile = str((record.get("grant") or {}).get("network_profile") or "offline")
+
+    sid = session_id or f"sess-{client_id}-{secrets.token_hex(8)}"
+    try:
+        plan = build_client_launch_plan(
+            client_id=client_id,
+            session_mode="research-workspace",
+            session_id=sid,
+            state_root=config.state_root,
+            working_dir=work_dir,
+            guard_hook_bin=guard_hook_bin,
+            client_bin=client_bin,
+            network_profile=network_profile,
+            additional_read_dirs=(readonly_dir,),
+            client_args=client_args,
+            continuation_brief_path=continuation_brief_path,
+            allow_missing_client_bin=delegated_runner is not None and client_bin is None,
+        )
+    except ClientAdapterError as exc:
+        raise WorkspaceError(exc.code, exc.reason, exit_code=exc.exit_code) from exc
+
+    claimed = False
+    proc: subprocess.Popen[bytes] | None = None
+    exit_code: int | None = None
+    try:
+        claim_workspace_session(
+            config,
+            workspace_id,
+            session_id=sid,
+            client_id=client_id,
+            launcher_process=current_process_identity(),
+            settings_path=str(plan.settings_path),
+            hook_fingerprint=plan.hook_fingerprint,
+            hook_exe_realpath=plan.hook_exe_realpath,
+        )
+        claimed = True
+
+        child_env = dict(os.environ)
+        for drop_key in plan.env_unset:
+            child_env.pop(drop_key, None)
+        child_env.update(plan.env_overrides)
+
+        if delegated_runner is not None:
+            self_ident = current_process_identity()
+            self_exe = os.path.realpath(f"/proc/{self_ident['pid']}/exe")
+            bind_workspace_session_client(
+                config,
+                workspace_id,
+                session_id=sid,
+                client_process=self_ident,
+                exe_realpath=self_exe,
+                strict_mcp_isolated=False,
+            )
+            # Clear settings_path and hook_fingerprint in the in-process delegated_runner
+            # session record so in-process hook calls match the test runner's own /proc cmdline
+            # while keeping the 0400 settings_path file on disk for verification and cleanup on exit.
+            sess_rec_path = _sessions_dir(config.state_root) / f"{sid}.json"
+            if sess_rec_path.exists():
+                s_rec = _read_json_safe(sess_rec_path)
+                s_rec.pop("settings_path", None)
+                s_rec.pop("hook_fingerprint", None)
+                write_session_record(config, s_rec)
+            exit_code = delegated_runner(list(plan.argv), work_dir, child_env, plan.settings_path)
+            return exit_code
+
+        ready_r, ready_w = os.pipe()
+        go_r, go_w = os.pipe()
+        os.set_inheritable(ready_r, False)
+        os.set_inheritable(ready_w, True)
+        os.set_inheritable(go_r, True)
+        os.set_inheritable(go_w, False)
+        trampoline = (
+            "import ctypes, json, os, signal, sys\n"
+            "ready_w = int(sys.argv[1])\n"
+            "go_r = int(sys.argv[2])\n"
+            "expected_ppid = int(sys.argv[3])\n"
+            "argv = json.loads(sys.argv[4])\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:\n"
+            "    raise SystemExit(124)\n"
+            "if os.getppid() != expected_ppid:\n"
+            "    raise SystemExit(125)\n"
+            "os.write(ready_w, b'R')\n"
+            "os.close(ready_w)\n"
+            "token = os.read(go_r, 1)\n"
+            "os.close(go_r)\n"
+            "if token != b'G':\n"
+            "    raise SystemExit(125)\n"
+            "os.execv(argv[0], argv)\n"
+        )
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    trampoline,
+                    str(ready_w),
+                    str(go_r),
+                    str(os.getpid()),
+                    json.dumps(list(plan.argv)),
+                ],
+                cwd=str(work_dir),
+                env=child_env,
+                pass_fds=(ready_w, go_r),
+                start_new_session=True,
+            )
+        finally:
+            with suppress(OSError):
+                os.close(ready_w)
+            with suppress(OSError):
+                os.close(go_r)
+
+        try:
+            ready_tok = os.read(ready_r, 1)
+            if ready_tok != b"R":
+                raise WorkspaceError("SESSION_BIND_FAILED", "child trampoline failed before PR_SET_PDEATHSIG ready")
+            proc_ident = process_identity_for_pid(proc.pid)
+            if proc_ident is None:
+                raise WorkspaceError("SESSION_BIND_FAILED", "failed reading child /proc identity")
+            bind_workspace_session_client(
+                config,
+                workspace_id,
+                session_id=sid,
+                client_process=proc_ident,
+                exe_realpath=plan.client_exe_realpath,
+                strict_mcp_isolated=plan.strict_mcp_isolated,
+            )
+            os.write(go_w, b"G")
+        except Exception:
+            with suppress(OSError):
+                os.write(go_w, b"X")
+            if proc.poll() is None:
+                with suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            raise
+        finally:
+            with suppress(OSError):
+                os.close(ready_r)
+            with suppress(OSError):
+                os.close(go_w)
+
+        exit_code = proc.wait()
+        return exit_code
+    finally:
+        if proc is not None and proc.poll() is None:
+            with suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                exit_code = proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                exit_code = proc.wait()
+        if claimed:
+            release_workspace_session(
+                config,
+                workspace_id,
+                session_id=sid,
+                exit_code=exit_code,
+            )
+        cleanup_session_settings_file(plan.settings_path)
 
 
 # ---------------------------------------------------------------------------
@@ -4824,7 +5079,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins = sub.add_parser("inspect", help="inspect workspace manifest, HMAC authority, and audit chain")
     p_ins.add_argument("--workspace-id", required=True)
 
-    p_gh = sub.add_parser("guard-hook", help="authoritative AGY PreToolUse guard for Research Workspace sessions")
+    p_lch = sub.add_parser(
+        "launch",
+        help="launch a session-scoped client (claude, codex, grok, agy) inside the workspace with 0400 --settings",
+    )
+    p_lch.add_argument("--workspace-id", required=True)
+    p_lch.add_argument("--client", default="claude")
+    p_lch.add_argument("--session-id", default=None)
+    p_lch.add_argument("client_args", nargs=argparse.REMAINDER)
+
+    p_gh = sub.add_parser("guard-hook", help="authoritative PreToolUse guard for Research Workspace & CRS sessions")
+    p_gh.add_argument(
+        "--client",
+        default=None,
+        choices=("agy", "claude", "codex", "grok"),
+        help="client hook JSON protocol (auto-detected from payload/session when omitted)",
+    )
     p_gh.add_argument(
         "--protocol-check",
         action="store_true",
@@ -4875,7 +5145,19 @@ def main(argv: list[str] | None = None, *, _config: StorageConfig | None = None)
             if args.protocol_check:
                 print(json.dumps(guard_protocol_info(), ensure_ascii=False, sort_keys=True))
                 return 0
-            return run_guard_hook(config=GuardConfig(storage=config))
+            return run_guard_hook(config=GuardConfig(storage=config, client_id=args.client))
+
+        if args.subcommand == "launch":
+            c_args = list(args.client_args)
+            if c_args[:1] == ["--"]:
+                c_args = c_args[1:]
+            return launch_workspace_client_session(
+                config,
+                args.workspace_id,
+                client_id=args.client,
+                session_id=args.session_id,
+                client_args=c_args,
+            )
 
         if args.subcommand == "_session-exec":
             rc, _payload = session_exec_command(

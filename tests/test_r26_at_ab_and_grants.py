@@ -280,17 +280,29 @@ class TestR26AtABAndGrants(unittest.TestCase):
         (repo_dir / "README.md").write_text("# Demo\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True)
         subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "init"], check=True)
-        cont_res = ad.continue_task(
-            self.config,
-            from_session_id="bare-old-session",
-            new_task_id="task-cont-001",
-            to_mode="canonical-readonly",
-            client_id="agy",
-            repo_path=repo_dir,
-            continued_from_delivery_ids=[did],
-            continued_from_provider_ancestor=old_prov,
-            summary="Lawful continuation of bare session delivery",
-        )
+        from agent_toolchain import agent_session as ags
+
+        with mock.patch.object(
+            ags,
+            "verify_agy_research_preflight",
+            return_value={
+                "ok": True,
+                "agy_version": "1.5.20",
+                "agy_realpath": "/usr/local/bin/agy",
+                "hook_fingerprint": "unit-fp",
+            },
+        ):
+            cont_res = ad.continue_task(
+                self.config,
+                from_session_id="bare-old-session",
+                new_task_id="task-cont-001",
+                to_mode="canonical-readonly",
+                client_id="agy",
+                repo_path=repo_dir,
+                continued_from_delivery_ids=[did],
+                continued_from_provider_ancestor=old_prov,
+                summary="Lawful continuation of bare session delivery",
+            )
         new_task = cont_res["task"]
         # Simulate new strict_crs session admitted for task-cont-001 under a NEW provider PID (pid=999)
         active_sess = {

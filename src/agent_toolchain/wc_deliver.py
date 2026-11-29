@@ -846,7 +846,7 @@ def submit(a: argparse.Namespace) -> None:
                 "--summary",
             ],
             "publish_existing_branch",
-            session,
+            None,
         )
     elif remote_oid == head:
         print(f"remote branch {a.remote}/{branch} already at HEAD {head[:12]}; skipping push", flush=True)

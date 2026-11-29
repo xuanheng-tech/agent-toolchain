@@ -4,6 +4,14 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.4 - 2026-11-30
+
+- Fixed (AT-A): replaced ephemeral CLI-PID creator binding in `bare_client_session` with kernel-verified `/proc` native Provider ancestor identity (`agy`/`claude`/`codex`/`grok`, rejecting generic shells, `python`, `systemd`, `init`, `tmux`, `screen`, `sshd`, forbidden `qoder-cn`, and self-reported `session_id` env) persisted in `caller_binding.provider_ancestor`, enabling cross-CLI `request -> status/list/recover/same-key idempotent retry` for the same live Agent while denying other Agents and plain shells, plus lawful host-signed `continue_task` recovery continuity (`continued_from_delivery_ids` / `continued_from_provider_ancestor`).
+- Fixed (AT-B): `_resolve_delivery_principal` now fails closed (`UNTRUSTED_CALLER_CONTEXT`) whenever a Controller-managed linked worktree receives explicit `host-check` refusal, expired/wrong lease or holder, missing allocation, failed lineage, or explicit linked-worktree `describe` error, eliminating implicit fallback to `bare_client_session` while preserving genuine bare canonical/off-repo sessions.
+- Added: machine-executable `drive-grant/v1` enforcement (`allowed_clients`, `allowed_source_roots` + `allow_task_outbox`, `allowed_task_id_patterns`, exact one-shot `pinned_source_file` with `path`/`sha256`/`size_bytes`/`single_use`, and explicit `quota_scope="per_delivery"`) intersected across `task scope ∩ provider permissions ∩ grant source scope ∩ target folder grant` with full revocation propagation and 100% backward compatibility with existing signed HMAC grants, exposed on `agent-session grant register`.
+- Fixed (Track 0): `continue_task` now queries `worktree-controller integration-queue --repo <repo> --all --json` as fallback to populate `reference_handoff.integration_intent` accurately and emits `lawful_continuation_path` in `task-continuation-brief/v1`.
+- Added (Track C): real multi-client adapter layer (`src/agent_toolchain/client_adapters.py`), full Claude Code `2.1.332` `PreToolUse` protocol enforcement across all tool classes in `research_guard.py` (with `0400` session-scoped `--settings` + `--strict-mcp-config`, `sandbox.enabled=false`, zero mutation of global `~/.claude/settings.json`), `launch_workspace_client_session` in `research_workspace.py`, Codex & Grok adapter/lineage/recovery wiring, and enriched 7-capability `agent-session clients` matrix keeping unaccepted client modes honestly at `pending_acceptance` and `qoder-cn` strictly forbidden.
+
 ## 1.4.3 - 2026-11-29
 
 - Fixed: unified `task-admission/v1` source-root resolution in `artifact_delivery.py` (`_resolve_admitted_task_source_roots`) to reuse formal `task_mode`, `write_scope.{outbox_dir,outbox_dev,outbox_ino}`, and `repository_scope.worktree_path` fields, validating task state and outbox `(st_dev, st_ino)` against directory replacement while retaining legacy record compatibility.

@@ -54,6 +54,7 @@ from typing import Any
 
 from agent_toolchain import __version__
 from agent_toolchain import artifact_delivery as delivery
+from agent_toolchain import client_adapters as adapters
 from agent_toolchain.research_egress import (
     DEFAULT_UPSTREAM_MODEL_PROXY,
     EphemeralModelConnectProxy,
@@ -292,11 +293,39 @@ def _launch_canonical_readonly(
         raise SessionError("INVALID_PATH", f"target path must be a directory: {resolved}")
     _validate_canonical_client_args(client_args)
     if client != "agy":
-        raise SessionError(
-            "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH",
-            f"client {client!r} canonical-readonly launch is not wired in agent-session yet",
-            extra={"client": client, "status": "pending_acceptance"},
+        gov_root = Path(os.environ.get("AGENT_TOOLCHAIN_GOVERNANCE_DIR") or (Path.home() / ".local/state/agent-toolchain/governance/v1"))
+        matrix = adapters.build_seven_capability_client_matrix(gov_root)
+        c_status = (
+            (matrix.get(client) or {})
+            .get("capabilities", {})
+            .get("canonical_readonly", {})
+            .get("verification_status")
         )
+        if c_status != "e2e_verified" and not getattr(config, "allow_pending_client_launch", False):
+            raise SessionError(
+                "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH",
+                f"client {client!r} canonical-readonly launch is pending acceptance; adapter code is implemented and awaits real-client L4 verification",
+                extra={"client": client, "status": "pending_acceptance", "adapter_implemented": True},
+            )
+        sid_c = f"crs-{client}-{secrets.token_hex(8)}"
+        plan = adapters.build_client_launch_plan(
+            client_id=client,
+            session_mode="canonical-readonly",
+            session_id=sid_c,
+            state_root=config.storage.state_root,
+            working_dir=resolved,
+            guard_hook_bin=config.expected_rw_bin,
+            additional_read_dirs=(),
+            client_args=client_args,
+        )
+        try:
+            if config.delegated_runner is not None:
+                return config.delegated_runner(plan.argv, resolved, plan.env)
+            proc_c = subprocess.run(plan.argv, cwd=str(resolved), env=plan.env, check=False)
+            return proc_c.returncode
+        finally:
+            if plan.settings_path is not None:
+                adapters.cleanup_session_settings_file(plan.settings_path)
     launcher = config.agy_worktree_bin
     if not launcher.is_file() or not os.access(launcher, os.X_OK):
         raise SessionError("LAUNCHER_UNAVAILABLE", f"agy-worktree launcher unavailable: {launcher}")
@@ -846,11 +875,33 @@ def _launch_research_workspace(
     config: SessionLaunchConfig,
 ) -> int:
     if client in PENDING_RESEARCH_CLIENTS:
-        raise SessionError(
-            "CLIENT_UNSUPPORTED_FOR_RESEARCH_LAUNCH",
-            f"client {client!r} outer Research Workspace launch is pending acceptance; only 'agy' is supported",
-            extra={"client": client, "status": "pending_acceptance"},
+        gov_root = Path(os.environ.get("AGENT_TOOLCHAIN_GOVERNANCE_DIR") or (Path.home() / ".local/state/agent-toolchain/governance/v1"))
+        matrix = adapters.build_seven_capability_client_matrix(gov_root)
+        c_status = (
+            (matrix.get(client) or {})
+            .get("capabilities", {})
+            .get("research_workspace", {})
+            .get("verification_status")
         )
+        if c_status != "e2e_verified" and not getattr(config, "allow_pending_client_launch", False):
+            raise SessionError(
+                "CLIENT_UNSUPPORTED_FOR_RESEARCH_LAUNCH",
+                f"client {client!r} outer Research Workspace launch is pending acceptance; only 'agy' is enabled by default",
+                extra={"client": client, "status": "pending_acceptance", "adapter_implemented": True},
+            )
+        from agent_toolchain.research_workspace import launch_workspace_client_session
+
+        try:
+            return launch_workspace_client_session(
+                config.storage,
+                workspace_id or "",
+                client_id=client,
+                session_id=session_id,
+                client_args=client_args,
+                guard_hook_bin=config.expected_rw_bin,
+            )
+        except WorkspaceError as exc:
+            raise SessionError(exc.code, exc.reason, exit_code=exc.exit_code) from exc
     if not workspace_id:
         raise SessionError("MISSING_WORKSPACE_ID", "--workspace-id is required for research-workspace mode")
     _validate_research_agy_args(client_args)
@@ -1086,11 +1137,50 @@ def _launch_governed_canonical_readonly(
         if sub_res.is_dir():
             launch_cwd = sub_res
     if client != "agy":
-        raise SessionError(
-            "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH",
-            f"client {client!r} canonical-readonly launch is not wired in agent-session yet",
-            extra={"client": client, "status": "pending_acceptance"},
+        gov_root = Path(os.environ.get("AGENT_TOOLCHAIN_GOVERNANCE_DIR") or (Path.home() / ".local/state/agent-toolchain/governance/v1"))
+        matrix = adapters.build_seven_capability_client_matrix(gov_root)
+        c_status = (
+            (matrix.get(client) or {})
+            .get("capabilities", {})
+            .get("canonical_readonly", {})
+            .get("verification_status")
         )
+        if c_status != "e2e_verified" and not getattr(config, "allow_pending_client_launch", False):
+            raise SessionError(
+                "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH",
+                f"client {client!r} canonical-readonly launch is pending acceptance; adapter code is implemented and awaits real-client L4 verification",
+                extra={"client": client, "status": "pending_acceptance", "adapter_implemented": True},
+            )
+        resolved_outbox_pending: Path | None = None
+        if outbox_dir is not None:
+            try:
+                resolved_outbox_pending = _validate_outbox_safe_for_canonical(
+                    outbox_dir,
+                    resolved,
+                    (config.storage.state_root,),
+                )
+            except (OSError, ValueError, WorkspaceError) as exc:
+                reason = exc.reason if isinstance(exc, WorkspaceError) else str(exc)
+                raise SessionError("OUTBOX_UNSAFE", f"unsafe canonical-readonly outbox_dir: {reason}") from exc
+        sid_c = session_id or f"crs-{client}-{secrets.token_hex(8)}"
+        plan = adapters.build_client_launch_plan(
+            client_id=client,
+            session_mode="canonical-readonly",
+            session_id=sid_c,
+            state_root=config.storage.state_root,
+            working_dir=launch_cwd,
+            guard_hook_bin=config.expected_rw_bin,
+            additional_read_dirs=(resolved_outbox_pending,) if resolved_outbox_pending is not None else (),
+            client_args=client_args,
+        )
+        try:
+            if config.delegated_runner is not None:
+                return config.delegated_runner(plan.argv, launch_cwd, plan.env)
+            proc_c = subprocess.run(plan.argv, cwd=str(launch_cwd), env=plan.env, check=False)
+            return proc_c.returncode
+        finally:
+            if plan.settings_path is not None:
+                adapters.cleanup_session_settings_file(plan.settings_path)
     _validate_canonical_client_args(client_args)
     _validate_research_agy_args(client_args)
 
@@ -1811,7 +1901,14 @@ def _dispatch_subcommand(
         if args.verb == "clients":
             print(
                 json.dumps(
-                    {"ok": True, "command": "clients", "clients": delivery.client_compatibility_matrix()},
+                    {
+                        "ok": True,
+                        "command": "clients",
+                        "clients": delivery.client_compatibility_matrix(),
+                        "seven_capability_matrix": adapters.build_seven_capability_client_matrix(
+                            gcfg.governance_root
+                        ),
+                    },
                     ensure_ascii=False,
                     sort_keys=True,
                 )
