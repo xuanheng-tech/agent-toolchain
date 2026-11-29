@@ -1644,6 +1644,15 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--prefix", required=True)
     p_gr.add_argument("--folder-id", required=True)
     p_gr.add_argument("--allow-mode", action="append", choices=delivery.DELIVERY_SOURCE_MODES, default=None)
+    p_gr.add_argument("--allowed-client", action="append", default=None)
+    p_gr.add_argument("--allowed-source-root", action="append", default=None)
+    p_gr.add_argument("--allow-task-outbox", dest="allow_task_outbox", action="store_true", default=True)
+    p_gr.add_argument("--no-task-outbox", dest="allow_task_outbox", action="store_false")
+    p_gr.add_argument("--allowed-task-pattern", action="append", default=None)
+    p_gr.add_argument("--pin-source-file", default=None)
+    p_gr.add_argument("--pin-source-sha256", default=None)
+    p_gr.add_argument("--pin-source-size", type=int, default=None)
+    p_gr.add_argument("--single-use", action="store_true", default=False)
     p_gr.add_argument("--max-file-bytes", type=int, default=50 * 1024 * 1024)
     p_gr.add_argument("--max-total-bytes", type=int, default=200 * 1024 * 1024)
     p_gr.add_argument("--note", default="")
@@ -1973,12 +1982,31 @@ def _dispatch_subcommand(
 
         if args.verb == "grant":
             if args.grant_action == "register":
+                pin_spec: dict[str, Any] | None = None
+                pin_args = (args.pin_source_file, args.pin_source_sha256, args.pin_source_size)
+                if any(x is not None for x in pin_args) or args.single_use:
+                    if not (args.pin_source_file and args.pin_source_sha256 and args.pin_source_size is not None):
+                        raise SessionError(
+                            "INVALID_DRIVE_GRANT",
+                            "--pin-source-file, --pin-source-sha256, and --pin-source-size must all be provided together",
+                        )
+                    pin_spec = {
+                        "path": args.pin_source_file,
+                        "sha256": args.pin_source_sha256,
+                        "size_bytes": args.pin_source_size,
+                        "single_use": True,
+                    }
                 res = delivery.register_drive_grant(
                     gcfg,
                     grant_id=args.grant_id,
                     prefix=args.prefix,
                     folder_id=args.folder_id,
                     allowed_modes=args.allow_mode,
+                    allowed_clients=args.allowed_client,
+                    allowed_source_roots=args.allowed_source_root,
+                    allow_task_outbox=args.allow_task_outbox,
+                    allowed_task_id_patterns=args.allowed_task_pattern,
+                    pinned_source_file=pin_spec,
                     max_file_bytes=args.max_file_bytes,
                     max_total_bytes=args.max_total_bytes,
                     note=args.note,

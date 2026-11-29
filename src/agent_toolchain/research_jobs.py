@@ -458,6 +458,16 @@ def _resolve_policy_drive_grant_effective(
                 "MODE_NOT_ALLOWED_BY_GRANT",
                 f"linked drive-grant/v1 {gid!r} does not permit 'research-workspace' mode",
             )
+        grant_clients = gbody.get("allowed_clients")
+        if isinstance(grant_clients, list) and grant_clients:
+            pol_clients = {str(c).strip().lower() for c in (policy.get("allowed_clients") or []) if str(c).strip()}
+            disallowed = sorted(pol_clients - set(grant_clients))
+            if disallowed:
+                raise JobError(
+                    "CLIENT_NOT_ALLOWED_BY_GRANT",
+                    f"policy {policy.get('policy_id')!r} allowed_clients {disallowed!r} not permitted by "
+                    f"linked drive-grant/v1 {gid!r} (allowed: {grant_clients})",
+                )
         max_file = int(dgr.get("max_file_bytes", gbody.get("max_file_bytes", 0)))
         max_total = int(dgr.get("max_total_bytes", gbody.get("max_total_bytes", 0)))
         if max_file > int(gbody.get("max_file_bytes", 0)) or max_total > int(gbody.get("max_total_bytes", 0)):
@@ -479,6 +489,7 @@ def _resolve_policy_drive_grant_effective(
             "denied_folder_ids": denied_ids,
             "max_file_bytes": max_file,
             "max_total_bytes": max_total,
+            "quota_scope": str(gbody.get("quota_scope") or _ad.DRIVE_GRANT_QUOTA_SCOPE),
             "drive_grant_id": gid,
             "drive_grant_sha256": str(grec["grant_sha256"]),
             "governance_root": str(groot),
@@ -512,6 +523,16 @@ def _resolve_policy_drive_grant_effective(
                     "MODE_NOT_ALLOWED_BY_GRANT",
                     f"linked drive-grant/v1 {dpg['drive_grant_id']!r} does not permit 'research-workspace' mode",
                 )
+            grant_clients = gbody.get("allowed_clients")
+            if isinstance(grant_clients, list) and grant_clients:
+                pol_clients = {str(c).strip().lower() for c in (policy.get("allowed_clients") or []) if str(c).strip()}
+                disallowed = sorted(pol_clients - set(grant_clients))
+                if disallowed:
+                    raise JobError(
+                        "CLIENT_NOT_ALLOWED_BY_GRANT",
+                        f"policy {policy.get('policy_id')!r} allowed_clients {disallowed!r} not permitted by "
+                        f"linked drive-grant/v1 {dpg['drive_grant_id']!r} (allowed: {grant_clients})",
+                    )
             if int(dpg.get("max_file_bytes", 0)) > int(gbody.get("max_file_bytes", 0)) or int(
                 dpg.get("max_total_bytes", 0)
             ) > int(gbody.get("max_total_bytes", 0)):
@@ -680,6 +701,15 @@ def register_policy(config: JobStorageConfig, raw_policy: dict[str, Any]) -> dic
                 "MODE_NOT_ALLOWED_BY_GRANT",
                 f"referenced drive-grant/v1 {ref_gid!r} does not allow 'research-workspace' mode",
             )
+        grant_clients = gbody.get("allowed_clients")
+        if isinstance(grant_clients, list) and grant_clients:
+            disallowed = sorted(set(allowed_clients) - set(grant_clients))
+            if disallowed:
+                raise JobError(
+                    "CLIENT_NOT_ALLOWED_BY_GRANT",
+                    f"policy allowed_clients {disallowed!r} not permitted by referenced drive-grant/v1 {ref_gid!r} "
+                    f"(allowed: {grant_clients})",
+                )
         subdir_pattern = str(drive_grant_ref_raw.get("allowed_subdir_pattern") or "").strip()
         if not subdir_pattern:
             raise JobError("INVALID_POLICY", "drive_grant_ref.allowed_subdir_pattern is required")
@@ -821,6 +851,15 @@ def register_policy(config: JobStorageConfig, raw_policy: dict[str, Any]) -> dic
                     "MODE_NOT_ALLOWED_BY_GRANT",
                     f"referenced drive-grant/v1 {linked_gid!r} does not allow 'research-workspace' mode",
                 )
+            grant_clients = gbody.get("allowed_clients")
+            if isinstance(grant_clients, list) and grant_clients:
+                disallowed = sorted(set(allowed_clients) - set(grant_clients))
+                if disallowed:
+                    raise JobError(
+                        "CLIENT_NOT_ALLOWED_BY_GRANT",
+                        f"policy allowed_clients {disallowed!r} not permitted by referenced drive-grant/v1 "
+                        f"{linked_gid!r} (allowed: {grant_clients})",
+                    )
             if max_dlv_file > int(gbody.get("max_file_bytes", 0)) or max_dlv_total > int(
                 gbody.get("max_total_bytes", 0)
             ):

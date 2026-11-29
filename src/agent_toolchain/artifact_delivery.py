@@ -178,6 +178,7 @@ class GovernanceConfig:
     wc_describe_runner: Callable[[Path], dict[str, Any]] | None = None
     wc_host_check_runner: Callable[[Path], dict[str, Any]] | None = None
     wc_status_runner: Callable[[Path], dict[str, Any]] | None = None
+    wc_integration_queue_runner: Callable[[Path], dict[str, Any] | list[dict[str, Any]] | None] | None = None
     wc_resume_runner: Callable[[Path, Path, int, str], dict[str, Any]] | None = None
     agy_preflight_runner: Callable[[], dict[str, Any]] | None = None
     rclone_available_check: Callable[[], tuple[bool, str | None]] | None = None
@@ -468,6 +469,51 @@ def _run_wc_status(repo_path: Path, config: GovernanceConfig) -> dict[str, Any] 
     return payload if isinstance(payload, dict) else None
 
 
+def _run_wc_integration_queue(repo_path: Path, config: GovernanceConfig) -> list[dict[str, Any]]:
+    """Query `worktree-controller integration-queue --repo <repo> --all --json` for queued intents."""
+    raw_payload: Any = None
+    if config.wc_integration_queue_runner is not None:
+        raw_payload = config.wc_integration_queue_runner(repo_path)
+    else:
+        try:
+            wc_bin = rw._wc_bin(config.storage)
+        except rw.WorkspaceError:
+            return []
+        proc = subprocess.run(
+            [wc_bin, "integration-queue", "--repo", str(repo_path), "--all", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        try:
+            raw_payload = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return []
+
+    if isinstance(raw_payload, list):
+        return [row for row in raw_payload if isinstance(row, dict)]
+    if isinstance(raw_payload, dict):
+        for key in ("intents", "items", "queue", "integration_intents"):
+            val = raw_payload.get(key)
+            if isinstance(val, list):
+                return [row for row in val if isinstance(row, dict)]
+    return []
+
+
+def _normalize_integration_intent_summary(row: dict[str, Any]) -> dict[str, Any]:
+    """Extract canonical integration_intent summary fields while preserving original row keys."""
+    summary: dict[str, Any] = dict(row)
+    intent_id = row.get("intent_id") or row.get("id")
+    status = row.get("status") or row.get("state")
+    authority_key = row.get("authority_key")
+    summary["intent_id"] = str(intent_id) if intent_id is not None else None
+    summary["status"] = str(status) if status is not None else None
+    summary["authority_key"] = str(authority_key) if authority_key is not None else None
+    return summary
+
+
 def _run_wc_resume(
     repo_path: Path,
     worktree_path: Path,
@@ -670,6 +716,114 @@ def _grant_lock_path(gov_root: Path) -> Path:
     return _grants_dir(gov_root) / "grants.lock"
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+DRIVE_GRANT_QUOTA_SCOPE = "per_delivery"
+
+
+def _normalize_grant_allowed_clients(allowed_clients: list[str] | None) -> list[str] | None:
+    if allowed_clients is None:
+        return None
+    if not isinstance(allowed_clients, list) or not allowed_clients:
+        raise GovernanceError("INVALID_DRIVE_GRANT", "allowed_clients must be a non-empty list when specified")
+    out: list[str] = []
+    for raw in allowed_clients:
+        if not isinstance(raw, str) or not raw.strip():
+            raise GovernanceError("INVALID_DRIVE_GRANT", f"invalid client in allowed_clients: {raw!r}")
+        cid = raw.strip().lower()
+        if cid in rw.FORBIDDEN_CLIENTS or cid not in rw.ALLOWED_CLIENTS:
+            raise GovernanceError(
+                "INVALID_DRIVE_GRANT",
+                f"unsupported or forbidden client {cid!r} in drive grant allowed_clients",
+            )
+        if cid not in out:
+            out.append(cid)
+    return sorted(out)
+
+
+def _normalize_grant_allowed_source_roots(
+    allowed_source_roots: list[str] | None,
+    *,
+    extra_forbidden_roots: tuple[Path, ...] = (),
+) -> list[str] | None:
+    if allowed_source_roots is None:
+        return None
+    if not isinstance(allowed_source_roots, list) or not allowed_source_roots:
+        raise GovernanceError("INVALID_DRIVE_GRANT", "allowed_source_roots must be a non-empty list when specified")
+    out: list[str] = []
+    for raw in allowed_source_roots:
+        if not isinstance(raw, str) or not raw.strip() or _has_control_or_shell_meta(raw):
+            raise GovernanceError("INVALID_DRIVE_GRANT", f"invalid source root in drive grant: {raw!r}")
+        rp = Path(os.path.expanduser(raw.strip())).resolve(strict=False)
+        if not rp.is_absolute() or rp == Path("/"):
+            raise GovernanceError("INVALID_DRIVE_GRANT", f"drive grant source root must be non-root absolute: {raw!r}")
+        if is_protected_or_sensitive_path(rp, extra_forbidden_roots=extra_forbidden_roots):
+            raise GovernanceError("SENSITIVE_CONTENT_BLOCKED", f"protected/sensitive path forbidden as grant source root: {rp}")
+        rstr = str(rp)
+        if rstr not in out:
+            out.append(rstr)
+    return sorted(out)
+
+
+def _normalize_grant_task_id_patterns(allowed_task_id_patterns: list[str] | None) -> list[str] | None:
+    if allowed_task_id_patterns is None:
+        return None
+    if not isinstance(allowed_task_id_patterns, list) or not allowed_task_id_patterns:
+        raise GovernanceError("INVALID_DRIVE_GRANT", "allowed_task_id_patterns must be a non-empty list when specified")
+    out: list[str] = []
+    for raw in allowed_task_id_patterns:
+        if not isinstance(raw, str) or not raw.strip():
+            raise GovernanceError("INVALID_DRIVE_GRANT", f"empty regex in allowed_task_id_patterns: {raw!r}")
+        pat = raw.strip()
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            raise GovernanceError("INVALID_DRIVE_GRANT", f"invalid regex {pat!r} in allowed_task_id_patterns: {exc}") from exc
+        if pat not in out:
+            out.append(pat)
+    return out
+
+
+def _normalize_grant_pinned_source_file(
+    pinned_source_file: dict[str, Any] | None,
+    *,
+    max_file_bytes: int,
+    max_total_bytes: int,
+    extra_forbidden_roots: tuple[Path, ...] = (),
+) -> dict[str, Any] | None:
+    if pinned_source_file is None:
+        return None
+    if not isinstance(pinned_source_file, dict):
+        raise GovernanceError("INVALID_DRIVE_GRANT", "pinned_source_file must be an object")
+    raw_path = pinned_source_file.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip() or _has_control_or_shell_meta(raw_path):
+        raise GovernanceError("INVALID_DRIVE_GRANT", "pinned_source_file.path must be a clean file path")
+    resolved = Path(os.path.expanduser(raw_path.strip())).resolve(strict=False)
+    if not resolved.is_absolute() or resolved == Path("/") or ".git" in resolved.parts:
+        raise GovernanceError("INVALID_DRIVE_GRANT", f"pinned_source_file.path is invalid: {raw_path!r}")
+    if is_protected_or_sensitive_path(resolved, extra_forbidden_roots=extra_forbidden_roots):
+        raise GovernanceError("SENSITIVE_CONTENT_BLOCKED", f"pinned_source_file.path is protected/sensitive: {resolved}")
+    raw_sha = str(pinned_source_file.get("sha256") or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(raw_sha):
+        raise GovernanceError("INVALID_DRIVE_GRANT", "pinned_source_file.sha256 must be a 64-char lowercase hex digest")
+    raw_size = pinned_source_file.get("size_bytes")
+    if type(raw_size) is not int or raw_size < 0:
+        raise GovernanceError("INVALID_DRIVE_GRANT", "pinned_source_file.size_bytes must be a non-negative integer")
+    if raw_size > max_file_bytes or raw_size > max_total_bytes:
+        raise GovernanceError(
+            "INVALID_DRIVE_GRANT",
+            f"pinned_source_file.size_bytes ({raw_size}) exceeds grant byte limits ({max_file_bytes}/{max_total_bytes})",
+        )
+    single_use = pinned_source_file.get("single_use", True)
+    if not isinstance(single_use, bool):
+        raise GovernanceError("INVALID_DRIVE_GRANT", "pinned_source_file.single_use must be a boolean")
+    return {
+        "path": str(resolved),
+        "sha256": raw_sha,
+        "size_bytes": raw_size,
+        "single_use": single_use,
+    }
+
+
 def register_drive_grant(
     config: GovernanceConfig,
     *,
@@ -677,6 +831,11 @@ def register_drive_grant(
     prefix: str,
     folder_id: str,
     allowed_modes: list[str] | None = None,
+    allowed_clients: list[str] | None = None,
+    allowed_source_roots: list[str] | None = None,
+    allow_task_outbox: bool = True,
+    allowed_task_id_patterns: list[str] | None = None,
+    pinned_source_file: dict[str, Any] | None = None,
     max_file_bytes: int = rw.DEFAULT_MAX_FILE_BYTES,
     max_total_bytes: int = rw.DEFAULT_MAX_TOTAL_BYTES,
     note: str = "",
@@ -708,13 +867,38 @@ def register_drive_grant(
         raise GovernanceError(exc.code, exc.reason) from exc
     assert built is not None
 
+    extra_forbidden = (config.governance_root, config.storage.state_root)
+    norm_clients = _normalize_grant_allowed_clients(allowed_clients)
+    norm_roots = _normalize_grant_allowed_source_roots(
+        allowed_source_roots, extra_forbidden_roots=extra_forbidden
+    )
+    norm_task_patterns = _normalize_grant_task_id_patterns(allowed_task_id_patterns)
+    norm_pin = _normalize_grant_pinned_source_file(
+        pinned_source_file,
+        max_file_bytes=int(built["max_file_bytes"]),
+        max_total_bytes=int(built["max_total_bytes"]),
+        extra_forbidden_roots=extra_forbidden,
+    )
+
     key = _ensure_gov_key(config.governance_root)
     gpath = _grant_path(config.governance_root, gid)
     now = rw._now_iso()
-    grant_body = {
+    grant_body: dict[str, Any] = {
         **built,
         "allowed_modes": sorted(set(modes)),
+        "quota_scope": DRIVE_GRANT_QUOTA_SCOPE,
     }
+    if norm_clients is not None:
+        grant_body["allowed_clients"] = norm_clients
+    if norm_roots is not None:
+        grant_body["allowed_source_roots"] = norm_roots
+        grant_body["allow_task_outbox"] = bool(allow_task_outbox)
+    elif not allow_task_outbox:
+        grant_body["allow_task_outbox"] = False
+    if norm_task_patterns is not None:
+        grant_body["allowed_task_id_patterns"] = norm_task_patterns
+    if norm_pin is not None:
+        grant_body["pinned_source_file"] = norm_pin
     grant_sha = rw.compute_grant_sha256(grant_body)
 
     with rw._file_lock(_grant_lock_path(config.governance_root)):
@@ -749,6 +933,12 @@ def register_drive_grant(
                 "allowed_prefix": built["allowed_prefix"],
                 "target_folder_id": built["target_folder_id"],
                 "allowed_modes": grant_body["allowed_modes"],
+                "allowed_clients": norm_clients,
+                "allowed_source_roots": norm_roots,
+                "allow_task_outbox": bool(allow_task_outbox),
+                "allowed_task_id_patterns": norm_task_patterns,
+                "pinned_source_file": norm_pin,
+                "quota_scope": DRIVE_GRANT_QUOTA_SCOPE,
                 "grant_sha256": grant_sha,
             },
         )
@@ -801,7 +991,152 @@ def load_and_verify_drive_grant(
             "DRIVE_GRANT_REVOKED",
             f"Drive grant {gid!r} is not ACTIVE (status={record.get('status')!r})",
         )
+    # Validate optional machine-executable constraint schemas if present (never mutating legacy grants).
+    if "allowed_clients" in grant and grant["allowed_clients"] is not None:
+        _normalize_grant_allowed_clients(grant["allowed_clients"])
+    if "allowed_source_roots" in grant and grant["allowed_source_roots"] is not None:
+        _normalize_grant_allowed_source_roots(grant["allowed_source_roots"])
+    if "allow_task_outbox" in grant and not isinstance(grant["allow_task_outbox"], bool):
+        raise GovernanceError("GRANT_AUTH_INVALID", f"Drive grant {gid!r} has invalid allow_task_outbox")
+    if "allowed_task_id_patterns" in grant and grant["allowed_task_id_patterns"] is not None:
+        _normalize_grant_task_id_patterns(grant["allowed_task_id_patterns"])
+    if "pinned_source_file" in grant and grant["pinned_source_file"] is not None:
+        _normalize_grant_pinned_source_file(
+            grant["pinned_source_file"],
+            max_file_bytes=int(grant.get("max_file_bytes", rw.DEFAULT_MAX_FILE_BYTES)),
+            max_total_bytes=int(grant.get("max_total_bytes", rw.DEFAULT_MAX_TOTAL_BYTES)),
+        )
     return record
+
+
+def _check_single_use_grant_not_exhausted(
+    config: GovernanceConfig,
+    *,
+    grant_id: str,
+    grant_dict: dict[str, Any],
+    exclude_delivery_id: str | None = None,
+) -> None:
+    pin = grant_dict.get("pinned_source_file")
+    if not isinstance(pin, dict) or not pin.get("single_use", True):
+        return
+    for existing in _list_all_deliveries_unchecked(config):
+        if existing.get("drive_grant_id") != grant_id:
+            continue
+        if exclude_delivery_id and str(existing.get("delivery_id") or "") == exclude_delivery_id:
+            continue
+        if existing.get("status") == "VERIFIED_DELIVERED":
+            raise GovernanceError(
+                "SINGLE_USE_GRANT_EXHAUSTED",
+                f"single-use drive-grant/v1 {grant_id!r} was already consumed by VERIFIED_DELIVERED "
+                f"delivery {existing.get('delivery_id')!r}",
+            )
+
+
+def _enforce_drive_grant_constraints(
+    config: GovernanceConfig,
+    *,
+    grant_id: str,
+    grant_dict: dict[str, Any],
+    principal_type: str,
+    client_id: str,
+    source_mode: str,
+    admitted_task_id: str | None = None,
+    task_key: str | None = None,
+    source_files: list[dict[str, Any]] | None = None,
+    task_outbox_root: Path | None = None,
+    exclude_delivery_id: str | None = None,
+) -> None:
+    """Enforce machine-executable drive-grant/v1 constraints (mode, client, source roots, task patterns, pin)."""
+    if source_mode not in set(grant_dict.get("allowed_modes") or []):
+        raise GovernanceError(
+            "MODE_NOT_ALLOWED_BY_GRANT",
+            f"drive-grant/v1 {grant_id!r} does not permit mode {source_mode!r}",
+        )
+
+    grant_clients = grant_dict.get("allowed_clients")
+    if isinstance(grant_clients, list) and grant_clients:
+        norm_cid = str(client_id or "").strip().lower()
+        if principal_type != "host_admin" and norm_cid not in set(grant_clients):
+            raise GovernanceError(
+                "CLIENT_NOT_ALLOWED_BY_GRANT",
+                f"drive-grant/v1 {grant_id!r} does not permit client/provider {norm_cid!r} "
+                f"(allowed: {grant_clients})",
+            )
+
+    task_patterns = grant_dict.get("allowed_task_id_patterns")
+    if isinstance(task_patterns, list) and task_patterns:
+        candidates = [
+            c.strip()
+            for c in (admitted_task_id, task_key)
+            if isinstance(c, str) and c.strip()
+        ]
+        if not candidates:
+            raise GovernanceError(
+                "TASK_NOT_ALLOWED_BY_GRANT",
+                f"drive-grant/v1 {grant_id!r} requires a verified task matching {task_patterns!r}; "
+                "un-admitted/no-task requests are denied",
+            )
+        if not any(re.search(pat, cand) for pat in task_patterns for cand in candidates):
+            raise GovernanceError(
+                "TASK_NOT_ALLOWED_BY_GRANT",
+                f"verified task {candidates!r} does not match drive-grant/v1 {grant_id!r} "
+                f"allowed_task_id_patterns {task_patterns!r}",
+            )
+
+    if source_files is not None:
+        grant_roots_raw = grant_dict.get("allowed_source_roots")
+        allow_outbox = bool(grant_dict.get("allow_task_outbox", True))
+        if isinstance(grant_roots_raw, list) and grant_roots_raw:
+            eff_grant_roots = [Path(r).expanduser().resolve(strict=False) for r in grant_roots_raw]
+            if allow_outbox and task_outbox_root is not None:
+                eff_grant_roots.append(task_outbox_root.resolve(strict=False))
+            for fmeta in source_files:
+                sp = Path(str(fmeta.get("source_path") or "")).resolve(strict=False)
+                _ensure_path_within_roots(
+                    sp,
+                    eff_grant_roots,
+                    code="DELIVER_SOURCE_OUTSIDE_GRANT_SCOPE",
+                    label=f"source file (grant {grant_id!r})",
+                )
+        elif not allow_outbox and task_outbox_root is not None:
+            ob_resolved = task_outbox_root.resolve(strict=False)
+            for fmeta in source_files:
+                sp = Path(str(fmeta.get("source_path") or "")).resolve(strict=False)
+                if sp != ob_resolved and sp.is_relative_to(ob_resolved):
+                    raise GovernanceError(
+                        "DELIVER_SOURCE_OUTSIDE_GRANT_SCOPE",
+                        f"drive-grant/v1 {grant_id!r} forbids task outbox delivery (allow_task_outbox=False)",
+                    )
+
+        pin = grant_dict.get("pinned_source_file")
+        if isinstance(pin, dict):
+            if len(source_files) != 1:
+                raise GovernanceError(
+                    "PINNED_SOURCE_MISMATCH",
+                    f"pinned drive-grant/v1 {grant_id!r} requires exactly 1 file (got {len(source_files)})",
+                )
+            fmeta = source_files[0]
+            actual_path = str(Path(str(fmeta.get("source_path") or "")).resolve(strict=False))
+            expected_path = str(Path(str(pin["path"])).expanduser().resolve(strict=False))
+            actual_sha = str(fmeta.get("sha256") or "").strip().lower()
+            actual_size = int(fmeta.get("bytes", -1))
+            if (
+                actual_path != expected_path
+                or actual_sha != str(pin["sha256"]).lower()
+                or actual_size != int(pin["size_bytes"])
+            ):
+                raise GovernanceError(
+                    "PINNED_SOURCE_MISMATCH",
+                    f"source file does not match pinned_source_file on drive-grant/v1 {grant_id!r} "
+                    f"(expected path={expected_path!r}, sha256={pin['sha256']}, bytes={pin['size_bytes']}; "
+                    f"got path={actual_path!r}, sha256={actual_sha}, bytes={actual_size})",
+                )
+            _check_single_use_grant_not_exhausted(
+                config,
+                grant_id=grant_id,
+                grant_dict=grant_dict,
+                exclude_delivery_id=exclude_delivery_id,
+            )
 
 
 def list_drive_grants(config: GovernanceConfig) -> dict[str, Any]:
@@ -2070,6 +2405,16 @@ def admit_task(
     persisted_continuation: dict[str, Any] | None = None
     if continuation_context is not None:
         brief_path = _tasks_dir(config.governance_root) / f"{tid}.continuation.json"
+        if selected_mode == "managed-worktree":
+            wt_disp = str(repo_scope.get("worktree_path") or "")
+            lawful_path = (
+                f"agent-session task launch --task-id {tid} "
+                f"(topology: agent-session -> worktree-session --path {wt_disp} -> {client_id})"
+            )
+        else:
+            lawful_path = f"agent-session task launch --task-id {tid} (mode: {selected_mode}, client: {client_id})"
+        cont_payload = dict(continuation_context)
+        cont_payload.setdefault("lawful_continuation_path", lawful_path)
         brief_doc = {
             "schema_version": GOVERNANCE_SCHEMA_VERSION,
             "contract": "task-continuation-brief/v1",
@@ -2078,15 +2423,16 @@ def admit_task(
             "task_mode": selected_mode,
             "client_id": client_id,
             "created_at": now,
+            "lawful_continuation_path": cont_payload["lawful_continuation_path"],
             "repository_scope": repo_scope,
-            "continuation": dict(continuation_context),
+            "continuation": cont_payload,
         }
         brief_bytes = rw.canonical_json_bytes(brief_doc)
         brief_sha = hashlib.sha256(brief_bytes).hexdigest()
         _ensure_gov_private_dir(brief_path.parent, create=True)
         rw._atomic_write_json(brief_path, brief_doc)
         persisted_continuation = {
-            **dict(continuation_context),
+            **cont_payload,
             "brief_path": str(brief_path),
             "brief_sha256": brief_sha,
         }
@@ -2307,6 +2653,8 @@ def handoff_task(
     controller_lifecycle: str | None = None,
     lease_recovery_status: str | None = None,
     reference_handoff: dict[str, Any] | None = None,
+    continued_from_delivery_ids: list[str] | None = None,
+    continued_from_provider_ancestor: dict[str, Any] | None = None,
     require_coordination_ready: bool = False,
     note: str = "",
 ) -> dict[str, Any]:
@@ -2363,6 +2711,42 @@ def handoff_task(
     merged_checkpoints = list(
         dict.fromkeys([*inherited_checkpoints, *_sanitize_checkpoint_paths(checkpoint_paths)])
     )
+    norm_cont_dids: list[str] = []
+    if continued_from_delivery_ids:
+        for raw_did in continued_from_delivery_ids:
+            vdid = _validate_gov_id(str(raw_did), field_name="continued_from_delivery_id", code="INVALID_CONTINUATION")
+            if vdid not in norm_cont_dids:
+                norm_cont_dids.append(vdid)
+    norm_cont_prov: dict[str, Any] | None = None
+    if continued_from_provider_ancestor is not None:
+        if not isinstance(continued_from_provider_ancestor, dict):
+            raise GovernanceError("INVALID_CONTINUATION", "continued_from_provider_ancestor must be an object")
+        p_name = str(continued_from_provider_ancestor.get("provider") or "").strip().lower()
+        p_pid = continued_from_provider_ancestor.get("pid")
+        p_boot = continued_from_provider_ancestor.get("boot_id")
+        p_ticks = continued_from_provider_ancestor.get("start_ticks")
+        p_exe = str(continued_from_provider_ancestor.get("exe_realpath") or "")
+        if (
+            p_name not in rw.ALLOWED_CLIENTS
+            or type(p_pid) is not int
+            or p_pid < 1
+            or not isinstance(p_boot, str)
+            or not p_boot
+            or type(p_ticks) is not int
+            or not p_exe
+        ):
+            raise GovernanceError(
+                "INVALID_CONTINUATION",
+                "continued_from_provider_ancestor must contain verified (provider, pid, boot_id, start_ticks, exe_realpath)",
+            )
+        norm_cont_prov = {
+            "provider": p_name,
+            "pid": p_pid,
+            "boot_id": p_boot,
+            "start_ticks": p_ticks,
+            "exe_realpath": p_exe,
+        }
+
     continuation_context: dict[str, Any] | None = None
     if any(
         [
@@ -2374,6 +2758,8 @@ def handoff_task(
             controller_lifecycle,
             lease_recovery_status,
             reference_handoff,
+            norm_cont_dids,
+            norm_cont_prov,
         ]
     ):
         continuation_context = {
@@ -2387,6 +2773,8 @@ def handoff_task(
             "controller_lifecycle": controller_lifecycle,
             "lease_recovery_status": lease_recovery_status,
             "reference_handoff": dict(reference_handoff) if isinstance(reference_handoff, dict) else None,
+            **({"continued_from_delivery_ids": norm_cont_dids} if norm_cont_dids else {}),
+            **({"continued_from_provider_ancestor": norm_cont_prov} if norm_cont_prov is not None else {}),
         }
 
     admitted = admit_task(
@@ -2446,6 +2834,8 @@ def continue_task(
     summary: str = "",
     resume_retained: bool = False,
     resume_owner: str | None = None,
+    continued_from_delivery_ids: list[str] | None = None,
+    continued_from_provider_ancestor: dict[str, Any] | None = None,
     require_coordination_ready: bool = False,
     note: str = "",
 ) -> dict[str, Any]:
@@ -2529,16 +2919,44 @@ def continue_task(
 
         queued_intent: dict[str, Any] | None = None
         ref_repo_str = str(ref_desc.get("repository_path") or "")
+        ref_alloc_id = str(ref_desc.get("allocation_id") or "").strip()
+        ref_auth_key = str(ref_desc.get("authority_key") or "").strip()
         if ref_repo_str:
             ref_status = _run_wc_status(Path(ref_repo_str), config)
             if isinstance(ref_status, dict):
                 for row in ref_status.get("worktrees") or []:
                     if isinstance(row, dict) and str(row.get("path") or "") == str(ref_resolved):
-                        if row.get("integration_intent") is not None:
-                            queued_intent = row.get("integration_intent")
+                        if isinstance(row.get("integration_intent"), dict):
+                            queued_intent = _normalize_integration_intent_summary(row["integration_intent"])
                         if frozen_commit is None and isinstance(row.get("head_oid"), str):
                             frozen_commit = str(row["head_oid"])
                         break
+            if queued_intent is None:
+                iq_rows = _run_wc_integration_queue(Path(ref_repo_str), config)
+                matched_rows: list[dict[str, Any]] = []
+                for irow in iq_rows:
+                    i_alloc = str(irow.get("allocation_id") or "").strip()
+                    i_auth = str(irow.get("authority_key") or "").strip()
+                    i_wt = str(
+                        irow.get("worktree_path") or irow.get("source_worktree") or irow.get("path") or ""
+                    ).strip()
+                    if (
+                        (ref_alloc_id and i_alloc == ref_alloc_id)
+                        or (i_wt and i_wt == str(ref_resolved))
+                        or (ref_auth_key and i_auth == ref_auth_key)
+                    ):
+                        matched_rows.append(irow)
+                if matched_rows:
+                    non_terminal = [
+                        r
+                        for r in matched_rows
+                        if str(r.get("status") or r.get("state") or "").upper()
+                        not in {"CANCELLED", "SUPERSEDED", "ABANDONED"}
+                    ]
+                    chosen = non_terminal[-1] if non_terminal else matched_rows[-1]
+                    queued_intent = _normalize_integration_intent_summary(chosen)
+                    if frozen_commit is None and isinstance(chosen.get("head_oid"), str):
+                        frozen_commit = str(chosen["head_oid"])
         ref_handoff_info = {
             "worktree_path": str(ref_resolved),
             "allocation_id": str(ref_desc.get("allocation_id") or "") or None,
@@ -2694,6 +3112,8 @@ def continue_task(
         controller_lifecycle=ctrl_lifecycle,
         lease_recovery_status=lease_recovery_status,
         reference_handoff=ref_handoff_info,
+        continued_from_delivery_ids=continued_from_delivery_ids,
+        continued_from_provider_ancestor=continued_from_provider_ancestor,
         require_coordination_ready=require_coordination_ready,
         note=note or f"controlled continuation from {from_task_id or eff_from_sid}",
     )
@@ -3868,6 +4288,22 @@ def execute_delivery(
                     "GRANT_INTEGRITY_VIOLATION",
                     f"delivery {did!r} disagrees with active Drive grant {record['drive_grant_id']!r}",
                 )
+            rec_cb = record.get("caller_binding") if isinstance(record.get("caller_binding"), dict) else {}
+            rec_outbox_raw = rec_cb.get("bound_outbox_dir")
+            rec_outbox = Path(str(rec_outbox_raw)).resolve(strict=False) if rec_outbox_raw else None
+            _enforce_drive_grant_constraints(
+                config,
+                grant_id=str(record["drive_grant_id"]),
+                grant_dict=gbody,
+                principal_type=str(rec_cb.get("principal_type") or ""),
+                client_id=str(record.get("client_id") or ""),
+                source_mode=str(record.get("source_mode") or ""),
+                admitted_task_id=record.get("task_id"),
+                task_key=rec_cb.get("task_key"),
+                source_files=list(record["files"]),
+                task_outbox_root=rec_outbox,
+                exclude_delivery_id=did,
+            )
         else:
             _assert_no_revoked_drive_grant_for_target(
                 config,
@@ -4442,18 +4878,158 @@ def _match_lineage_holder(
     return False
 
 
-def _detect_client_from_lineage(lineage: list[dict[str, Any]]) -> str | None:
-    """Inspect kernel /proc ancestor executables for a known or forbidden client binary."""
-    for anc in lineage:
-        exe = str(anc.get("exe_realpath") or "")
-        base = Path(exe).name.lower() if exe else ""
-        if base in rw.FORBIDDEN_CLIENTS:
+_GENERIC_NON_PROVIDER_EXES = frozenset(
+    {
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "fish",
+        "csh",
+        "tcsh",
+        "ksh",
+        "python",
+        "python3",
+        "systemd",
+        "init",
+        "tmux",
+        "screen",
+        "sshd",
+        "login",
+        "su",
+        "sudo",
+        "env",
+        "timeout",
+        "nohup",
+        "bwrap",
+        "agent-session",
+        "xargs",
+        "make",
+        "perl",
+        "ruby",
+        "awk",
+        "sed",
+    }
+)
+
+
+def _classify_verified_provider_process(anc: dict[str, Any]) -> str | None:
+    """Classify a single live `/proc` lineage entry as a verified Provider process (never generic shell/init)."""
+    if anc.get("state") == "Z":
+        return None
+    exe = str(anc.get("exe_realpath") or "").strip()
+    if not exe:
+        return None
+    exe_path = Path(exe)
+    exe_base = exe_path.name.lower()
+    exe_parts = tuple(p.lower() for p in exe_path.parts)
+    cmdline = tuple(str(tok) for tok in (anc.get("cmdline") or ()))
+
+    # Forbidden client check first (direct binary or Node entrypoint).
+    for fc in rw.FORBIDDEN_CLIENTS:
+        if exe_base == fc or exe_base.startswith(f"{fc}-"):
             raise GovernanceError(
                 "CLIENT_FORBIDDEN",
-                f"forbidden client {base!r} detected in caller process lineage",
+                f"forbidden client {fc!r} detected in caller process lineage",
             )
-        if base in rw.ALLOWED_CLIENTS:
-            return base
+    if exe_base in {"node", "nodejs"} and len(cmdline) >= 2 and not cmdline[1].startswith("-"):
+        script_base = Path(cmdline[1]).name.lower()
+        for fc in rw.FORBIDDEN_CLIENTS:
+            if script_base in {fc, f"{fc}.js"} or f"/{fc}/" in cmdline[1].lower():
+                raise GovernanceError(
+                    "CLIENT_FORBIDDEN",
+                    f"forbidden client {fc!r} detected in caller process lineage",
+                )
+
+    # Never match generic shells, interpreters, supervisors, or wrappers.
+    if exe_base in _GENERIC_NON_PROVIDER_EXES or exe_base.startswith("python"):
+        return None
+
+    # Direct verified Provider binaries (including versioned native binaries).
+    if exe_base in rw.ALLOWED_CLIENTS:
+        return exe_base
+    if exe_base in {"antigravity", "antigravity-cli"} or exe_base.startswith("agy-"):
+        return "agy"
+    if exe_base.startswith("claude-") or (
+        "claude" in exe_parts
+        and "versions" in exe_parts
+        and len(cmdline) >= 1
+        and Path(cmdline[0]).name.lower() in {"claude", exe_base}
+    ):
+        return "claude"
+    if exe_base.startswith("codex-"):
+        return "codex"
+    if exe_base.startswith("grok-"):
+        return "grok"
+
+    # Verified Node.js Provider runtime entrypoints (e.g. `@openai/codex/bin/codex.js`).
+    if exe_base in {"node", "nodejs"} and len(cmdline) >= 2 and not cmdline[1].startswith("-"):
+        script_lower = cmdline[1].lower()
+        script_base = Path(cmdline[1]).name.lower()
+        if script_base in {"codex", "codex.js"} or "/@openai/codex/" in script_lower:
+            return "codex"
+        if script_base in {"claude", "claude.js"} or "/@anthropic-ai/claude-code/" in script_lower:
+            return "claude"
+        if script_base in {"agy", "agy.js"}:
+            return "agy"
+        if script_base in {"grok", "grok.js"}:
+            return "grok"
+
+    return None
+
+
+def _detect_provider_ancestor_from_lineage(lineage: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the innermost verified live Provider ancestor from kernel `/proc` lineage, or None."""
+    for anc in lineage:
+        provider = _classify_verified_provider_process(anc)
+        if provider is None:
+            continue
+        pid = anc.get("pid")
+        boot_id = anc.get("boot_id")
+        start_ticks = anc.get("start_ticks")
+        exe_real = str(anc.get("exe_realpath") or "")
+        if (
+            type(pid) is int
+            and pid >= 1
+            and isinstance(boot_id, str)
+            and boot_id
+            and type(start_ticks) is int
+            and exe_real
+        ):
+            return {
+                "provider": provider,
+                "pid": pid,
+                "boot_id": boot_id,
+                "start_ticks": start_ticks,
+                "exe_realpath": exe_real,
+            }
+    return None
+
+
+def _detect_client_from_lineage(lineage: list[dict[str, Any]]) -> str | None:
+    """Inspect kernel /proc ancestor executables for a known or forbidden client binary."""
+    prov = _detect_provider_ancestor_from_lineage(lineage)
+    return str(prov["provider"]) if prov is not None else None
+
+
+def _provider_ancestor_key(pa: dict[str, Any] | None) -> tuple[str, int, str, int, str] | None:
+    if not isinstance(pa, dict):
+        return None
+    provider = str(pa.get("provider") or "").strip().lower()
+    pid = pa.get("pid")
+    boot_id = pa.get("boot_id")
+    start_ticks = pa.get("start_ticks")
+    exe_real = str(pa.get("exe_realpath") or "")
+    if (
+        provider in rw.ALLOWED_CLIENTS
+        and type(pid) is int
+        and pid >= 1
+        and isinstance(boot_id, str)
+        and boot_id
+        and type(start_ticks) is int
+        and exe_real
+    ):
+        return (provider, pid, boot_id, start_ticks, exe_real)
     return None
 
 
@@ -4471,7 +5047,8 @@ def _resolve_delivery_principal(
         ``/proc`` lineage authentication bound to real ``(allocation_id, task_key, authority_key,
         owner, client_id, lease_id, linked_worktree_root)`` (never ``"unknown"``).
       - ``bare_client_session``: un-admitted local session limited to non-task deliveries it
-        created itself or allowed controlled source roots (never cross-task or cross-session).
+        created itself (or via the same live verified Provider ancestor) or allowed controlled
+        source roots (never cross-task or cross-session).
       - ``host_admin``: explicit host-trusted admin path (forbidden inside guarded sessions).
     """
     try:
@@ -4495,7 +5072,8 @@ def _resolve_delivery_principal(
         )
 
     lineage = rw.collect_ancestor_lineage(config.start_pid)
-    lineage_client = _detect_client_from_lineage(lineage)
+    provider_ancestor = _detect_provider_ancestor_from_lineage(lineage)
+    lineage_client = str(provider_ancestor["provider"]) if provider_ancestor is not None else None
     ident = rw.current_process_identity()
     try:
         exe_real = os.path.realpath(f"/proc/{ident['pid']}/exe")
@@ -4503,7 +5081,12 @@ def _resolve_delivery_principal(
         exe_real = ""
     eff_cwd = (cwd or Path.cwd()).resolve(strict=False)
     lineage_ids = [
-        {"pid": anc["pid"], "boot_id": anc["boot_id"], "start_ticks": anc["start_ticks"]}
+        {
+            "pid": anc["pid"],
+            "boot_id": anc["boot_id"],
+            "start_ticks": anc["start_ticks"],
+            "exe_realpath": str(anc.get("exe_realpath") or ""),
+        }
         for anc in lineage
     ]
 
@@ -4528,6 +5111,7 @@ def _resolve_delivery_principal(
             "detected_mode": "canonical-readonly",
             "strict_crs": True,
             "client_id": raw_cid,
+            "provider_ancestor": provider_ancestor,
             "ancestor_session_id": active.get("session_id"),
             "admitted_task_id": active.get("task_id"),
             "bound_outbox_dir": active.get("outbox_dir"),
@@ -4551,6 +5135,7 @@ def _resolve_delivery_principal(
             "detected_mode": "canonical-readonly",
             "strict_crs": False,
             "client_id": "host-admin",
+            "provider_ancestor": provider_ancestor,
             "ancestor_session_id": None,
             "admitted_task_id": None,
             "bound_outbox_dir": None,
@@ -4575,14 +5160,39 @@ def _resolve_delivery_principal(
     repo_p = dec.get("repository_path")
     wt_p = dec.get("worktree_path")
     same_as_canonical = bool(repo_p and wt_p and str(repo_p) == str(wt_p))
+    is_canonical = bool(
+        role in {"canonical", "control-plane"}
+        or dec.get("canonical_protected") is True
+        or code == "BLOCK_CANONICAL"
+        or same_as_canonical
+    )
     is_linked_wt = bool(
         code == "WRITER_SESSION_DESCRIBED"
-        and role not in {"canonical", "control-plane"}
-        and dec.get("canonical_protected") is not True
-        and not same_as_canonical
+        and not is_canonical
         and isinstance(wt_p, str)
         and wt_p
     )
+
+    # AT-B: If Controller explicitly reports a managed linked-worktree auth/lease/lifecycle error
+    # (not OUTSIDE_CONTROLLER_GOVERNANCE and not a protected canonical checkout), fail closed immediately!
+    if (
+        not is_linked_wt
+        and not is_canonical
+        and code not in {"", "OUTSIDE_CONTROLLER_GOVERNANCE"}
+        and (
+            bool(dec.get("allocation_id"))
+            or (isinstance(wt_p, str) and bool(wt_p))
+            or str(dec.get("admission") or "").upper() in {"REFUSED", "DENIED"}
+            or any(
+                tok in code.upper()
+                for tok in ("LEASE", "REFUSED", "DENIED", "LIFECYCLE", "ALLOCATION", "HOST_CHECK", "WRITER_SESSION")
+            )
+        )
+    ):
+        raise GovernanceError(
+            "UNTRUSTED_CALLER_CONTEXT",
+            f"managed linked-worktree describe rejected caller (code={code!r}); refusing downgrade to bare_client_session",
+        )
 
     if is_linked_wt:
         hc = _run_wc_host_check(eff_cwd, config)
@@ -4611,51 +5221,76 @@ def _resolve_delivery_principal(
             elif isinstance(hc_decision.get("lease"), dict) and isinstance(hc_decision["lease"].get("holder"), dict):
                 hc_holder = hc_decision["lease"]["holder"]
 
+        if hc_explicit_deny:
+            raise GovernanceError(
+                "UNTRUSTED_CALLER_CONTEXT",
+                f"managed-worktree writer-session host-check explicitly denied caller in {wt_p!r}; "
+                "refusing downgrade to bare_client_session",
+            )
+
+        dec_lifecycle = str(dec.get("lifecycle") or "ACTIVE").upper()
+        if dec_lifecycle != "ACTIVE":
+            raise GovernanceError(
+                "UNTRUSTED_CALLER_CONTEXT",
+                f"managed-worktree {wt_p!r} lifecycle is {dec_lifecycle!r} (expected ACTIVE); "
+                "refusing downgrade to bare_client_session",
+            )
+
         lease_status = str(lease.get("status") or "ACTIVE").upper()
-        lineage_matched = (
-            not hc_explicit_deny
-            and lease_status == "ACTIVE"
-            and _match_lineage_holder(hc_holder or desc_holder, lineage)
-        )
-        if hc_ok or (hc is None and lineage_matched):
-            eff_holder = hc_holder or desc_holder or {}
-            hc_client = str(eff_holder.get("client_id") or "").strip().lower()
-            if not hc_client or hc_client in rw.FORBIDDEN_CLIENTS or hc_client not in rw.ALLOWED_CLIENTS:
-                raise GovernanceError(
-                    "UNTRUSTED_CALLER_CONTEXT",
-                    f"managed-worktree holder has unknown or forbidden provider/client_id: {hc_client!r}",
-                )
-            alloc_id = str(
-                dec.get("allocation_id")
-                or (hc.get("allocation_id") if isinstance(hc, dict) else "")
-                or ""
-            ).strip()
-            if not alloc_id:
-                raise GovernanceError(
-                    "UNTRUSTED_CALLER_CONTEXT",
-                    "managed-worktree authentication missing Controller allocation_id",
-                )
-            binding = {
-                **ident,
-                "uid": os.getuid(),
-                "exe_realpath": exe_real,
-                "cwd": str(eff_cwd),
-                "principal_type": "managed_worktree_agent",
-                "detected_mode": "managed-worktree",
-                "strict_crs": False,
-                "client_id": hc_client,
-                "ancestor_session_id": eff_holder.get("session_id"),
-                "admitted_task_id": None,
-                "bound_outbox_dir": None,
-                "linked_worktree_root": str(Path(wt_p).resolve(strict=False)),
-                "allocation_id": alloc_id,
-                "task_key": dec.get("task_key") or (hc.get("task_key") if isinstance(hc, dict) else None),
-                "authority_key": dec.get("authority_key") or (hc.get("authority_key") if isinstance(hc, dict) else None),
-                "owner": dec.get("owner") or (hc.get("owner") if isinstance(hc, dict) else None),
-                "lease_id": lease.get("lease_id") or (hc.get("lease_id") if isinstance(hc, dict) else None),
-                "lineage_identities": lineage_ids,
-            }
-            return binding, None
+        if lease_status != "ACTIVE":
+            raise GovernanceError(
+                "UNTRUSTED_CALLER_CONTEXT",
+                f"managed-worktree {wt_p!r} writer lease status is {lease_status!r} (expected ACTIVE); "
+                "refusing downgrade to bare_client_session",
+            )
+
+        lineage_matched = _match_lineage_holder(hc_holder or desc_holder, lineage)
+        if not (hc_ok or (hc is None and lineage_matched)):
+            raise GovernanceError(
+                "UNTRUSTED_CALLER_CONTEXT",
+                f"managed-worktree authentication failed for {wt_p!r} (host-check not authenticated and "
+                "caller lineage does not match active lease holder); refusing downgrade to bare_client_session",
+            )
+
+        eff_holder = hc_holder or desc_holder or {}
+        hc_client = str(eff_holder.get("client_id") or "").strip().lower()
+        if not hc_client or hc_client in rw.FORBIDDEN_CLIENTS or hc_client not in rw.ALLOWED_CLIENTS:
+            raise GovernanceError(
+                "UNTRUSTED_CALLER_CONTEXT",
+                f"managed-worktree holder has unknown or forbidden provider/client_id: {hc_client!r}",
+            )
+        alloc_id = str(
+            dec.get("allocation_id")
+            or (hc.get("allocation_id") if isinstance(hc, dict) else "")
+            or ""
+        ).strip()
+        if not alloc_id:
+            raise GovernanceError(
+                "UNTRUSTED_CALLER_CONTEXT",
+                "managed-worktree authentication missing Controller allocation_id",
+            )
+        binding = {
+            **ident,
+            "uid": os.getuid(),
+            "exe_realpath": exe_real,
+            "cwd": str(eff_cwd),
+            "principal_type": "managed_worktree_agent",
+            "detected_mode": "managed-worktree",
+            "strict_crs": False,
+            "client_id": hc_client,
+            "provider_ancestor": provider_ancestor,
+            "ancestor_session_id": eff_holder.get("session_id"),
+            "admitted_task_id": None,
+            "bound_outbox_dir": None,
+            "linked_worktree_root": str(Path(wt_p).resolve(strict=False)),
+            "allocation_id": alloc_id,
+            "task_key": dec.get("task_key") or (hc.get("task_key") if isinstance(hc, dict) else None),
+            "authority_key": dec.get("authority_key") or (hc.get("authority_key") if isinstance(hc, dict) else None),
+            "owner": dec.get("owner") or (hc.get("owner") if isinstance(hc, dict) else None),
+            "lease_id": lease.get("lease_id") or (hc.get("lease_id") if isinstance(hc, dict) else None),
+            "lineage_identities": lineage_ids,
+        }
+        return binding, None
 
     # Un-admitted bare client session (never writes "unknown" and cannot claim arbitrary task_id/delivery_id).
     binding = {
@@ -4667,6 +5302,7 @@ def _resolve_delivery_principal(
         "detected_mode": "canonical-readonly",
         "strict_crs": False,
         "client_id": lineage_client or "host-bare-session",
+        "provider_ancestor": provider_ancestor,
         "ancestor_session_id": None,
         "admitted_task_id": None,
         "bound_outbox_dir": None,
@@ -4682,7 +5318,7 @@ def _resolve_delivery_principal(
 
 
 def _principal_matches_creator_process(record: dict[str, Any], principal: dict[str, Any]) -> bool:
-    """Check whether ``principal`` shares live kernel process/ancestor identity with the record creator."""
+    """Check whether ``principal`` shares live verified Provider ancestor or exact creator process identity."""
     lineage = principal.get("lineage_identities") or []
     caller_keys = {
         (int(item["pid"]), str(item["boot_id"]), int(item["start_ticks"]))
@@ -4694,10 +5330,32 @@ def _principal_matches_creator_process(record: dict[str, Any], principal: dict[s
     }
     caller_keys.add((int(principal["pid"]), str(principal["boot_id"]), int(principal["start_ticks"])))
 
+    caller_pa_key = _provider_ancestor_key(principal.get("provider_ancestor"))
+    caller_lineage_with_exe = {
+        (int(item["pid"]), str(item["boot_id"]), int(item["start_ticks"]), str(item.get("exe_realpath") or ""))
+        for item in lineage
+        if isinstance(item, dict)
+        and type(item.get("pid")) is int
+        and isinstance(item.get("boot_id"), str)
+        and type(item.get("start_ticks")) is int
+        and isinstance(item.get("exe_realpath"), str)
+        and item.get("exe_realpath")
+    }
+
     for field_name in ("caller_binding", "adopted_by", "submitted_by"):
         creator = record.get(field_name)
         if not isinstance(creator, dict):
             continue
+        # 1. Cross-CLI stable verified Provider ancestor match (AT-A).
+        creator_pa_key = _provider_ancestor_key(creator.get("provider_ancestor"))
+        if creator_pa_key is not None:
+            if caller_pa_key is not None and caller_pa_key == creator_pa_key:
+                return True
+            _c_prov, c_pa_pid, c_pa_boot, c_pa_ticks, c_pa_exe = creator_pa_key
+            if (c_pa_pid, c_pa_boot, c_pa_ticks, c_pa_exe) in caller_lineage_with_exe:
+                return True
+        # 2. Exact creator process identity match (for same-process or no-provider host scripts;
+        # never matches shared generic shell/systemd/init ancestors).
         c_pid = creator.get("pid")
         c_boot = creator.get("boot_id")
         c_ticks = creator.get("start_ticks")
@@ -4711,7 +5369,72 @@ def _principal_matches_creator_process(record: dict[str, Any], principal: dict[s
     return False
 
 
-def _delivery_belongs_to_principal(record: dict[str, Any], principal: dict[str, Any]) -> bool:
+def _principal_has_signed_continuation_access(
+    config: GovernanceConfig | None,
+    record: dict[str, Any],
+    principal: dict[str, Any],
+) -> bool:
+    """Check host-signed task continuation records (`task-admission/v1` + `task-continuation-brief/v1`) for lawful continuity."""
+    if config is None:
+        return False
+    ptype = str(principal.get("principal_type") or "")
+    candidate_tasks: list[dict[str, Any]] = []
+    if ptype == "strict_crs":
+        bound_tid = principal.get("admitted_task_id")
+        if bound_tid:
+            with suppress(GovernanceError):
+                candidate_tasks.append(load_and_verify_task(config, str(bound_tid)))
+    elif ptype == "managed_worktree_agent":
+        alloc_id = str(principal.get("allocation_id") or "")
+        wt_root = str(principal.get("linked_worktree_root") or "")
+        if alloc_id or wt_root:
+            tdir = _tasks_dir(config.governance_root)
+            if tdir.exists():
+                for entry in sorted(tdir.iterdir()):
+                    if not entry.name.endswith(".json") or entry.name.endswith(".continuation.json") or entry.name.startswith("."):
+                        continue
+                    tid = entry.name.removesuffix(".json")
+                    with suppress(GovernanceError):
+                        trec = load_and_verify_task(config, tid)
+                        t_wt = str((trec.get("repository_scope") or {}).get("worktree_path") or "")
+                        t_alloc = str(((trec.get("recovery") or {}).get("continuation_context") or {}).get("controller_allocation_id") or "")
+                        if (alloc_id and t_alloc == alloc_id) or (wt_root and t_wt == wt_root):
+                            candidate_tasks.append(trec)
+    else:
+        return False
+
+    rec_did = str(record.get("delivery_id") or "")
+    rec_tid = record.get("task_id")
+    rec_cb = record.get("caller_binding") if isinstance(record.get("caller_binding"), dict) else {}
+    rec_pa_key = _provider_ancestor_key(rec_cb.get("provider_ancestor"))
+
+    for trec in candidate_tasks:
+        cont = (trec.get("recovery") or {}).get("continuation_context")
+        if not isinstance(cont, dict):
+            continue
+        cont_dids = cont.get("continued_from_delivery_ids")
+        if rec_did and isinstance(cont_dids, list) and rec_did in {str(x) for x in cont_dids}:
+            return True
+        from_tid = cont.get("from_task_id")
+        if rec_tid is not None and from_tid and str(rec_tid) == str(from_tid):
+            return True
+        cont_pa_key = _provider_ancestor_key(cont.get("continued_from_provider_ancestor"))
+        if (
+            cont_pa_key is not None
+            and rec_pa_key is not None
+            and cont_pa_key == rec_pa_key
+            and rec_cb.get("principal_type") == "bare_client_session"
+        ):
+            return True
+    return False
+
+
+def _delivery_belongs_to_principal(
+    record: dict[str, Any],
+    principal: dict[str, Any],
+    *,
+    config: GovernanceConfig | None = None,
+) -> bool:
     """Return True iff ``principal`` is authorized to inspect/list/recover ``record``."""
     ptype = str(principal.get("principal_type") or "")
     if ptype == "host_admin":
@@ -4724,29 +5447,36 @@ def _delivery_belongs_to_principal(record: dict[str, Any], principal: dict[str, 
         bound_tid = principal.get("admitted_task_id")
         bound_sid = principal.get("ancestor_session_id")
         if rec_tid is not None:
-            return bool(bound_tid and str(rec_tid) == str(bound_tid))
-        return bool(
-            bound_sid
-            and (
-                str(record.get("session_id") or "") == str(bound_sid)
-                or str(rec_cb.get("ancestor_session_id") or "") == str(bound_sid)
-            )
-        )
+            if bound_tid and str(rec_tid) == str(bound_tid):
+                return True
+            return _principal_has_signed_continuation_access(config, record, principal)
+        if bound_sid and (
+            str(record.get("session_id") or "") == str(bound_sid)
+            or str(rec_cb.get("ancestor_session_id") or "") == str(bound_sid)
+        ):
+            return True
+        return _principal_has_signed_continuation_access(config, record, principal)
 
     if ptype == "managed_worktree_agent":
         alloc_id = str(principal.get("allocation_id") or "")
         wt_root = str(principal.get("linked_worktree_root") or "")
         rec_alloc = str(rec_cb.get("allocation_id") or "")
         if rec_alloc:
-            return bool(alloc_id and rec_alloc == alloc_id)
+            if alloc_id and rec_alloc == alloc_id:
+                return True
+            return _principal_has_signed_continuation_access(config, record, principal)
         corr_wc = (record.get("correlation_refs") or {}).get("wc_ref")
         if isinstance(corr_wc, dict) and corr_wc.get("allocation_id"):
-            return bool(alloc_id and str(corr_wc["allocation_id"]) == alloc_id)
-        return bool(
+            if alloc_id and str(corr_wc["allocation_id"]) == alloc_id:
+                return True
+            return _principal_has_signed_continuation_access(config, record, principal)
+        if (
             wt_root
             and record.get("source_mode") == "managed-worktree"
             and str(record.get("allowed_source_root") or "") == wt_root
-        )
+        ):
+            return True
+        return _principal_has_signed_continuation_access(config, record, principal)
 
     if ptype == "bare_client_session":
         # Bare sessions may NEVER access task-bound or strict_crs/managed-worktree deliveries!
@@ -4977,7 +5707,7 @@ def request_delivery_host_dispatch(
 
     with rw._file_lock(reg_lock), rw._file_lock(lock_path):
         record, key, mpath, apath, _lp, _pd = load_and_verify_delivery(config, did)
-        if not _delivery_belongs_to_principal(record, principal):
+        if not _delivery_belongs_to_principal(record, principal, config=config):
             raise GovernanceError(
                 "CALLER_TASK_SCOPE_DENIED",
                 f"delivery {did!r} does not belong to the current caller principal",
@@ -5340,11 +6070,16 @@ def request_controlled_delivery(
     grant_sha256 = str(grant_rec["grant_sha256"])
 
     caller_mode = str(caller_binding["detected_mode"])
-    if caller_mode not in set(grant_dict.get("allowed_modes") or []):
-        raise GovernanceError(
-            "MODE_NOT_ALLOWED_BY_GRANT",
-            f"drive-grant/v1 {resolved_gid!r} does not permit mode {caller_mode!r}",
-        )
+    _enforce_drive_grant_constraints(
+        config,
+        grant_id=resolved_gid,
+        grant_dict=grant_dict,
+        principal_type=principal_type,
+        client_id=str(caller_binding["client_id"]),
+        source_mode=caller_mode,
+        admitted_task_id=resolved_tid,
+        task_key=caller_binding.get("task_key"),
+    )
 
     assert eff_source is not None
     if _has_control_or_shell_meta(eff_source):
@@ -5370,9 +6105,54 @@ def request_controlled_delivery(
             "CANONICAL_SOURCE_FORBIDDEN",
             f"refusing to deliver a file inside protected canonical checkout: {src_path}",
         )
+
+    eff_allowed_roots = list(allowed_roots)
+    pin_spec = grant_dict.get("pinned_source_file")
+    if (
+        isinstance(pin_spec, dict)
+        and principal_type != "strict_crs"
+        and str(src_path.resolve(strict=False)) == str(Path(str(pin_spec["path"])).expanduser().resolve(strict=False))
+    ):
+        eff_allowed_roots.append(src_path.parent.resolve(strict=False))
     matched_root = _ensure_path_within_roots(
-        src_path, allowed_roots, code="DELIVER_SOURCE_OUTSIDE_SCOPE", label="source file"
+        src_path, eff_allowed_roots, code="DELIVER_SOURCE_OUTSIDE_SCOPE", label="source file"
     )
+
+    task_outbox_root: Path | None = None
+    if caller_binding.get("bound_outbox_dir"):
+        task_outbox_root = Path(str(caller_binding["bound_outbox_dir"])).resolve(strict=False)
+    elif resolved_tid:
+        with suppress(GovernanceError):
+            trec_ob = load_and_verify_task(config, resolved_tid)
+            ob_dir_str = (trec_ob.get("write_scope") or {}).get("outbox_dir")
+            if ob_dir_str:
+                task_outbox_root = Path(str(ob_dir_str)).resolve(strict=False)
+
+    # Check source root intersection & pinned file exact match (defer single-use check until after idempotency lookup).
+    _enforce_drive_grant_constraints(
+        config,
+        grant_id=resolved_gid,
+        grant_dict={k: v for k, v in grant_dict.items() if k != "pinned_source_file"},
+        principal_type=principal_type,
+        client_id=str(caller_binding["client_id"]),
+        source_mode=caller_mode,
+        admitted_task_id=resolved_tid,
+        task_key=caller_binding.get("task_key"),
+        source_files=[meta],
+        task_outbox_root=task_outbox_root,
+    )
+    if isinstance(pin_spec, dict):
+        actual_path = str(src_path.resolve(strict=False))
+        expected_path = str(Path(str(pin_spec["path"])).expanduser().resolve(strict=False))
+        if (
+            actual_path != expected_path
+            or str(meta["sha256"]).lower() != str(pin_spec["sha256"]).lower()
+            or int(meta["bytes"]) != int(pin_spec["size_bytes"])
+        ):
+            raise GovernanceError(
+                "PINNED_SOURCE_MISMATCH",
+                f"source file does not match pinned_source_file on drive-grant/v1 {resolved_gid!r}",
+            )
 
     norm_subpath = _validate_utf8_subpath(eff_subpath)
     norm_target_name = _validate_utf8_target_name(eff_target_name if eff_target_name is not None else src_path.name)
@@ -5413,7 +6193,7 @@ def request_controlled_delivery(
                     continue
                 if existing.get("idempotency_key") != norm_idem:
                     continue
-                if not _delivery_belongs_to_principal(existing, caller_binding):
+                if not _delivery_belongs_to_principal(existing, caller_binding, config=config):
                     raise GovernanceError(
                         "CALLER_TASK_SCOPE_DENIED",
                         f"idempotency_key {norm_idem!r} belongs to another principal/task",
@@ -5429,6 +6209,11 @@ def request_controlled_delivery(
                 break
 
         if existing_match_id is None:
+            _check_single_use_grant_not_exhausted(
+                config,
+                grant_id=resolved_gid,
+                grant_dict=grant_dict,
+            )
             did = _validate_gov_id(
                 delivery_id or f"req-{secrets.token_hex(6)}",
                 field_name="delivery_id",
@@ -5473,6 +6258,7 @@ def request_controlled_delivery(
                     "drive_grant_id": resolved_gid,
                     "drive_grant_sha256": grant_sha256,
                     "drive_grant": grant_dict,
+                    "quota_scope": str(grant_dict.get("quota_scope") or DRIVE_GRANT_QUOTA_SCOPE),
                     "correlation_refs": _build_correlation_refs(
                         source_mode=caller_mode,
                         allocation_id=caller_binding.get("allocation_id"),
@@ -5651,7 +6437,7 @@ def status_delivery(
         if record.get("kind") != "external-remote-reconciliation":
             _verify_sealed_payload(pdir, list(record["files"]))
 
-    if not _delivery_belongs_to_principal(record, caller_binding):
+    if not _delivery_belongs_to_principal(record, caller_binding, config=config):
         raise GovernanceError(
             "CALLER_TASK_SCOPE_DENIED",
             f"delivery {did!r} does not belong to the current caller principal ({principal_type})",
@@ -6108,7 +6894,7 @@ def recover_delivery(
                 "READONLY_RECONCILIATION_NOT_EXECUTABLE",
                 f"delivery {did!r} is a read-only external reconciliation record and needs no execution recovery",
             )
-        if not _delivery_belongs_to_principal(record, caller_binding):
+        if not _delivery_belongs_to_principal(record, caller_binding, config=config):
             raise GovernanceError(
                 "CALLER_TASK_SCOPE_DENIED",
                 f"delivery {did!r} does not belong to the current caller principal ({principal_type})",
@@ -6248,7 +7034,7 @@ def list_deliveries(
 
     out: list[dict[str, Any]] = []
     for rec in _list_all_deliveries_unchecked(config):
-        if not _delivery_belongs_to_principal(rec, principal):
+        if not _delivery_belongs_to_principal(rec, principal, config=config):
             continue
         if task_id is not None and rec.get("task_id") != task_id:
             continue
