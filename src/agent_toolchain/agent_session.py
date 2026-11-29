@@ -461,10 +461,35 @@ def probe_coordination_live(
         }
 
     err_code = str(parsed.get("error") or "") if isinstance(parsed, dict) else ""
-    remediation = (
-        f"Launch the entire client session inside the verified managed topology: "
-        f"agent-session --mode managed-worktree --path {target} --client agy -- <client-args>"
-    )
+    is_canonical = False
+    try:
+        desc = _describe_checkout(target, scfg)
+        dcode = str(desc.get("code") or "")
+        role = str(desc.get("role") or "")
+        repo_p = desc.get("repository_path")
+        wt_p = desc.get("worktree_path")
+        same_can = bool(repo_p and wt_p and str(repo_p) == str(wt_p))
+        is_canonical = bool(
+            role in {"canonical", "control-plane"}
+            or desc.get("canonical_protected") is True
+            or dcode == "BLOCK_CANONICAL"
+            or same_can
+        )
+    except (SessionError, OSError):
+        is_canonical = False
+
+    if is_canonical:
+        remediation = (
+            f"Target path {target} is a protected canonical checkout and cannot be launched in managed-worktree mode. "
+            f"Inspect existing allocations via `worktree-controller status --repo {target} --json` or acquire a linked "
+            f"worktree via `worktree-controller acquire --help`, then launch `agent-session --mode managed-worktree "
+            f"--path <linked-worktree> --client agy -- <client-args>`."
+        )
+    else:
+        remediation = (
+            f"Launch the entire client session inside the verified managed topology: "
+            f"agent-session --mode managed-worktree --path {target} --client agy -- <client-args>"
+        )
     return {
         "ok": False,
         "command": "coordination.probe",
@@ -472,6 +497,7 @@ def probe_coordination_live(
         "authenticated": False,
         "write_enabled": False,
         "hosted_env_present": hosted_env_present,
+        "target_is_canonical": is_canonical,
         "exit_code": proc.returncode,
         "error": err_code or raw_err[:240] or "provider_probe_failed",
         "raw_probe": parsed,
@@ -1032,6 +1058,7 @@ def _launch_governed_canonical_readonly(
     client_args: list[str],
     config: SessionLaunchConfig,
     repo_subpath: str = "",
+    compute_sandbox: bool = False,
 ) -> int:
     """Launch a guarded Canonical Read-only AGY session with /proc-lineage HMAC session binding."""
     resolved = target_path.expanduser().resolve(strict=True)
@@ -1269,6 +1296,8 @@ def _launch_governed_canonical_readonly(
                         "canonical_root": str(resolved),
                         "repo_subpath": norm_subpath,
                         "outbox_dir": str(resolved_outbox) if resolved_outbox is not None else None,
+                        "compute_boundary": "inner-bwrap-v2" if (compute_sandbox and resolved_outbox is not None) else "strict-command-allowlist",
+                        "outer_client_kernel_isolated": False,
                         "settings_path": str(settings_path),
                         "hook_fingerprint": preflight["hook_fingerprint"],
                         "hook_exe_realpath": preflight["hook_exe_realpath"],
@@ -1430,6 +1459,7 @@ def run_session(
     session_id: str | None = None,
     run_id: str | None = None,
     outbox_dir: Path | None = None,
+    compute_sandbox: bool = False,
     client_args: list[str] | None = None,
     config: SessionLaunchConfig | None = None,
 ) -> int:
@@ -1448,6 +1478,7 @@ def run_session(
                 outbox_dir=outbox_dir,
                 task_id=None,
                 session_id=session_id,
+                compute_sandbox=compute_sandbox,
                 client_args=extra_args,
                 config=cfg,
             )
@@ -1580,6 +1611,12 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_tc.add_argument("--repo-ref", default="HEAD")
     p_tc.add_argument("--repo-subpath", default="")
     p_tc.add_argument("--path", type=Path, default=None)
+    p_tc.add_argument(
+        "--reference-handoff-worktree",
+        type=Path,
+        default=None,
+        help="read-only reference to a frozen HANDOFF_READY/PRESERVED worktree preserved alongside a new ACTIVE --path",
+    )
     p_tc.add_argument("--workspace-id", default=None)
     p_tc.add_argument("--checkpoint", action="append", default=[])
     p_tc.add_argument("--governance-matter-id", default=None)
@@ -1710,7 +1747,21 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--drive-grant-id", default=None)
     p_dl.add_argument("--state", default=None)
     p_dl.add_argument("--limit", type=int, default=None)
+    p_dl.add_argument(
+        "--all",
+        action="store_true",
+        default=False,
+        help="host-admin only: list all deliveries across tasks/sessions (forbidden in guarded sessions)",
+    )
     p_dl.add_argument("--json", action="store_true", default=False)
+
+    p_ddp = dlv_sub.add_parser(
+        "dispatch-pending",
+        help="host-trusted fixed worker advancing pending controlled deliveries (forbidden in guarded sessions)",
+    )
+    p_ddp.add_argument("--delivery-id", default=None)
+    p_ddp.add_argument("--max-deliveries", type=int, default=8)
+    p_ddp.add_argument("--json", action="store_true", default=False)
 
     sub.add_parser("clients", help="print authoritative cross-client compatibility matrix")
     return parser
@@ -1726,6 +1777,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session-id", default=None)
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--outbox-dir", type=Path, default=None)
+    parser.add_argument(
+        "--compute-sandbox",
+        action="store_true",
+        default=False,
+        help="canonical-readonly v2: route compute tools through inner /usr/bin/bwrap (_canonical-exec) with outbox_dir RW only",
+    )
     parser.add_argument("client_args", nargs=argparse.REMAINDER)
     return parser
 
@@ -1890,6 +1947,7 @@ def _dispatch_subcommand(
                     repo_ref=args.repo_ref,
                     repo_subpath=args.repo_subpath,
                     worktree_path=args.path,
+                    reference_handoff_worktree=args.reference_handoff_worktree,
                     workspace_id=args.workspace_id,
                     checkpoint_paths=args.checkpoint,
                     governance_matter_id=args.governance_matter_id,
@@ -2032,6 +2090,13 @@ def _dispatch_subcommand(
                     drive_grant_id=args.drive_grant_id,
                     status=args.state,
                     limit=args.limit,
+                    include_all=args.all,
+                )
+            elif args.deliver_action == "dispatch-pending":
+                res = delivery.dispatch_pending_deliveries(
+                    gcfg,
+                    max_deliveries=args.max_deliveries,
+                    delivery_id=args.delivery_id,
                 )
             else:
                 raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown deliver action: {args.deliver_action!r}")
@@ -2072,6 +2137,7 @@ def main(
             session_id=args.session_id,
             run_id=args.run_id,
             outbox_dir=args.outbox_dir,
+            compute_sandbox=bool(args.compute_sandbox),
             client_args=list(args.client_args),
             config=_config,
         )

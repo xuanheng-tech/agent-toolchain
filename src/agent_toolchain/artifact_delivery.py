@@ -35,6 +35,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 from agent_toolchain import __version__
@@ -47,6 +48,13 @@ TASK_ADMISSION_CONTRACT = "task-admission/v1"
 ARTIFACT_DELIVERY_CONTRACT = "artifact-delivery/v1"
 
 TASK_MODES = ("canonical-readonly", "managed-worktree", "research-workspace")
+DELIVERABLE_TASK_STATES = frozenset({"ADMITTED", "DELIVERED", "ACTIVE", "RESUMED"})
+DELIVERY_PRINCIPAL_TYPES = (
+    "strict_crs",
+    "managed_worktree_agent",
+    "bare_client_session",
+    "host_admin",
+)
 DELIVERY_SOURCE_MODES = (
     "canonical-readonly",
     "managed-worktree",
@@ -168,6 +176,7 @@ class GovernanceConfig:
     storage: rw.StorageConfig = field(default_factory=rw.StorageConfig)
     start_pid: int | None = None
     wc_describe_runner: Callable[[Path], dict[str, Any]] | None = None
+    wc_host_check_runner: Callable[[Path], dict[str, Any]] | None = None
     wc_status_runner: Callable[[Path], dict[str, Any]] | None = None
     wc_resume_runner: Callable[[Path, Path, int, str], dict[str, Any]] | None = None
     agy_preflight_runner: Callable[[], dict[str, Any]] | None = None
@@ -176,6 +185,9 @@ class GovernanceConfig:
     worktree_session_bin: Path | None = None
     agy_worktree_bin: Path | None = None
     qp_nexus_bin: Path | None = None
+    delivery_wait_timeout_seconds: float = 30.0
+    delivery_wait_poll_interval_seconds: float = 0.2
+    delivery_wait_hook: Callable[[str], None] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +381,69 @@ def _run_wc_describe(path: Path, config: GovernanceConfig) -> dict[str, Any]:
     if not isinstance(decision, dict):
         raise GovernanceError("WC_DESCRIBE_FAILED", "missing decision in worktree-controller describe output")
     return decision
+
+
+def _run_wc_host_check(path: Path, config: GovernanceConfig) -> dict[str, Any] | None:
+    """Run Controller `writer-session host-check` to authenticate an active managed-worktree holder."""
+    if config.wc_host_check_runner is not None:
+        res = config.wc_host_check_runner(path)
+        return res if isinstance(res, dict) else None
+    try:
+        wc_bin = rw._wc_bin(config.storage)
+    except rw.WorkspaceError:
+        return None
+    proc = subprocess.run(
+        [wc_bin, "writer-session", "host-check", str(path), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    payload.setdefault("_returncode", proc.returncode)
+    return payload
+
+
+def _build_correlation_refs(
+    *,
+    source_mode: str,
+    allocation_id: str | None = None,
+    task_key: str | None = None,
+    authority_key: str | None = None,
+    worktree_path: str | None = None,
+    lease_id: str | None = None,
+    drive_grant_id: str | None = None,
+    drive_grant_sha256: str | None = None,
+    target_folder_id: str | None = None,
+) -> dict[str, Any]:
+    """Build standard cross-subsystem ``correlation_refs`` (research/read-only ALWAYS sets wc_ref=None)."""
+    wc_ref: dict[str, Any] | None = None
+    if source_mode == "managed-worktree" and (allocation_id or worktree_path):
+        wc_ref = {
+            "allocation_id": allocation_id,
+            "task_key": task_key,
+            "authority_key": authority_key,
+            "worktree_path": worktree_path,
+            "lease_id": lease_id,
+        }
+    dg_ref: dict[str, Any] | None = None
+    if drive_grant_id or drive_grant_sha256 or target_folder_id:
+        dg_ref = {
+            "grant_id": drive_grant_id,
+            "grant_sha256": drive_grant_sha256,
+            "target_folder_id": target_folder_id,
+        }
+    return {
+        "wc_ref": wc_ref,
+        "drive_grant_ref": dg_ref,
+    }
 
 
 def _run_wc_status(repo_path: Path, config: GovernanceConfig) -> dict[str, Any] | None:
@@ -2047,6 +2122,16 @@ def admit_task(
             "delivery_ids": [],
             "completed_delivery_id": None,
         },
+        "correlation_refs": _build_correlation_refs(
+            source_mode=selected_mode,
+            allocation_id=(repo_scope or {}).get("allocation_id"),
+            task_key=(repo_scope or {}).get("task_key"),
+            authority_key=(repo_scope or {}).get("authority_key"),
+            worktree_path=(repo_scope or {}).get("worktree_path"),
+            drive_grant_id=delivery_info.get("drive_grant_id"),
+            drive_grant_sha256=delivery_info.get("drive_grant_sha256"),
+            target_folder_id=delivery_info.get("target_folder_id"),
+        ),
         "resource_admission": readiness["resource_admission"],
         "readiness_snapshot": {
             "development_admission_readiness": readiness["development_admission_readiness"],
@@ -2221,6 +2306,7 @@ def handoff_task(
     controller_allocation_id: str | None = None,
     controller_lifecycle: str | None = None,
     lease_recovery_status: str | None = None,
+    reference_handoff: dict[str, Any] | None = None,
     require_coordination_ready: bool = False,
     note: str = "",
 ) -> dict[str, Any]:
@@ -2287,6 +2373,7 @@ def handoff_task(
             controller_allocation_id,
             controller_lifecycle,
             lease_recovery_status,
+            reference_handoff,
         ]
     ):
         continuation_context = {
@@ -2299,6 +2386,7 @@ def handoff_task(
             "controller_allocation_id": controller_allocation_id,
             "controller_lifecycle": controller_lifecycle,
             "lease_recovery_status": lease_recovery_status,
+            "reference_handoff": dict(reference_handoff) if isinstance(reference_handoff, dict) else None,
         }
 
     admitted = admit_task(
@@ -2351,6 +2439,7 @@ def continue_task(
     repo_ref: str = "HEAD",
     repo_subpath: str = "",
     worktree_path: Path | None = None,
+    reference_handoff_worktree: Path | None = None,
     workspace_id: str | None = None,
     checkpoint_paths: list[str] | None = None,
     governance_matter_id: str | None = None,
@@ -2368,6 +2457,9 @@ def continue_task(
       - Never allocates extra worktrees to dodge conflicts or mutates canonical / HANDOFF_READY checkouts.
       - Optionally invokes formal CAS `worktree-controller resume` ONLY for `RETAINED` checkouts
         with no live holder when `resume_retained=True` and `resume_owner` matches exact record owner.
+      - Supports ``reference_handoff_worktree`` to read-only bind a frozen ``HANDOFF_READY``/``PRESERVED``
+        worktree (preserving its frozen commit & queued integration intent untouched) onto a separate
+        lawful ``ACTIVE`` linked worktree ``--path``.
       - Preserves task checkpoints/context into a signed `0600` continuation brief bound to the new task.
     """
     _ensure_trusted_host_caller(config)
@@ -2381,6 +2473,84 @@ def continue_task(
     ctrl_alloc_id: str | None = None
     ctrl_lifecycle: str | None = None
     lease_recovery_status = "NOT_APPLICABLE"
+    ref_handoff_info: dict[str, Any] | None = None
+
+    if reference_handoff_worktree is not None:
+        if not reference_handoff_worktree.expanduser().is_dir():
+            raise GovernanceError(
+                "INVALID_PATH",
+                f"--reference-handoff-worktree must be an existing directory: {reference_handoff_worktree}",
+            )
+        ref_resolved = reference_handoff_worktree.expanduser().resolve(strict=True)
+        ref_desc = _run_wc_describe(ref_resolved, config)
+        ref_code = str(ref_desc.get("code") or "")
+        ref_role = str(ref_desc.get("role") or "")
+        ref_same_can = bool(
+            ref_desc.get("repository_path")
+            and ref_desc.get("worktree_path")
+            and str(ref_desc.get("repository_path")) == str(ref_desc.get("worktree_path"))
+        )
+        if ref_code == "OUTSIDE_CONTROLLER_GOVERNANCE":
+            raise GovernanceError(
+                "NOT_A_MANAGED_WORKTREE",
+                f"reference handoff worktree is outside Controller governance: {ref_resolved}",
+            )
+        if (
+            ref_role in {"canonical", "control-plane"}
+            or ref_desc.get("canonical_protected") is True
+            or ref_code == "BLOCK_CANONICAL"
+            or ref_same_can
+        ):
+            raise GovernanceError(
+                "CANONICAL_WRITE_FORBIDDEN",
+                f"reference handoff worktree cannot be a protected canonical checkout: {ref_resolved}",
+            )
+        if ref_code != "WRITER_SESSION_DESCRIBED":
+            raise GovernanceError(
+                "WORKTREE_NOT_ELIGIBLE",
+                f"worktree-controller did not describe reference handoff worktree (code={ref_code!r})",
+            )
+        ref_lifecycle = str(ref_desc.get("lifecycle") or "")
+        if ref_lifecycle not in {"HANDOFF_READY", "PRESERVED"}:
+            raise GovernanceError(
+                "INVALID_REFERENCE_HANDOFF_LIFECYCLE",
+                (
+                    f"--reference-handoff-worktree {ref_resolved} has lifecycle {ref_lifecycle!r}; "
+                    "expected frozen HANDOFF_READY or PRESERVED worktree"
+                ),
+            )
+        frozen_commit: str | None = None
+        if (ref_resolved / ".git").exists():
+            frozen_commit = _resolve_git_head_oid(ref_resolved, "HEAD")
+        elif isinstance(ref_desc.get("head_oid"), str) and ref_desc.get("head_oid"):
+            frozen_commit = str(ref_desc["head_oid"])
+        elif isinstance(ref_desc.get("commit_oid"), str) and ref_desc.get("commit_oid"):
+            frozen_commit = str(ref_desc["commit_oid"])
+
+        queued_intent: dict[str, Any] | None = None
+        ref_repo_str = str(ref_desc.get("repository_path") or "")
+        if ref_repo_str:
+            ref_status = _run_wc_status(Path(ref_repo_str), config)
+            if isinstance(ref_status, dict):
+                for row in ref_status.get("worktrees") or []:
+                    if isinstance(row, dict) and str(row.get("path") or "") == str(ref_resolved):
+                        if row.get("integration_intent") is not None:
+                            queued_intent = row.get("integration_intent")
+                        if frozen_commit is None and isinstance(row.get("head_oid"), str):
+                            frozen_commit = str(row["head_oid"])
+                        break
+        ref_handoff_info = {
+            "worktree_path": str(ref_resolved),
+            "allocation_id": str(ref_desc.get("allocation_id") or "") or None,
+            "lifecycle": ref_lifecycle,
+            "owner": str(ref_desc.get("owner") or "") or None,
+            "task_key": str(ref_desc.get("task_key") or "") or None,
+            "frozen_commit": frozen_commit,
+            "integration_intent": queued_intent,
+            "origin_conversation_id": from_conversation_id,
+            "governance_matter_id": governance_matter_id,
+            "lifecycle_mutated": False,
+        }
 
     if to_mode == "managed-worktree":
         wt_candidate = worktree_path or repo_path
@@ -2390,6 +2560,15 @@ def continue_task(
                 "managed-worktree continuation requires an existing linked worktree --path",
             )
         wt_resolved = wt_candidate.expanduser().resolve(strict=True)
+        if ref_handoff_info is not None and str(wt_resolved) == ref_handoff_info["worktree_path"]:
+            raise GovernanceError(
+                "CHECKOUT_LIFECYCLE_NOT_ACTIVE",
+                (
+                    f"--path ({wt_resolved}) must be a separate ACTIVE linked worktree, "
+                    "not the frozen --reference-handoff-worktree"
+                ),
+                recovery_state="LIFECYCLE_FROZEN",
+            )
         desc = _run_wc_describe(wt_resolved, config)
         dcode = str(desc.get("code") or "")
         role = str(desc.get("role") or "")
@@ -2514,6 +2693,7 @@ def continue_task(
         controller_allocation_id=ctrl_alloc_id,
         controller_lifecycle=ctrl_lifecycle,
         lease_recovery_status=lease_recovery_status,
+        reference_handoff=ref_handoff_info,
         require_coordination_ready=require_coordination_ready,
         note=note or f"controlled continuation from {from_task_id or eff_from_sid}",
     )
@@ -2523,6 +2703,7 @@ def continue_task(
         "controller_allocation_id": ctrl_alloc_id,
         "controller_lifecycle": ctrl_lifecycle,
         "lease_recovery_status": lease_recovery_status,
+        "reference_handoff": ref_handoff_info,
     }
 
 
@@ -3049,6 +3230,125 @@ def _validate_allowed_source_root(
     return cand
 
 
+def _resolve_admitted_task_source_roots(
+    config: GovernanceConfig,
+    task: dict[str, Any],
+    *,
+    allow_research_workspace: bool = False,
+    verify_workspace_idle: bool = False,
+) -> dict[str, Any]:
+    """Validate formal ``task-admission/v1`` state & resolve authorized source roots.
+
+    Single authoritative parser shared by ``submit_task_artifact`` and controlled delivery
+    requests. Uses ONLY formal fields (``task_mode``, ``write_scope.{outbox_dir,outbox_dev,
+    outbox_ino}``, ``repository_scope.worktree_path``, ``research_workspace_scope``).
+    Supports historical tasks where ``outbox_dev``/``outbox_ino`` were both ``None`` while
+    still enforcing ``O_NOFOLLOW`` + UID checks; when dev/ino are recorded, exact
+    ``(st_dev, st_ino)`` match is mandatory to catch directory replacement.
+    """
+    tid = str(task.get("task_id") or "")
+    state = str(task.get("state") or "")
+    if state not in DELIVERABLE_TASK_STATES:
+        raise GovernanceError(
+            "TASK_STATE_NOT_DELIVERABLE",
+            f"task {tid!r} is in non-deliverable state {state!r} "
+            f"(allowed: {sorted(DELIVERABLE_TASK_STATES)})",
+        )
+
+    mode = str(task.get("task_mode") or "")
+    if mode not in TASK_MODES:
+        raise GovernanceError("INVALID_MODE", f"unsupported or missing task_mode in task {tid!r}: {mode!r}")
+
+    write_scope = task.get("write_scope") or {}
+    if not isinstance(write_scope, dict):
+        raise GovernanceError("TASK_AUTH_INVALID", f"task {tid!r} has malformed write_scope")
+
+    outbox_str = write_scope.get("outbox_dir")
+    raw_dev = write_scope.get("outbox_dev")
+    raw_ino = write_scope.get("outbox_ino")
+    exp_dev: int | None = None
+    exp_ino: int | None = None
+    if raw_dev is not None or raw_ino is not None:
+        if type(raw_dev) is not int or type(raw_ino) is not int:
+            raise GovernanceError("TASK_AUTH_INVALID", f"task {tid!r} has invalid outbox_dev/outbox_ino metadata")
+        exp_dev = raw_dev
+        exp_ino = raw_ino
+
+    outbox_root: Path | None = None
+    worktree_root: Path | None = None
+    workspace_root: Path | None = None
+    roots: list[Path] = []
+
+    if mode == "research-workspace":
+        if not allow_research_workspace:
+            raise GovernanceError(
+                "UNTRUSTED_CALLER_CONTEXT",
+                f"research-workspace task {tid!r} must use Research Workspace/Job delivery, not controlled delivery",
+            )
+        ws_scope = task.get("research_workspace_scope")
+        if not isinstance(ws_scope, dict) or not ws_scope.get("workspace_id"):
+            raise GovernanceError("TASK_AUTH_INVALID", f"research-workspace task {tid!r} missing workspace scope")
+        ws_id = str(ws_scope["workspace_id"])
+        try:
+            ws_rec, _wk, _mp, _ap, _lp = rw.load_and_verify_workspace(
+                config.storage, ws_id, verify_readonly_snapshot=False
+            )
+            if ws_rec["state"] == "ARCHIVED":
+                raise GovernanceError("WORKSPACE_ARCHIVED", f"workspace {ws_id!r} is ARCHIVED")
+            if verify_workspace_idle:
+                rw._require_no_conflicting_active_session(ws_rec)
+                if ws_rec.get("active_execution") is not None or ws_rec.get("active_delivery") is not None:
+                    raise GovernanceError(
+                        "WORKSPACE_BUSY_OR_RECOVERY_REQUIRED",
+                        f"workspace {ws_id!r} has active execution or delivery; wait or recover first",
+                    )
+        except rw.WorkspaceError as exc:
+            raise GovernanceError(exc.code, exc.reason) from exc
+        workspace_root = _validate_allowed_source_root(str(ws_rec["work_dir"]))
+        roots.append(workspace_root)
+    elif mode == "canonical-readonly":
+        if not isinstance(outbox_str, str) or not outbox_str:
+            raise GovernanceError(
+                "OUTBOX_NOT_ADMITTED",
+                f"canonical-readonly task {tid!r} has no admitted artifact outbox directory",
+            )
+        outbox_root = _validate_allowed_source_root(
+            outbox_str,
+            expected_dev=exp_dev,
+            expected_ino=exp_ino,
+            invalid_code="OUTBOX_UNSAFE",
+        )
+        roots.append(outbox_root)
+    elif mode == "managed-worktree":
+        if isinstance(outbox_str, str) and outbox_str:
+            outbox_root = _validate_allowed_source_root(
+                outbox_str,
+                expected_dev=exp_dev,
+                expected_ino=exp_ino,
+                invalid_code="OUTBOX_UNSAFE",
+            )
+            roots.append(outbox_root)
+        repo_scope = task.get("repository_scope") or {}
+        wt_str = repo_scope.get("worktree_path") if isinstance(repo_scope, dict) else None
+        if isinstance(wt_str, str) and wt_str:
+            worktree_root = _validate_allowed_source_root(wt_str)
+            roots.append(worktree_root)
+        if not roots:
+            raise GovernanceError(
+                "DELIVER_SOURCE_OUTSIDE_SCOPE",
+                f"managed-worktree task {tid!r} has no authorized deliverable source root",
+            )
+
+    return {
+        "task_id": tid,
+        "task_mode": mode,
+        "outbox_root": outbox_root,
+        "worktree_root": worktree_root,
+        "workspace_root": workspace_root,
+        "roots": roots,
+    }
+
+
 def _relative_source_exists_under_dir(root_dir: Path, source_parts: list[str]) -> bool:
     """Check whether clean ``source_parts`` exist under ``root_dir`` strictly via ``dir_fd`` + ``O_NOFOLLOW``."""
     try:
@@ -3105,73 +3405,42 @@ def submit_task_artifact(
         raise GovernanceError("DELIVER_INVALID_SOURCE", f"path traversal or .git refused in source: {source!r}")
 
     task = load_and_verify_task(config, task_id)
-    mode = str(task["task_mode"])
-    write_scope = task.get("write_scope") or {}
-    outbox_dev = write_scope.get("outbox_dev")
-    outbox_ino = write_scope.get("outbox_ino")
+    resolved_roots = _resolve_admitted_task_source_roots(
+        config,
+        task,
+        allow_research_workspace=True,
+        verify_workspace_idle=True,
+    )
+    mode = str(resolved_roots["task_mode"])
 
     # Determine strictly allowed delivery source root for this mode (symlink-free, no premature .resolve()).
     allowed_root: Path
     if mode == "research-workspace":
-        ws_scope = task.get("research_workspace_scope")
-        if not isinstance(ws_scope, dict) or not ws_scope.get("workspace_id"):
-            raise GovernanceError("TASK_AUTH_INVALID", f"research-workspace task {task_id!r} missing workspace scope")
-        ws_id = str(ws_scope["workspace_id"])
-        try:
-            ws_rec, _wk, _mp, _ap, _lp = rw.load_and_verify_workspace(
-                config.storage, ws_id, verify_readonly_snapshot=False
-            )
-            if ws_rec["state"] == "ARCHIVED":
-                raise GovernanceError("WORKSPACE_ARCHIVED", f"workspace {ws_id!r} is ARCHIVED")
-            rw._require_no_conflicting_active_session(ws_rec)
-            if ws_rec.get("active_execution") is not None or ws_rec.get("active_delivery") is not None:
-                raise GovernanceError(
-                    "WORKSPACE_BUSY_OR_RECOVERY_REQUIRED",
-                    f"workspace {ws_id!r} has active execution or delivery; wait or recover first",
-                )
-        except rw.WorkspaceError as exc:
-            raise GovernanceError(exc.code, exc.reason) from exc
-        allowed_root = _validate_allowed_source_root(str(ws_rec["work_dir"]))
+        ws_root = resolved_roots["workspace_root"]
+        assert ws_root is not None
+        allowed_root = ws_root
     elif mode == "canonical-readonly":
-        outbox = write_scope.get("outbox_dir")
-        if not isinstance(outbox, str) or not outbox:
-            raise GovernanceError(
-                "OUTBOX_NOT_ADMITTED",
-                f"canonical-readonly task {task_id!r} has no admitted artifact outbox directory",
-            )
-        allowed_root = _validate_allowed_source_root(
-            outbox,
-            expected_dev=outbox_dev if isinstance(outbox_dev, int) else None,
-            expected_ino=outbox_ino if isinstance(outbox_ino, int) else None,
-            invalid_code="OUTBOX_UNSAFE",
-        )
+        ob_root = resolved_roots["outbox_root"]
+        assert ob_root is not None
+        allowed_root = ob_root
     elif mode == "managed-worktree":
-        wt_str = (task.get("repository_scope") or {}).get("worktree_path")
-        outbox_str = write_scope.get("outbox_dir")
+        outbox_validated: Path | None = resolved_roots["outbox_root"]
+        wt_validated: Path | None = resolved_roots["worktree_root"]
         if source_root_kind == "outbox":
-            if not isinstance(outbox_str, str) or not outbox_str:
+            if outbox_validated is None:
                 raise GovernanceError("OUTBOX_NOT_ADMITTED", f"task {task_id!r} has no outbox directory")
-            allowed_root = _validate_allowed_source_root(
-                outbox_str,
-                expected_dev=outbox_dev if isinstance(outbox_dev, int) else None,
-                expected_ino=outbox_ino if isinstance(outbox_ino, int) else None,
-                invalid_code="OUTBOX_UNSAFE",
-            )
+            allowed_root = outbox_validated
         elif source_root_kind in {"worktree", "auto"}:
-            outbox_validated: Path | None = None
-            if source_root_kind == "auto" and isinstance(outbox_str, str) and outbox_str:
-                outbox_validated = _validate_allowed_source_root(
-                    outbox_str,
-                    expected_dev=outbox_dev if isinstance(outbox_dev, int) else None,
-                    expected_ino=outbox_ino if isinstance(outbox_ino, int) else None,
-                    invalid_code="OUTBOX_UNSAFE",
-                )
-            if outbox_validated is not None and _relative_source_exists_under_dir(outbox_validated, source_parts):
+            if (
+                source_root_kind == "auto"
+                and outbox_validated is not None
+                and _relative_source_exists_under_dir(outbox_validated, source_parts)
+            ):
                 allowed_root = outbox_validated
             else:
-                if not isinstance(wt_str, str) or not wt_str:
+                if wt_validated is None:
                     raise GovernanceError("TASK_AUTH_INVALID", f"managed-worktree task {task_id!r} missing worktree_path")
-                allowed_root = _validate_allowed_source_root(wt_str)
+                allowed_root = wt_validated
         else:
             raise GovernanceError("DELIVER_INVALID_SOURCE", f"unsupported source_root_kind: {source_root_kind!r}")
     else:
@@ -3266,6 +3535,16 @@ def submit_task_artifact(
             },
             "drive_grant_id": resolved_gid,
             "drive_grant": grant_dict,
+            "correlation_refs": _build_correlation_refs(
+                source_mode=mode,
+                allocation_id=(task.get("repository_scope") or {}).get("allocation_id"),
+                task_key=(task.get("repository_scope") or {}).get("task_key"),
+                authority_key=(task.get("repository_scope") or {}).get("authority_key"),
+                worktree_path=(task.get("repository_scope") or {}).get("worktree_path"),
+                drive_grant_id=resolved_gid,
+                drive_grant_sha256=rw.compute_grant_sha256(grant_dict),
+                target_folder_id=target_fid,
+            ),
             "destination": norm_dest,
             "remote": remote,
             "sub_rel": sub_rel,
@@ -3435,6 +3714,12 @@ def adopt_legacy_artifact(
             },
             "drive_grant_id": resolved_gid,
             "drive_grant": grant_dict,
+            "correlation_refs": _build_correlation_refs(
+                source_mode="legacy-recovery",
+                drive_grant_id=resolved_gid,
+                drive_grant_sha256=rw.compute_grant_sha256(grant_dict),
+                target_folder_id=target_fid,
+            ),
             "destination": norm_dest,
             "remote": remote,
             "sub_rel": sub_rel,
@@ -4134,12 +4419,61 @@ def _is_inside_canonical_checkout(path: Path, config: GovernanceConfig) -> bool:
     )
 
 
-def _collect_controlled_caller_binding(
+def _match_lineage_holder(
+    holder: dict[str, Any] | None,
+    lineage: list[dict[str, Any]],
+) -> bool:
+    """Return True iff ``holder`` (pid, boot_id, start_ticks) matches a live process in ``lineage``."""
+    if not isinstance(holder, dict):
+        return False
+    h_pid = holder.get("pid")
+    h_boot = holder.get("boot_id")
+    h_ticks = holder.get("start_ticks")
+    if type(h_pid) is not int or h_pid < 1 or not isinstance(h_boot, str) or type(h_ticks) is not int:
+        return False
+    for anc in lineage:
+        if (
+            anc.get("pid") == h_pid
+            and anc.get("boot_id") == h_boot
+            and anc.get("start_ticks") == h_ticks
+            and anc.get("state") != "Z"
+        ):
+            return True
+    return False
+
+
+def _detect_client_from_lineage(lineage: list[dict[str, Any]]) -> str | None:
+    """Inspect kernel /proc ancestor executables for a known or forbidden client binary."""
+    for anc in lineage:
+        exe = str(anc.get("exe_realpath") or "")
+        base = Path(exe).name.lower() if exe else ""
+        if base in rw.FORBIDDEN_CLIENTS:
+            raise GovernanceError(
+                "CLIENT_FORBIDDEN",
+                f"forbidden client {base!r} detected in caller process lineage",
+            )
+        if base in rw.ALLOWED_CLIENTS:
+            return base
+    return None
+
+
+def _resolve_delivery_principal(
     config: GovernanceConfig,
     *,
     cwd: Path | None = None,
+    host_admin: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Collect kernel /proc caller identity for controlled delivery; always refuse research-workspace."""
+    """Unified principal resolver for request/status/list/recover across 4 explicit classes:
+
+      - ``strict_crs``: kernel ``/proc`` signed ``canonical-readonly`` session bound to
+        ``(session_id, task_id, outbox_dir, client_id)``.
+      - ``managed_worktree_agent``: Controller ``writer-session host-check`` + ``describe`` +
+        ``/proc`` lineage authentication bound to real ``(allocation_id, task_key, authority_key,
+        owner, client_id, lease_id, linked_worktree_root)`` (never ``"unknown"``).
+      - ``bare_client_session``: un-admitted local session limited to non-task deliveries it
+        created itself or allowed controlled source roots (never cross-task or cross-session).
+      - ``host_admin``: explicit host-trusted admin path (forbidden inside guarded sessions).
+    """
     try:
         active = rw.find_matching_ancestor_session(config.storage, start_pid=config.start_pid)
     except rw.WorkspaceError as exc:
@@ -4151,61 +4485,322 @@ def _collect_controlled_caller_binding(
     if active is not None and active.get("session_mode") != "canonical-readonly":
         raise GovernanceError(
             "UNTRUSTED_CALLER_CONTEXT",
-            f"controlled delivery request is forbidden inside isolated Research Workspace session "
+            f"controlled delivery operation is forbidden inside isolated Research Workspace session "
             f"{active.get('session_id')!r}; use Research Workspace/Job delivery contract instead",
         )
     if active is None and os.environ.get("RESEARCH_WORKSPACE_ID"):
         raise GovernanceError(
             "UNTRUSTED_CALLER_CONTEXT",
-            "controlled delivery request refused when RESEARCH_WORKSPACE_ID is present",
+            "controlled delivery operation refused when RESEARCH_WORKSPACE_ID is present",
         )
 
+    lineage = rw.collect_ancestor_lineage(config.start_pid)
+    lineage_client = _detect_client_from_lineage(lineage)
     ident = rw.current_process_identity()
     try:
         exe_real = os.path.realpath(f"/proc/{ident['pid']}/exe")
     except OSError:
         exe_real = ""
     eff_cwd = (cwd or Path.cwd()).resolve(strict=False)
+    lineage_ids = [
+        {"pid": anc["pid"], "boot_id": anc["boot_id"], "start_ticks": anc["start_ticks"]}
+        for anc in lineage
+    ]
 
-    strict_crs = active is not None
-    detected_mode = "canonical-readonly"
-    linked_worktree_root: str | None = None
-    if strict_crs:
-        detected_mode = "canonical-readonly"
-    else:
-        try:
-            dec = _run_wc_describe(eff_cwd, config)
-            code = str(dec.get("code") or "")
-            role = str(dec.get("role") or "")
-            repo_p = dec.get("repository_path")
-            wt_p = dec.get("worktree_path")
-            same_as_canonical = bool(repo_p and wt_p and str(repo_p) == str(wt_p))
-            if (
-                code == "WRITER_SESSION_DESCRIBED"
-                and role not in {"canonical", "control-plane"}
-                and dec.get("canonical_protected") is not True
-                and not same_as_canonical
-                and isinstance(wt_p, str)
-                and wt_p
-            ):
-                detected_mode = "managed-worktree"
-                linked_worktree_root = str(Path(wt_p).resolve(strict=False))
-        except (GovernanceError, rw.WorkspaceError, OSError):
-            pass
+    if active is not None:
+        if host_admin:
+            raise GovernanceError(
+                "UNTRUSTED_CALLER_CONTEXT",
+                "host-admin delivery operation is forbidden inside active strict canonical-readonly session",
+            )
+        raw_cid = str(active.get("client_id") or "agy").strip().lower()
+        if not raw_cid or raw_cid in rw.FORBIDDEN_CLIENTS or raw_cid not in rw.ALLOWED_CLIENTS:
+            raise GovernanceError(
+                "CLIENT_FORBIDDEN",
+                f"unknown or forbidden client_id {raw_cid!r} in canonical-readonly session",
+            )
+        binding = {
+            **ident,
+            "uid": os.getuid(),
+            "exe_realpath": exe_real,
+            "cwd": str(eff_cwd),
+            "principal_type": "strict_crs",
+            "detected_mode": "canonical-readonly",
+            "strict_crs": True,
+            "client_id": raw_cid,
+            "ancestor_session_id": active.get("session_id"),
+            "admitted_task_id": active.get("task_id"),
+            "bound_outbox_dir": active.get("outbox_dir"),
+            "linked_worktree_root": None,
+            "allocation_id": None,
+            "task_key": None,
+            "authority_key": None,
+            "owner": None,
+            "lease_id": None,
+            "lineage_identities": lineage_ids,
+        }
+        return binding, active
 
+    if host_admin:
+        binding = {
+            **ident,
+            "uid": os.getuid(),
+            "exe_realpath": exe_real,
+            "cwd": str(eff_cwd),
+            "principal_type": "host_admin",
+            "detected_mode": "canonical-readonly",
+            "strict_crs": False,
+            "client_id": "host-admin",
+            "ancestor_session_id": None,
+            "admitted_task_id": None,
+            "bound_outbox_dir": None,
+            "linked_worktree_root": None,
+            "allocation_id": None,
+            "task_key": None,
+            "authority_key": None,
+            "owner": None,
+            "lease_id": None,
+            "lineage_identities": lineage_ids,
+        }
+        return binding, None
+
+    # Probe Controller for managed-worktree agent identity (`describe` + `host-check` + `/proc` lineage).
+    try:
+        dec = _run_wc_describe(eff_cwd, config)
+    except (GovernanceError, rw.WorkspaceError, OSError):
+        dec = {}
+
+    code = str(dec.get("code") or "")
+    role = str(dec.get("role") or "")
+    repo_p = dec.get("repository_path")
+    wt_p = dec.get("worktree_path")
+    same_as_canonical = bool(repo_p and wt_p and str(repo_p) == str(wt_p))
+    is_linked_wt = bool(
+        code == "WRITER_SESSION_DESCRIBED"
+        and role not in {"canonical", "control-plane"}
+        and dec.get("canonical_protected") is not True
+        and not same_as_canonical
+        and isinstance(wt_p, str)
+        and wt_p
+    )
+
+    if is_linked_wt:
+        hc = _run_wc_host_check(eff_cwd, config)
+        lease = dec.get("lease") if isinstance(dec.get("lease"), dict) else {}
+        desc_holder = lease.get("holder") if isinstance(lease.get("holder"), dict) else None
+
+        hc_ok = False
+        hc_explicit_deny = False
+        hc_holder: dict[str, Any] | None = None
+        if isinstance(hc, dict):
+            hc_decision = hc.get("decision") if isinstance(hc.get("decision"), dict) else hc
+            hc_ok = bool(
+                hc_decision.get("ok") is True
+                or hc_decision.get("authenticated") is True
+                or str(hc_decision.get("code") or "") in {"HOST_CHECK_OK", "WRITER_SESSION_AUTHENTICATED"}
+            )
+            hc_explicit_deny = not hc_ok and bool(
+                hc_decision.get("ok") is False
+                or hc_decision.get("authenticated") is False
+                or str(hc_decision.get("admission") or "").upper() in {"REFUSED", "DENIED"}
+                or int(hc.get("_returncode", 0)) != 0
+            )
+            cand_h = hc_decision.get("holder")
+            if isinstance(cand_h, dict):
+                hc_holder = cand_h
+            elif isinstance(hc_decision.get("lease"), dict) and isinstance(hc_decision["lease"].get("holder"), dict):
+                hc_holder = hc_decision["lease"]["holder"]
+
+        lease_status = str(lease.get("status") or "ACTIVE").upper()
+        lineage_matched = (
+            not hc_explicit_deny
+            and lease_status == "ACTIVE"
+            and _match_lineage_holder(hc_holder or desc_holder, lineage)
+        )
+        if hc_ok or (hc is None and lineage_matched):
+            eff_holder = hc_holder or desc_holder or {}
+            hc_client = str(eff_holder.get("client_id") or "").strip().lower()
+            if not hc_client or hc_client in rw.FORBIDDEN_CLIENTS or hc_client not in rw.ALLOWED_CLIENTS:
+                raise GovernanceError(
+                    "UNTRUSTED_CALLER_CONTEXT",
+                    f"managed-worktree holder has unknown or forbidden provider/client_id: {hc_client!r}",
+                )
+            alloc_id = str(
+                dec.get("allocation_id")
+                or (hc.get("allocation_id") if isinstance(hc, dict) else "")
+                or ""
+            ).strip()
+            if not alloc_id:
+                raise GovernanceError(
+                    "UNTRUSTED_CALLER_CONTEXT",
+                    "managed-worktree authentication missing Controller allocation_id",
+                )
+            binding = {
+                **ident,
+                "uid": os.getuid(),
+                "exe_realpath": exe_real,
+                "cwd": str(eff_cwd),
+                "principal_type": "managed_worktree_agent",
+                "detected_mode": "managed-worktree",
+                "strict_crs": False,
+                "client_id": hc_client,
+                "ancestor_session_id": eff_holder.get("session_id"),
+                "admitted_task_id": None,
+                "bound_outbox_dir": None,
+                "linked_worktree_root": str(Path(wt_p).resolve(strict=False)),
+                "allocation_id": alloc_id,
+                "task_key": dec.get("task_key") or (hc.get("task_key") if isinstance(hc, dict) else None),
+                "authority_key": dec.get("authority_key") or (hc.get("authority_key") if isinstance(hc, dict) else None),
+                "owner": dec.get("owner") or (hc.get("owner") if isinstance(hc, dict) else None),
+                "lease_id": lease.get("lease_id") or (hc.get("lease_id") if isinstance(hc, dict) else None),
+                "lineage_identities": lineage_ids,
+            }
+            return binding, None
+
+    # Un-admitted bare client session (never writes "unknown" and cannot claim arbitrary task_id/delivery_id).
     binding = {
         **ident,
         "uid": os.getuid(),
         "exe_realpath": exe_real,
         "cwd": str(eff_cwd),
-        "detected_mode": detected_mode,
-        "strict_crs": strict_crs,
-        "ancestor_session_id": active.get("session_id") if active else None,
-        "admitted_task_id": active.get("task_id") if active else None,
-        "bound_outbox_dir": active.get("outbox_dir") if active else None,
-        "linked_worktree_root": linked_worktree_root,
+        "principal_type": "bare_client_session",
+        "detected_mode": "canonical-readonly",
+        "strict_crs": False,
+        "client_id": lineage_client or "host-bare-session",
+        "ancestor_session_id": None,
+        "admitted_task_id": None,
+        "bound_outbox_dir": None,
+        "linked_worktree_root": None,
+        "allocation_id": None,
+        "task_key": None,
+        "authority_key": None,
+        "owner": None,
+        "lease_id": None,
+        "lineage_identities": lineage_ids,
     }
-    return binding, active
+    return binding, None
+
+
+def _principal_matches_creator_process(record: dict[str, Any], principal: dict[str, Any]) -> bool:
+    """Check whether ``principal`` shares live kernel process/ancestor identity with the record creator."""
+    lineage = principal.get("lineage_identities") or []
+    caller_keys = {
+        (int(item["pid"]), str(item["boot_id"]), int(item["start_ticks"]))
+        for item in lineage
+        if isinstance(item, dict)
+        and type(item.get("pid")) is int
+        and isinstance(item.get("boot_id"), str)
+        and type(item.get("start_ticks")) is int
+    }
+    caller_keys.add((int(principal["pid"]), str(principal["boot_id"]), int(principal["start_ticks"])))
+
+    for field_name in ("caller_binding", "adopted_by", "submitted_by"):
+        creator = record.get(field_name)
+        if not isinstance(creator, dict):
+            continue
+        c_pid = creator.get("pid")
+        c_boot = creator.get("boot_id")
+        c_ticks = creator.get("start_ticks")
+        if (
+            type(c_pid) is int
+            and isinstance(c_boot, str)
+            and type(c_ticks) is int
+            and (c_pid, c_boot, c_ticks) in caller_keys
+        ):
+            return True
+    return False
+
+
+def _delivery_belongs_to_principal(record: dict[str, Any], principal: dict[str, Any]) -> bool:
+    """Return True iff ``principal`` is authorized to inspect/list/recover ``record``."""
+    ptype = str(principal.get("principal_type") or "")
+    if ptype == "host_admin":
+        return True
+
+    rec_cb = record.get("caller_binding") if isinstance(record.get("caller_binding"), dict) else {}
+    rec_tid = record.get("task_id")
+
+    if ptype == "strict_crs":
+        bound_tid = principal.get("admitted_task_id")
+        bound_sid = principal.get("ancestor_session_id")
+        if rec_tid is not None:
+            return bool(bound_tid and str(rec_tid) == str(bound_tid))
+        return bool(
+            bound_sid
+            and (
+                str(record.get("session_id") or "") == str(bound_sid)
+                or str(rec_cb.get("ancestor_session_id") or "") == str(bound_sid)
+            )
+        )
+
+    if ptype == "managed_worktree_agent":
+        alloc_id = str(principal.get("allocation_id") or "")
+        wt_root = str(principal.get("linked_worktree_root") or "")
+        rec_alloc = str(rec_cb.get("allocation_id") or "")
+        if rec_alloc:
+            return bool(alloc_id and rec_alloc == alloc_id)
+        corr_wc = (record.get("correlation_refs") or {}).get("wc_ref")
+        if isinstance(corr_wc, dict) and corr_wc.get("allocation_id"):
+            return bool(alloc_id and str(corr_wc["allocation_id"]) == alloc_id)
+        return bool(
+            wt_root
+            and record.get("source_mode") == "managed-worktree"
+            and str(record.get("allowed_source_root") or "") == wt_root
+        )
+
+    if ptype == "bare_client_session":
+        # Bare sessions may NEVER access task-bound or strict_crs/managed-worktree deliveries!
+        if rec_tid is not None:
+            return False
+        if rec_cb.get("strict_crs") is True or rec_cb.get("principal_type") in {
+            "strict_crs",
+            "managed_worktree_agent",
+        }:
+            return False
+        return _principal_matches_creator_process(record, principal)
+
+    return False
+
+
+def _delivery_next_steps(
+    delivery_id: str,
+    *,
+    status: str,
+    principal_type: str,
+    grant_status: str = "ACTIVE",
+    active_dead: bool = False,
+) -> list[str]:
+    """Generate mode-aware, actually-reachable next_steps commands (never suggest execute to strict_crs)."""
+    if status == "VERIFIED_DELIVERED":
+        return []
+    if grant_status != "ACTIVE":
+        return [
+            f"Drive grant status is {grant_status}; ask host admin to inspect or register an ACTIVE drive-grant/v1."
+        ]
+    if principal_type == "strict_crs":
+        if active_dead:
+            return [
+                f"agent-session deliver recover --delivery-id {delivery_id} --json",
+                f"agent-session deliver status --delivery-id {delivery_id} --json",
+            ]
+        return [
+            f"agent-session deliver status --delivery-id {delivery_id} --json",
+            "agent-session deliver list --json",
+        ]
+    if principal_type == "host_admin":
+        if active_dead:
+            return [f"agent-session deliver recover --delivery-id {delivery_id} --execute --json"]
+        return [
+            f"agent-session deliver execute --delivery-id {delivery_id}",
+            f"agent-session deliver status --delivery-id {delivery_id} --json",
+        ]
+    # managed_worktree_agent / bare_client_session
+    if active_dead:
+        return [f"agent-session deliver recover --delivery-id {delivery_id} --execute --json"]
+    return [
+        f"agent-session deliver recover --delivery-id {delivery_id} --execute --json",
+        f"agent-session deliver status --delivery-id {delivery_id} --json",
+    ]
 
 
 def _allowed_source_roots_for_controlled_request(
@@ -4215,9 +4810,11 @@ def _allowed_source_roots_for_controlled_request(
     task_id: str | None,
 ) -> tuple[list[Path], str | None]:
     """Return strictly allowed source root directories and resolved admitted task_id (if any)."""
+    ptype = str(caller_binding.get("principal_type") or "")
     admitted_tid = caller_binding.get("admitted_task_id")
-    if caller_binding.get("strict_crs"):
-        if task_id and admitted_tid and task_id != admitted_tid:
+
+    if ptype == "strict_crs" or caller_binding.get("strict_crs"):
+        if task_id and (not admitted_tid or str(task_id) != str(admitted_tid)):
             raise GovernanceError(
                 "CALLER_TASK_SCOPE_DENIED",
                 f"canonical-readonly session is bound to task {admitted_tid!r}, not {task_id!r}",
@@ -4228,34 +4825,47 @@ def _allowed_source_roots_for_controlled_request(
                 "DELIVER_SOURCE_OUTSIDE_SCOPE",
                 "canonical-readonly session has no admitted outbox_dir bound for delivery",
             )
-        resolved_outbox = _validate_allowed_source_root(outbox_raw)
         if admitted_tid:
             trec = load_and_verify_task(config, str(admitted_tid))
-            ob = trec.get("outbox") or {}
-            if isinstance(ob, dict) and ob.get("dev") is not None and ob.get("ino") is not None:
-                _validate_allowed_source_root(
-                    outbox_raw,
-                    expected_dev=int(ob["dev"]),
-                    expected_ino=int(ob["ino"]),
+            resolved_task = _resolve_admitted_task_source_roots(config, trec, allow_research_workspace=False)
+            task_outbox = resolved_task["outbox_root"]
+            if task_outbox is None:
+                raise GovernanceError(
+                    "OUTBOX_NOT_ADMITTED",
+                    f"admitted task {admitted_tid!r} has no authorized outbox directory",
                 )
-        return [resolved_outbox], str(admitted_tid) if admitted_tid else None
+            if str(Path(outbox_raw).resolve(strict=False)) != str(task_outbox.resolve(strict=False)):
+                raise GovernanceError(
+                    "DELIVER_SOURCE_OUTSIDE_SCOPE",
+                    f"session outbox_dir {outbox_raw!r} disagrees with admitted task outbox {str(task_outbox)!r}",
+                )
+            return [task_outbox], str(admitted_tid)
+        resolved_outbox = _validate_allowed_source_root(outbox_raw, invalid_code="OUTBOX_UNSAFE")
+        return [resolved_outbox], None
 
     if task_id:
-        trec = load_and_verify_task(config, task_id)
-        roots: list[Path] = []
-        ob = trec.get("outbox") or {}
-        if isinstance(ob, dict) and isinstance(ob.get("path"), str) and ob["path"]:
-            roots.append(
-                _validate_allowed_source_root(
-                    ob["path"],
-                    expected_dev=int(ob["dev"]) if ob.get("dev") is not None else None,
-                    expected_ino=int(ob["ino"]) if ob.get("ino") is not None else None,
-                )
+        if ptype == "bare_client_session":
+            raise GovernanceError(
+                "CALLER_TASK_SCOPE_DENIED",
+                f"un-admitted bare session cannot claim admitted task {task_id!r}; "
+                "task_id is an identifier, not an authorization credential",
             )
-        if trec.get("mode") == "managed-worktree":
-            wt = (trec.get("inputs") or {}).get("worktree_path")
-            if isinstance(wt, str) and wt:
-                roots.append(_validate_allowed_source_root(wt))
+        trec = load_and_verify_task(config, task_id)
+        resolved_task = _resolve_admitted_task_source_roots(config, trec, allow_research_workspace=False)
+        if ptype == "managed_worktree_agent":
+            wt_root = caller_binding.get("linked_worktree_root")
+            task_wt = resolved_task["worktree_root"]
+            if (
+                resolved_task["task_mode"] != "managed-worktree"
+                or task_wt is None
+                or not wt_root
+                or str(task_wt.resolve(strict=False)) != str(Path(str(wt_root)).resolve(strict=False))
+            ):
+                raise GovernanceError(
+                    "CALLER_TASK_SCOPE_DENIED",
+                    f"managed-worktree principal ({wt_root!r}) is not authorized for task {task_id!r}",
+                )
+        roots = list(resolved_task["roots"])
         if not roots:
             raise GovernanceError(
                 "DELIVER_SOURCE_OUTSIDE_SCOPE",
@@ -4331,6 +4941,322 @@ def _read_controlled_request_file(
     return parsed
 
 
+def _list_all_deliveries_unchecked(config: GovernanceConfig) -> list[dict[str, Any]]:
+    """Internal helper enumerating all HMAC-verified delivery records without principal filtering."""
+    ddir = _deliveries_dir(config.governance_root)
+    if not ddir.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in sorted(ddir.iterdir()):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        if not (entry / "manifest.json").exists():
+            continue
+        rec, _k, _mp, _ap, _lp, _pd = load_and_verify_delivery(config, entry.name)
+        out.append(rec)
+    return out
+
+
+def _delivery_dispatch_trigger_path(gov_root: Path) -> Path:
+    """Host-dispatch wakeup trigger file under ``governance/v1/deliveries/.dispatch-trigger`` (never an authorization)."""
+    return _deliveries_dir(gov_root) / ".dispatch-trigger"
+
+
+def request_delivery_host_dispatch(
+    config: GovernanceConfig,
+    delivery_id: str,
+    *,
+    host_admin: bool = False,
+) -> dict[str, Any]:
+    """Queue an HMAC-signed controlled delivery for host-trusted dispatch and touch the wakeup trigger."""
+    principal, _active = _resolve_delivery_principal(config, host_admin=host_admin)
+    did = _validate_gov_id(delivery_id, field_name="delivery_id", code="INVALID_DELIVERY_ID")
+    _ddir, _mp, _ap, lock_path, _pdir = _delivery_paths(config.governance_root, did)
+    reg_lock = _deliveries_dir(config.governance_root) / "registry.lock"
+    now = rw._now_iso()
+
+    with rw._file_lock(reg_lock), rw._file_lock(lock_path):
+        record, key, mpath, apath, _lp, _pd = load_and_verify_delivery(config, did)
+        if not _delivery_belongs_to_principal(record, principal):
+            raise GovernanceError(
+                "CALLER_TASK_SCOPE_DENIED",
+                f"delivery {did!r} does not belong to the current caller principal",
+            )
+        if record.get("kind") != "controlled-request":
+            raise GovernanceError(
+                "DELIVER_DISPATCH_UNSUPPORTED",
+                f"only controlled-request deliveries support host dispatch (got {record.get('kind')!r})",
+            )
+        if record.get("status") == "VERIFIED_DELIVERED":
+            return {
+                "ok": True,
+                "command": "deliver.dispatch_request",
+                "delivery_id": did,
+                "already_delivered": True,
+                "status": "VERIFIED_DELIVERED",
+                "delivery": record,
+            }
+        # Re-verify grant is still ACTIVE & digest-pinned before queueing wakeup.
+        gid = str(record.get("drive_grant_id") or "")
+        if not gid:
+            raise GovernanceError("DRIVE_GRANT_REQUIRED", f"delivery {did!r} missing drive_grant_id")
+        grec = load_and_verify_drive_grant(config, gid, require_active=True)
+        if record.get("drive_grant_sha256") and grec.get("grant_sha256") != record.get("drive_grant_sha256"):
+            raise GovernanceError("GRANT_INTEGRITY_VIOLATION", f"drive-grant/v1 {gid!r} digest drifted")
+
+        cur_hd = record.get("host_dispatch") if isinstance(record.get("host_dispatch"), dict) else {}
+        if cur_hd.get("state") == "CLAIMED" and rw.is_process_identity_alive(cur_hd.get("claim_owner_process")):
+            return {
+                "ok": True,
+                "command": "deliver.dispatch_request",
+                "delivery_id": did,
+                "already_claimed_live": True,
+                "status": record["status"],
+                "delivery": record,
+            }
+
+        record["host_dispatch"] = {
+            "state": "PENDING",
+            "requested": True,
+            "requested_at": now,
+            "requested_by_principal": principal["principal_type"],
+            "requested_by_session": principal.get("ancestor_session_id"),
+            "claim_owner_process": None,
+            "claimed_at": None,
+            "completed_at": None,
+            "last_error": None,
+        }
+        record["updated_at"] = now
+        _sign_and_write_delivery(mpath, record, key)
+        _append_gov_audit(
+            apath,
+            key,
+            {
+                "at": now,
+                "event": "delivery_host_dispatch_requested",
+                "delivery_id": did,
+                "principal_type": principal["principal_type"],
+                "session_id": principal.get("ancestor_session_id"),
+            },
+        )
+        rw._atomic_write_json(
+            _delivery_dispatch_trigger_path(config.governance_root),
+            {"delivery_id": did, "at": now, "nonce": secrets.token_hex(6)},
+        )
+
+    return {
+        "ok": True,
+        "command": "deliver.dispatch_request",
+        "delivery_id": did,
+        "queued": True,
+        "status": record["status"],
+        "delivery": record,
+    }
+
+
+def dispatch_pending_deliveries(
+    config: GovernanceConfig,
+    *,
+    max_deliveries: int = 8,
+    delivery_id: str | None = None,
+) -> dict[str, Any]:
+    """Host-trusted worker advancing pending/crashed controlled deliveries with crash-safe one-by-one claim.
+
+    Never batch-clears ``requested`` before execution: each delivery is atomically claimed with
+    ``host_dispatch.state = "CLAIMED"`` + kernel ``/proc`` ``claim_owner_process`` and immediately
+    executed; if a prior dispatcher crashed mid-claim, liveness checks detect the dead PID and
+    safely take over recovery while still refusing live concurrent dispatchers.
+    """
+    caller = _ensure_trusted_host_caller(config)
+    ddir = _deliveries_dir(config.governance_root)
+    if not ddir.exists():
+        return {
+            "ok": True,
+            "command": "deliver.dispatch_pending",
+            "dispatched_count": 0,
+            "failed_count": 0,
+            "skipped_live_count": 0,
+            "dispatched": [],
+            "failed": [],
+            "skipped_live": [],
+        }
+
+    limit = max(1, min(64, int(max_deliveries)))
+    entries = (
+        [_delivery_paths(config.governance_root, delivery_id)[0]]
+        if delivery_id is not None
+        else sorted(ddir.iterdir())
+    )
+
+    dispatched: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    skipped_live: list[str] = []
+    processed = 0
+
+    for child in entries:
+        if processed >= limit:
+            break
+        if not child.is_dir() or child.is_symlink() or not (child / "manifest.json").is_file():
+            continue
+        did = child.name
+        _d, _mp, _ap, lock_path, pdir = _delivery_paths(config.governance_root, did)
+
+        claimed = False
+        reclaimed_from_crash = False
+        with rw._file_lock(lock_path):
+            try:
+                rec, key, mpath, apath, _lp, _pd = load_and_verify_delivery(config, did)
+            except GovernanceError:
+                continue
+            if rec.get("kind") != "controlled-request":
+                continue
+            if rec.get("status") == "VERIFIED_DELIVERED":
+                continue
+
+            hd = rec.get("host_dispatch") if isinstance(rec.get("host_dispatch"), dict) else None
+            if hd is None:
+                continue
+            hd_state = str(hd.get("state") or "")
+            is_pending = hd_state == "PENDING" or (hd.get("requested") is True and hd_state not in {"CLAIMED", "COMPLETED", "FAILED"})
+            is_claimed = hd_state == "CLAIMED"
+
+            if not is_pending and not is_claimed:
+                continue
+
+            if is_claimed:
+                if rw.is_process_identity_alive(hd.get("claim_owner_process")):
+                    skipped_live.append(did)
+                    continue
+                reclaimed_from_crash = True
+
+            # Check active_operation liveness; refuse if live, recover stale dead op before re-claiming.
+            active_op = rec.get("active_operation")
+            if isinstance(active_op, dict):
+                if rw.is_process_identity_alive(active_op.get("owner_process")):
+                    skipped_live.append(did)
+                    continue
+                rec["active_operation"] = None
+                rec["status"] = "PARTIAL_INTERRUPTED"
+                rec["receipts"].append(
+                    {
+                        "receipt_id": active_op.get("receipt_id", f"rcpt-{secrets.token_hex(6)}"),
+                        "at": rw._now_iso(),
+                        "status": "PARTIAL_INTERRUPTED",
+                        "dry_run": bool(active_op.get("dry_run", False)),
+                        "note": "dispatcher detected dead active_operation owner; recovering before retry",
+                    }
+                )
+                reclaimed_from_crash = True
+
+            now = rw._now_iso()
+            new_hd = dict(hd)
+            new_hd["state"] = "CLAIMED"
+            new_hd["requested"] = True
+            new_hd["claimed_at"] = now
+            new_hd["claim_owner_process"] = caller
+            new_hd["reclaimed_from_crash"] = reclaimed_from_crash
+            rec["host_dispatch"] = new_hd
+            rec["updated_at"] = now
+            _sign_and_write_delivery(mpath, rec, key)
+            _append_gov_audit(
+                apath,
+                key,
+                {
+                    "at": now,
+                    "event": "delivery_host_dispatch_reclaimed" if reclaimed_from_crash else "delivery_host_dispatch_claimed",
+                    "delivery_id": did,
+                    "dispatcher_pid": caller["pid"],
+                },
+            )
+            claimed = True
+
+        if not claimed:
+            continue
+        processed += 1
+
+        try:
+            # Live re-verification BEFORE executing: grant ACTIVE + digest, sealed 0400 payload, and record integrity.
+            rec_live, _k_live, _mp_live, _ap_live, _lp_live, _pd_live = load_and_verify_delivery(config, did)
+            gid = str(rec_live.get("drive_grant_id") or "")
+            if not gid:
+                raise GovernanceError("DRIVE_GRANT_REQUIRED", f"delivery {did!r} missing drive_grant_id")
+            grec = load_and_verify_drive_grant(config, gid, require_active=True)
+            if rec_live.get("drive_grant_sha256") and grec.get("grant_sha256") != rec_live.get("drive_grant_sha256"):
+                raise GovernanceError(
+                    "GRANT_INTEGRITY_VIOLATION",
+                    f"drive-grant/v1 {gid!r} digest drifted since request creation",
+                )
+            _verify_sealed_payload(pdir, list(rec_live["files"]))
+
+            if int(rec_live.get("attempt_count", 0)) == 0:
+                execute_delivery(config, delivery_id=did, dry_run=True)
+            exec_res = execute_delivery(config, delivery_id=did, dry_run=False)
+
+            with rw._file_lock(lock_path):
+                fin_rec, fin_key, fin_mp, fin_ap, _flp, _fpd = load_and_verify_delivery(config, did)
+                fin_hd = dict(fin_rec.get("host_dispatch") or {})
+                fin_hd["state"] = "COMPLETED"
+                fin_hd["requested"] = False
+                fin_hd["claim_owner_process"] = None
+                fin_hd["completed_at"] = rw._now_iso()
+                fin_hd["last_error"] = None
+                fin_rec["host_dispatch"] = fin_hd
+                fin_rec["updated_at"] = rw._now_iso()
+                _sign_and_write_delivery(fin_mp, fin_rec, fin_key)
+                _append_gov_audit(
+                    fin_ap,
+                    fin_key,
+                    {
+                        "at": rw._now_iso(),
+                        "event": "delivery_host_dispatch_completed",
+                        "delivery_id": did,
+                        "status": exec_res["status"],
+                    },
+                )
+            dispatched.append(
+                {
+                    "delivery_id": did,
+                    "status": exec_res["status"],
+                    "reclaimed_from_crash": reclaimed_from_crash,
+                    "recovered_idempotently": bool(exec_res.get("recovered_idempotently")),
+                }
+            )
+        except (GovernanceError, rw.WorkspaceError) as exc:
+            with rw._file_lock(lock_path), suppress(GovernanceError):
+                err_rec, err_key, err_mp, err_ap, _elp, _epd = load_and_verify_delivery(config, did)
+                err_hd = dict(err_rec.get("host_dispatch") or {})
+                err_hd["state"] = "FAILED"
+                err_hd["requested"] = False
+                err_hd["claim_owner_process"] = None
+                err_hd["last_error"] = {"code": exc.code, "reason": exc.reason}
+                err_rec["host_dispatch"] = err_hd
+                err_rec["updated_at"] = rw._now_iso()
+                _sign_and_write_delivery(err_mp, err_rec, err_key)
+                _append_gov_audit(
+                    err_ap,
+                    err_key,
+                    {
+                        "at": rw._now_iso(),
+                        "event": "delivery_host_dispatch_failed",
+                        "delivery_id": did,
+                        "code": exc.code,
+                        "reason": exc.reason[:240],
+                    },
+                )
+            failed.append({"delivery_id": did, "code": exc.code, "reason": exc.reason})
+
+    return {
+        "ok": True,
+        "command": "deliver.dispatch_pending",
+        "dispatched_count": len(dispatched),
+        "failed_count": len(failed),
+        "skipped_live_count": len(skipped_live),
+        "dispatched": dispatched,
+        "failed": failed,
+        "skipped_live": skipped_live,
+    }
+
+
 def request_controlled_delivery(
     config: GovernanceConfig,
     *,
@@ -4344,18 +5270,19 @@ def request_controlled_delivery(
     dry_run: bool = False,
     execute: bool = False,
     wait: bool = False,
+    host_admin: bool = False,
     note: str = "",
     delivery_id: str | None = None,
 ) -> dict[str, Any]:
-    """Submit (and optionally execute on-demand) a controlled artifact delivery using registered drive-grant/v1."""
-    del wait  # Synchronous on-demand host execution in P0; reserved for P1 async dispatcher parity.
+    """Submit (and optionally execute or host-dispatch) a controlled artifact delivery using drive-grant/v1."""
     if (source is not None) == (request_file is not None):
         raise GovernanceError(
             "DELIVER_INVALID_REQUEST",
             "provide exactly one of --source (or --source-file) or --request-file",
         )
 
-    caller_binding, _active_session = _collect_controlled_caller_binding(config)
+    caller_binding, _active_session = _resolve_delivery_principal(config, host_admin=host_admin)
+    principal_type = str(caller_binding["principal_type"])
     initial_roots, resolved_tid = _allowed_source_roots_for_controlled_request(
         config, caller_binding=caller_binding, task_id=task_id
     )
@@ -4481,11 +5408,16 @@ def request_controlled_delivery(
 
     with rw._file_lock(reg_lock):
         if norm_idem is not None:
-            for existing in list_deliveries(config)["deliveries"]:
+            for existing in _list_all_deliveries_unchecked(config):
                 if existing.get("kind") != "controlled-request":
                     continue
                 if existing.get("idempotency_key") != norm_idem:
                     continue
+                if not _delivery_belongs_to_principal(existing, caller_binding):
+                    raise GovernanceError(
+                        "CALLER_TASK_SCOPE_DENIED",
+                        f"idempotency_key {norm_idem!r} belongs to another principal/task",
+                    )
                 if existing.get("request_fingerprint_sha256") != req_fp:
                     raise GovernanceError(
                         "IDEMPOTENCY_CONFLICT",
@@ -4512,6 +5444,10 @@ def request_controlled_delivery(
                 strict_crs = bool(caller_binding["strict_crs"])
                 init_status = "REQUESTED_AWAITING_HOST_EXECUTION" if strict_crs else "REQUESTED"
                 exec_mode = "awaiting_host_execution" if strict_crs else "on_demand_host"
+                persisted_binding = {
+                    k: v for k, v in caller_binding.items() if k != "lineage_identities"
+                }
+                persisted_binding["declared_task_id"] = eff_task_id
                 record: dict[str, Any] = {
                     "schema_version": GOVERNANCE_SCHEMA_VERSION,
                     "contract": ARTIFACT_DELIVERY_CONTRACT,
@@ -4523,13 +5459,10 @@ def request_controlled_delivery(
                     "owner_uid": os.getuid(),
                     "created_at": now,
                     "updated_at": now,
-                    "caller_binding": {
-                        **caller_binding,
-                        "declared_task_id": eff_task_id,
-                    },
+                    "caller_binding": persisted_binding,
                     "task_id": resolved_tid,
                     "session_id": caller_binding.get("ancestor_session_id"),
-                    "client_id": "unknown",
+                    "client_id": str(caller_binding["client_id"]),
                     "source_mode": caller_mode,
                     "allowed_source_root": str(matched_root),
                     "source_spec": norm_target_name,
@@ -4540,6 +5473,17 @@ def request_controlled_delivery(
                     "drive_grant_id": resolved_gid,
                     "drive_grant_sha256": grant_sha256,
                     "drive_grant": grant_dict,
+                    "correlation_refs": _build_correlation_refs(
+                        source_mode=caller_mode,
+                        allocation_id=caller_binding.get("allocation_id"),
+                        task_key=caller_binding.get("task_key"),
+                        authority_key=caller_binding.get("authority_key"),
+                        worktree_path=caller_binding.get("linked_worktree_root"),
+                        lease_id=caller_binding.get("lease_id"),
+                        drive_grant_id=resolved_gid,
+                        drive_grant_sha256=grant_sha256,
+                        target_folder_id=target_fid,
+                    ),
                     "destination": norm_dest,
                     "remote": remote,
                     "sub_rel": sub_rel,
@@ -4547,6 +5491,7 @@ def request_controlled_delivery(
                     "files": sealed_files,
                     "attempt_count": 0,
                     "active_operation": None,
+                    "host_dispatch": None,
                     "receipts": [],
                     "final_receipt": None,
                     "note": eff_note,
@@ -4559,6 +5504,8 @@ def request_controlled_delivery(
                         "at": now,
                         "event": "delivery_request_created",
                         "delivery_id": did,
+                        "principal_type": principal_type,
+                        "client_id": str(caller_binding["client_id"]),
                         "drive_grant_id": resolved_gid,
                         "drive_grant_sha256": grant_sha256,
                         "destination": norm_dest,
@@ -4589,28 +5536,61 @@ def request_controlled_delivery(
             "target_name": existing_match_rec.get("target_name"),
             "drive_grant_id": existing_match_rec.get("drive_grant_id"),
             "receipt": existing_match_rec.get("final_receipt"),
+            "next_steps": [],
             "delivery": existing_match_rec,
         }
 
-    # Inside strict canonical-readonly (Model-Only proxy), NEVER fake upload completion.
+    # Inside strict canonical-readonly (Model-Only proxy), NEVER execute rclone in-process;
+    # queue host-dispatch trigger and honor real --wait polling when requested.
     if caller_binding["strict_crs"]:
-        return {
+        dispatched_to_host = False
+        if execute or wait:
+            disp_req = request_delivery_host_dispatch(config, did)
+            record = disp_req["delivery"]
+            dispatched_to_host = True
+
+        wait_completed = False
+        wait_timed_out = False
+        if wait:
+            if config.delivery_wait_hook is not None:
+                config.delivery_wait_hook(did)
+            deadline = time.monotonic() + max(0.05, float(config.delivery_wait_timeout_seconds))
+            interval = max(0.01, float(config.delivery_wait_poll_interval_seconds))
+            while True:
+                latest, _k2, _mp2, _ap2, _lp2, _pd2 = load_and_verify_delivery(config, did)
+                record = latest
+                hd_state = str((latest.get("host_dispatch") or {}).get("state") or "")
+                if latest["status"] in {"VERIFIED_DELIVERED", "PARTIAL_FAILED", "VERIFICATION_FAILED"} or hd_state == "FAILED":
+                    wait_completed = True
+                    break
+                if time.monotonic() >= deadline:
+                    wait_timed_out = True
+                    break
+                time.sleep(min(interval, max(0.01, deadline - time.monotonic())))
+
+        cur_status = str(record["status"])
+        crs_out: dict[str, Any] = {
             "ok": True,
             "command": "deliver.request",
             "delivery_id": did,
-            "status": "REQUESTED_AWAITING_HOST_EXECUTION",
+            "status": cur_status,
             "idempotent_replay": existing_match_rec is not None,
             "execution_mode": "awaiting_host_execution",
+            "dispatched_to_host_worker": dispatched_to_host,
+            "wait_completed": wait_completed,
+            "wait_timed_out": wait_timed_out,
             "destination": record["destination"],
             "target_name": norm_target_name,
             "drive_grant_id": resolved_gid,
             "drive_grant_sha256": grant_sha256,
-            "next_steps": [
-                f"agent-session deliver execute --delivery-id {did}",
-                f"agent-session deliver status --delivery-id {did}",
-            ],
+            "next_steps": _delivery_next_steps(
+                did, status=cur_status, principal_type=principal_type
+            ),
             "delivery": record,
         }
+        if record.get("final_receipt") is not None:
+            crs_out["receipt"] = record["final_receipt"]
+        return crs_out
 
     # On-demand host execution path (bare canonical / managed-worktree / host terminal, zero daemon!).
     dry_run_receipt: dict[str, Any] | None = None
@@ -4643,11 +5623,13 @@ def request_controlled_delivery(
         out["dry_run_receipt"] = dry_run_receipt
     if final_exec is not None:
         out["receipt"] = final_exec.get("receipt")
+        out["next_steps"] = _delivery_next_steps(
+            did, status=str(refreshed["status"]), principal_type=principal_type
+        )
     else:
-        out["next_steps"] = [
-            f"agent-session deliver execute --delivery-id {did} --dry-run",
-            f"agent-session deliver execute --delivery-id {did}",
-        ]
+        out["next_steps"] = _delivery_next_steps(
+            did, status=str(refreshed["status"]), principal_type=principal_type
+        )
     return out
 
 
@@ -4656,9 +5638,11 @@ def status_delivery(
     delivery_id: str,
     *,
     verbose: bool = False,
+    host_admin: bool = False,
 ) -> dict[str, Any]:
-    """Read-only delivery status check accessible from host and controlled sessions."""
-    caller_binding, _active = _collect_controlled_caller_binding(config)
+    """Read-only delivery status check enforcing unified principal & task/session scope."""
+    caller_binding, _active = _resolve_delivery_principal(config, host_admin=host_admin)
+    principal_type = str(caller_binding["principal_type"])
     did = _validate_gov_id(delivery_id, field_name="delivery_id", code="INVALID_DELIVERY_ID")
     _ddir, _mp, _ap, lock_path, pdir = _delivery_paths(config.governance_root, did)
     with rw._file_lock(lock_path):
@@ -4667,20 +5651,11 @@ def status_delivery(
         if record.get("kind") != "external-remote-reconciliation":
             _verify_sealed_payload(pdir, list(record["files"]))
 
-    if caller_binding["strict_crs"]:
-        bound_tid = caller_binding.get("admitted_task_id")
-        bound_sid = caller_binding.get("ancestor_session_id")
-        rec_cb = record.get("caller_binding") or {}
-        same_task = bool(bound_tid and record.get("task_id") == bound_tid)
-        same_sess = bool(
-            bound_sid
-            and (record.get("session_id") == bound_sid or rec_cb.get("ancestor_session_id") == bound_sid)
+    if not _delivery_belongs_to_principal(record, caller_binding):
+        raise GovernanceError(
+            "CALLER_TASK_SCOPE_DENIED",
+            f"delivery {did!r} does not belong to the current caller principal ({principal_type})",
         )
-        if not (same_task or same_sess):
-            raise GovernanceError(
-                "CALLER_TASK_SCOPE_DENIED",
-                f"delivery {did!r} does not belong to the current canonical-readonly session/task",
-            )
 
     active_op = record.get("active_operation")
     active_alive = bool(
@@ -4696,14 +5671,13 @@ def status_delivery(
         except GovernanceError as exc:
             grant_status = "MISSING" if exc.code == "DRIVE_GRANT_NOT_FOUND" else f"ERROR:{exc.code}"
 
-    next_steps: list[str] = []
-    if active_op is not None and not active_alive:
-        next_steps.append(f"agent-session deliver recover --delivery-id {did} --execute")
-    elif record["status"] in {"REQUESTED", "REQUESTED_AWAITING_HOST_EXECUTION", "PARTIAL_INTERRUPTED", "PARTIAL_FAILED"}:
-        if grant_status == "ACTIVE":
-            next_steps.append(f"agent-session deliver execute --delivery-id {did}")
-        else:
-            next_steps.append(f"Grant {gid!r} is {grant_status}; delivery cannot proceed.")
+    next_steps = _delivery_next_steps(
+        did,
+        status=str(record["status"]),
+        principal_type=principal_type,
+        grant_status=grant_status,
+        active_dead=bool(active_op is not None and not active_alive),
+    )
 
     out: dict[str, Any] = {
         "ok": True,
@@ -4719,6 +5693,7 @@ def status_delivery(
         "attempt_count": int(record.get("attempt_count", 0)),
         "destination": record.get("destination"),
         "target_folder_id": record.get("target_folder_id"),
+        "host_dispatch": record.get("host_dispatch"),
         "final_receipt": record.get("final_receipt"),
         "next_steps": next_steps,
     }
@@ -4906,7 +5881,7 @@ def reconcile_remote_delivery(
     key = _ensure_gov_key(config.governance_root)
     reg_lock = config.governance_root / "deliveries" / "registry.lock"
     with rw._file_lock(reg_lock):
-        for existing in list_deliveries(config)["deliveries"]:
+        for existing in _list_all_deliveries_unchecked(config):
             if existing.get("kind") != "external-remote-reconciliation":
                 continue
             ph = existing.get("post_hoc_checks") or {}
@@ -5054,6 +6029,12 @@ def reconcile_remote_delivery(
             "drive_grant_id": resolved_gid,
             "drive_grant_sha256": grant_sha256,
             "drive_grant": grant_dict,
+            "correlation_refs": _build_correlation_refs(
+                source_mode="legacy-recovery",
+                drive_grant_id=resolved_gid,
+                drive_grant_sha256=grant_sha256,
+                target_folder_id=target_fid,
+            ),
             "destination": full_dest,
             "remote": remote,
             "sub_rel": norm_rpath,
@@ -5110,9 +6091,11 @@ def recover_delivery(
     delivery_id: str,
     *,
     execute: bool = False,
+    host_admin: bool = False,
 ) -> dict[str, Any]:
-    """Reconcile an interrupted delivery after crash/SIGKILL while preserving sealed artifact & attempts."""
-    caller_binding, _active = _collect_controlled_caller_binding(config)
+    """Reconcile an interrupted delivery after crash/SIGKILL while enforcing unified principal scope."""
+    caller_binding, _active = _resolve_delivery_principal(config, host_admin=host_admin)
+    principal_type = str(caller_binding["principal_type"])
     did = _validate_gov_id(delivery_id, field_name="delivery_id", code="INVALID_DELIVERY_ID")
     _ddir, _mp, _ap, lock_path, pdir = _delivery_paths(config.governance_root, did)
     now = rw._now_iso()
@@ -5125,20 +6108,11 @@ def recover_delivery(
                 "READONLY_RECONCILIATION_NOT_EXECUTABLE",
                 f"delivery {did!r} is a read-only external reconciliation record and needs no execution recovery",
             )
-        if caller_binding["strict_crs"]:
-            bound_tid = caller_binding.get("admitted_task_id")
-            bound_sid = caller_binding.get("ancestor_session_id")
-            rec_cb = record.get("caller_binding") or {}
-            same_task = bool(bound_tid and record.get("task_id") == bound_tid)
-            same_sess = bool(
-                bound_sid
-                and (record.get("session_id") == bound_sid or rec_cb.get("ancestor_session_id") == bound_sid)
+        if not _delivery_belongs_to_principal(record, caller_binding):
+            raise GovernanceError(
+                "CALLER_TASK_SCOPE_DENIED",
+                f"delivery {did!r} does not belong to the current caller principal ({principal_type})",
             )
-            if not (same_task or same_sess):
-                raise GovernanceError(
-                    "CALLER_TASK_SCOPE_DENIED",
-                    f"delivery {did!r} does not belong to the current canonical-readonly session/task",
-                )
         active_op = record.get("active_operation")
         if active_op is not None:
             if rw.is_process_identity_alive(active_op.get("owner_process")):
@@ -5183,15 +6157,19 @@ def recover_delivery(
                 f"--execute on recover is only supported for controlled-request deliveries (got {cur_kind!r})",
             )
         if caller_binding["strict_crs"]:
+            disp = request_delivery_host_dispatch(config, did)
             return {
                 "ok": True,
                 "command": "deliver.recover",
                 "delivery_id": did,
                 "recovered": recovered,
-                "status": cur_status,
+                "status": disp["status"],
                 "attempt_count": cur_attempts,
                 "execution_deferred_strict_crs": True,
-                "next_steps": [f"agent-session deliver execute --delivery-id {did}"],
+                "dispatched_to_host_worker": True,
+                "next_steps": _delivery_next_steps(
+                    did, status=str(disp["status"]), principal_type=principal_type
+                ),
             }
         # Verify sealed payload & active grant before executing idempotent reconciliation/upload.
         _verify_sealed_payload(pdir, list(record["files"]))
@@ -5206,6 +6184,9 @@ def recover_delivery(
             "recovered_idempotently": bool(exec_res.get("recovered_idempotently")),
             "idempotent_replay": bool(exec_res.get("idempotent_replay")),
             "receipt": exec_res.get("receipt"),
+            "next_steps": _delivery_next_steps(
+                did, status=str(exec_res["status"]), principal_type=principal_type
+            ),
         }
 
     return {
@@ -5215,9 +6196,9 @@ def recover_delivery(
         "recovered": recovered,
         "status": cur_status,
         "attempt_count": cur_attempts,
-        "next_steps": [f"agent-session deliver execute --delivery-id {did}"]
-        if cur_status != "VERIFIED_DELIVERED"
-        else [],
+        "next_steps": _delivery_next_steps(
+            did, status=cur_status, principal_type=principal_type
+        ),
     }
 
 
@@ -5248,17 +6229,27 @@ def list_deliveries(
     drive_grant_id: str | None = None,
     status: str | None = None,
     limit: int | None = None,
+    include_all: bool = False,
 ) -> dict[str, Any]:
-    ddir = _deliveries_dir(config.governance_root)
-    if not ddir.exists():
-        return {"ok": True, "command": "deliver.list", "deliveries": []}
+    """List HMAC-verified deliveries strictly scoped to the caller principal (unless host-admin ``include_all=True``)."""
+    principal, _active = _resolve_delivery_principal(config, host_admin=include_all)
+    if principal["principal_type"] == "strict_crs" and task_id is not None:
+        bound_tid = principal.get("admitted_task_id")
+        if not bound_tid or str(task_id) != str(bound_tid):
+            raise GovernanceError(
+                "CALLER_TASK_SCOPE_DENIED",
+                f"canonical-readonly session bound to task {bound_tid!r} cannot list task {task_id!r}",
+            )
+    if principal["principal_type"] == "bare_client_session" and task_id is not None:
+        raise GovernanceError(
+            "CALLER_TASK_SCOPE_DENIED",
+            f"un-admitted bare session cannot query task {task_id!r} deliveries; use host-admin --all",
+        )
+
     out: list[dict[str, Any]] = []
-    for entry in sorted(ddir.iterdir()):
-        if not entry.is_dir() or entry.is_symlink():
+    for rec in _list_all_deliveries_unchecked(config):
+        if not _delivery_belongs_to_principal(rec, principal):
             continue
-        if not (entry / "manifest.json").exists():
-            continue
-        rec, _k, _mp, _ap, _lp, _pd = load_and_verify_delivery(config, entry.name)
         if task_id is not None and rec.get("task_id") != task_id:
             continue
         if drive_grant_id is not None and rec.get("drive_grant_id") != drive_grant_id:
@@ -5268,11 +6259,19 @@ def list_deliveries(
         out.append(rec)
     if limit is not None and limit > 0:
         out = out[-limit:]
-    return {"ok": True, "command": "deliver.list", "deliveries": out}
+    return {
+        "ok": True,
+        "command": "deliver.list",
+        "principal_type": principal["principal_type"],
+        "include_all": bool(include_all),
+        "deliveries": out,
+    }
 
 
 __all__ = [
     "ARTIFACT_DELIVERY_CONTRACT",
+    "DELIVERABLE_TASK_STATES",
+    "DELIVERY_PRINCIPAL_TYPES",
     "DELIVERY_SOURCE_MODES",
     "DELIVERY_STATUSES",
     "DRIVE_GRANT_CONTRACT",
@@ -5293,6 +6292,7 @@ __all__ = [
     "default_controlled_source_roots",
     "default_governance_root",
     "default_outbox_root",
+    "dispatch_pending_deliveries",
     "evaluate_client_mode_support",
     "evaluate_coordination_readiness",
     "evaluate_readiness",
@@ -5312,6 +6312,7 @@ __all__ = [
     "recover_delivery",
     "register_drive_grant",
     "request_controlled_delivery",
+    "request_delivery_host_dispatch",
     "revoke_drive_grant",
     "scan_bytes_for_sensitive_or_protected_data",
     "status_delivery",

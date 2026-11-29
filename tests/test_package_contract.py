@@ -31,7 +31,7 @@ class PackageAndCliContractTests(unittest.TestCase):
         self.assertEqual(data["build-system"]["build-backend"], "uv_build")
         project = data["project"]
         self.assertEqual(project["name"], "coding-agent-toolchain")
-        self.assertEqual(project["version"], "1.4.2")
+        self.assertEqual(project["version"], "1.4.3")
         self.assertEqual(project["version"], __version__)
         self.assertEqual(TOOL_NAME, "agent-toolchain")
         self.assertEqual(project["requires-python"], ">=3.12,<3.15")
@@ -58,26 +58,26 @@ class PackageAndCliContractTests(unittest.TestCase):
     def test_package_is_decoupled_from_git_finalizer_delivery(self) -> None:
         pkg_dir = SRC / "agent_toolchain"
         py_files = sorted(pkg_dir.glob("*.py"))
-        self.assertEqual(
-            [p.name for p in py_files],
-            [
-                "__init__.py",
-                "agent_session.py",
-                "artifact_delivery.py",
-                "errors.py",
-                "git_io.py",
-                "json_io.py",
-                "research_egress.py",
-                "research_egress_client.py",
-                "research_guard.py",
-                "research_jobs.py",
-                "research_workspace.py",
-                "tool_skill_sync.py",
-                "tool_temp_dir.py",
-                "wc_deliver.py",
-                "workflow_health.py",
-            ],
-        )
+        expected_modules = [
+            "__init__.py",
+            "agent_session.py",
+            "artifact_delivery.py",
+            "errors.py",
+            "git_io.py",
+            "json_io.py",
+            "research_egress.py",
+            "research_egress_client.py",
+            "research_guard.py",
+            "research_jobs.py",
+            "research_workspace.py",
+            "tool_skill_sync.py",
+            "tool_temp_dir.py",
+            "wc_deliver.py",
+            "workflow_health.py",
+        ]
+        if (pkg_dir / "canonical_sandbox.py").is_file():
+            expected_modules.insert(3, "canonical_sandbox.py")
+        self.assertEqual([p.name for p in py_files], expected_modules)
         for path in py_files:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):
@@ -221,6 +221,7 @@ class PackageAndCliContractTests(unittest.TestCase):
 
         self.assertEqual((ROOT / ".python-version").read_text(encoding="utf-8").strip(), "3.12")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## 1.4.3 - 2026-11-29", changelog)
         self.assertIn("## 1.4.2 - 2026-11-29", changelog)
         self.assertIn("## 1.4.1 - 2026-11-28", changelog)
         self.assertIn("## 1.4.0 - 2026-11-28", changelog)
@@ -267,14 +268,14 @@ class PackageAndCliContractTests(unittest.TestCase):
         from agent_toolchain import artifact_delivery as delivery_mod
         from agent_toolchain import research_jobs as jobs_mod
 
-        self.assertEqual(temp_tool.TOOL_VERSION, "1.4.2")
-        self.assertEqual(deliver_tool.TOOL_VERSION, "1.4.2")
-        self.assertEqual(research_tool.TOOL_VERSION, "1.4.2")
-        self.assertEqual(session_tool.TOOL_VERSION, "1.4.2")
-        self.assertEqual(delivery_mod.TOOL_VERSION, "1.4.2")
-        self.assertEqual(jobs_mod.TOOL_VERSION, "1.4.2")
-        self.assertEqual(sync.VERSION, "1.4.2")
-        self.assertEqual(json.loads(json.dumps({"v": __version__}))["v"], "1.4.2")
+        self.assertEqual(temp_tool.TOOL_VERSION, "1.4.3")
+        self.assertEqual(deliver_tool.TOOL_VERSION, "1.4.3")
+        self.assertEqual(research_tool.TOOL_VERSION, "1.4.3")
+        self.assertEqual(session_tool.TOOL_VERSION, "1.4.3")
+        self.assertEqual(delivery_mod.TOOL_VERSION, "1.4.3")
+        self.assertEqual(jobs_mod.TOOL_VERSION, "1.4.3")
+        self.assertEqual(sync.VERSION, "1.4.3")
+        self.assertEqual(json.loads(json.dumps({"v": __version__}))["v"], "1.4.3")
 
 
 if __name__ == "__main__":

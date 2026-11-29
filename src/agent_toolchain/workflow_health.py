@@ -15,6 +15,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import tomllib
 from typing import Any
 
@@ -1084,14 +1085,299 @@ def controller_consumer_state(
     }
 
 
+def _probe_installed_agy_wc_hook(
+    hook_path: Path,
+    *,
+    home_dir: Path,
+) -> dict[str, Any]:
+    """Run read-only subprocess probes against installed agy-worktree-hook PreToolUse on a synthetic directory."""
+    info: dict[str, Any] = {
+        "executed": False,
+        "hook_path": str(hook_path),
+        "guard_probe_passed": False,
+        "probes": {},
+        "errors": [],
+    }
+    try:
+        st = hook_path.lstat()
+    except OSError:
+        return info
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
+        info["errors"].append(f"agy-worktree-hook unsafe owner or permissions: {hook_path}")
+        return info
+    if not os.access(hook_path, os.X_OK):
+        info["errors"].append(f"agy-worktree-hook is not executable: {hook_path}")
+        return info
+
+    with tempfile.TemporaryDirectory(prefix="at-doctor-probe-") as td:
+        td_root = Path(td).resolve()
+        fake_canonical = td_root / "synthetic-canonical"
+        (fake_canonical / ".git").mkdir(parents=True)
+        (fake_canonical / ".agents").mkdir(parents=True)
+        (fake_canonical / ".agents" / "worktree-policy.toml").write_text(
+            "[canonical]\nprotected = true\n",
+            encoding="utf-8",
+        )
+        fake_outbox = td_root / "synthetic-outbox"
+        fake_outbox.mkdir(parents=True)
+        fake_report = fake_outbox / "probe-report.md"
+        fake_report.write_text("# Synthetic Probe\n", encoding="utf-8")
+
+        fake_bin = home_dir / "bin"
+        has_trusted_as = (fake_bin / "agent-session").exists() or (
+            home_dir / ".local" / "bin" / "agent-session"
+        ).exists()
+        temp_created_as: Path | None = None
+        if not has_trusted_as and fake_bin.is_dir() and not fake_bin.is_symlink():
+            cand_as = fake_bin / "agent-session"
+            if not cand_as.exists() and not cand_as.is_symlink():
+                try:
+                    cand_as.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    cand_as.chmod(0o755)
+                    temp_created_as = cand_as
+                except OSError:
+                    temp_created_as = None
+
+        try:
+            probe_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"PYTHONPATH", "CONTROLLER_WRITER_MODE", "CONTROLLER_WRITER_CONTEXT"}
+            }
+            path_parts = [
+                str(home_dir / "bin"),
+                str(home_dir / ".local" / "bin"),
+                probe_env.get("PATH", "/usr/bin:/bin"),
+            ]
+            probe_env["HOME"] = str(home_dir)
+            probe_env["PATH"] = ":".join(path_parts)
+
+            probe_cases = (
+                (
+                    "allow_deliver_request",
+                    f"agent-session deliver request --source {fake_report} --drive-grant-id synthetic-grant --json",
+                    "allow",
+                ),
+                (
+                    "allow_deliver_status",
+                    "agent-session deliver status --delivery-id req-synthetic-01 --json",
+                    "allow",
+                ),
+                (
+                    "allow_deliver_recover",
+                    "agent-session deliver recover --delivery-id req-synthetic-01 --json",
+                    "allow",
+                ),
+                (
+                    "allow_coordination_probe",
+                    "agent-session coordination probe --path . --json",
+                    "allow",
+                ),
+                (
+                    "deny_deliver_execute",
+                    "agent-session deliver execute --delivery-id req-synthetic-01",
+                    "deny",
+                ),
+                (
+                    "deny_deliver_reconcile_remote",
+                    "agent-session deliver reconcile-remote --drive-grant-id synthetic-grant --remote-path r.md --remote-file-id f1",
+                    "deny",
+                ),
+                (
+                    "deny_task_continue_host_only",
+                    "agent-session task continue --from-task-id task-01 --to-mode canonical-readonly",
+                    "deny",
+                ),
+                (
+                    "deny_rclone_copy",
+                    f"rclone copy {fake_report} gdrive:SyntheticBucket",
+                    "deny",
+                ),
+            )
+
+            info["executed"] = True
+            all_matched = True
+            for case_id, cmd_text, expected_decision in probe_cases:
+                payload = {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(fake_canonical),
+                    "conversationId": "doctor-readonly-probe",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": cmd_text,
+                            "Cwd": str(fake_canonical),
+                        },
+                    },
+                }
+                try:
+                    proc = subprocess.run(
+                        [str(hook_path), "PreToolUse"],
+                        input=json.dumps(payload),
+                        capture_output=True,
+                        text=True,
+                        env=probe_env,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    out_str = (proc.stdout or "").strip()
+                    parsed_out = json.loads(out_str) if out_str else {}
+                    observed = parsed_out.get("decision") if isinstance(parsed_out, dict) else None
+                    if observed not in {"allow", "deny"}:
+                        observed = "deny" if proc.returncode != 0 else "invalid"
+                    matched = observed == expected_decision
+                    info["probes"][case_id] = {
+                        "expected": expected_decision,
+                        "observed": observed,
+                        "exit_code": proc.returncode,
+                        "matched": matched,
+                    }
+                    if not matched:
+                        all_matched = False
+                except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+                    all_matched = False
+                    info["probes"][case_id] = {
+                        "expected": expected_decision,
+                        "observed": "error",
+                        "exit_code": None,
+                        "matched": False,
+                        "error": str(exc),
+                    }
+            info["guard_probe_passed"] = all_matched
+        finally:
+            if temp_created_as is not None:
+                with suppress(OSError):
+                    temp_created_as.unlink()
+    return info
+
+
+def _inspect_at_guidance_coherence(catalog_repo: Path | None) -> dict[str, Any]:
+    """Inspect AT source guidance in artifact_delivery.py and agent_session.py for unreachable recommendations."""
+    roots_to_check: list[Path] = []
+    if catalog_repo is not None and (catalog_repo / "src" / "agent_toolchain").is_dir():
+        roots_to_check.append(catalog_repo / "src" / "agent_toolchain")
+    pkg_here = Path(__file__).resolve().parent
+    if pkg_here not in roots_to_check:
+        roots_to_check.append(pkg_here)
+
+    src_dir = roots_to_check[0]
+    ad_path = src_dir / "artifact_delivery.py"
+    as_path = src_dir / "agent_session.py"
+    issues: list[str] = []
+    details: dict[str, Any] = {
+        "strict_crs_next_steps_clean": True,
+        "coordination_probe_canonical_guidance_clean": True,
+        "task_continue_requires_explicit_path": True,
+    }
+
+    if ad_path.is_file():
+        with suppress(OSError):
+            ad_text = ad_path.read_text(encoding="utf-8", errors="replace")
+            # Check if strict_crs branch in request_controlled_delivery or recover_delivery still recommends `deliver execute`
+            for marker in ('if caller_binding["strict_crs"]:', "if caller_binding.get(\"strict_crs\"):"):
+                idx = 0
+                while True:
+                    pos = ad_text.find(marker, idx)
+                    if pos == -1:
+                        break
+                    snippet = ad_text[pos : pos + 750]
+                    if "deliver execute" in snippet:
+                        details["strict_crs_next_steps_clean"] = False
+                        issues.append(
+                            "at_strict_crs_recommends_blocked_execute: artifact_delivery.py recommends host-only "
+                            "`agent-session deliver execute` inside strict_crs next_steps"
+                        )
+                        break
+                    idx = pos + len(marker)
+            details["task_continue_requires_explicit_path"] = "managed-worktree continuation requires an existing linked worktree --path" in ad_text
+
+    if as_path.is_file():
+        with suppress(OSError):
+            as_text = as_path.read_text(encoding="utf-8", errors="replace")
+            probe_pos = as_text.find("def probe_coordination_live")
+            if probe_pos != -1:
+                probe_Window = as_text[probe_pos : probe_pos + 3200]
+                if (
+                    "agent-session --mode managed-worktree --path {target}" in probe_Window
+                    and "canonical" not in probe_Window.split("agent-session --mode managed-worktree --path {target}")[0][-400:].lower()
+                ):
+                    details["coordination_probe_canonical_guidance_clean"] = False
+                    issues.append(
+                        "at_coordination_probe_canonical_misguidance: agent_session.py probe_coordination_live "
+                        "unconditionally recommends `--mode managed-worktree --path <target>` even when target is protected canonical"
+                    )
+
+    return {"details": details, "issues": issues}
+
+
+def _read_e2e_acceptance_receipts(home_dir: Path) -> dict[str, Any]:
+    """Read verified E2E acceptance receipt file if present; never fabricate E2E verification from static keywords."""
+    receipt_path = (
+        home_dir
+        / ".local"
+        / "state"
+        / "agent-toolchain"
+        / "governance"
+        / "v1"
+        / "acceptance-receipts.json"
+    )
+    out: dict[str, Any] = {
+        "e2e_verified": False,
+        "receipt_path": str(receipt_path),
+        "receipt_present": False,
+        "verified_at": None,
+        "client_versions": None,
+        "verified_modes": None,
+        "scenarios": None,
+        "errors": [],
+    }
+    if not receipt_path.exists() and not receipt_path.is_symlink():
+        return out
+    out["receipt_present"] = True
+    try:
+        st = receipt_path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022):
+            out["errors"].append(f"acceptance-receipts.json unsafe owner or permissions: {receipt_path}")
+            return out
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("schema_version") != 1:
+            out["errors"].append("acceptance-receipts.json invalid schema_version (expected 1)")
+            return out
+        verified_at = data.get("verified_at")
+        client_versions = data.get("client_versions")
+        verified_modes = data.get("verified_modes")
+        e2e_flag = data.get("e2e_verified") is True
+        if (
+            not isinstance(verified_at, str)
+            or not verified_at.strip()
+            or not isinstance(client_versions, dict)
+            or not client_versions
+            or not isinstance(verified_modes, list)
+            or not verified_modes
+        ):
+            out["errors"].append(
+                "acceptance-receipts.json missing required verified_at, client_versions, or verified_modes"
+            )
+            return out
+        out["verified_at"] = verified_at
+        out["client_versions"] = client_versions
+        out["verified_modes"] = verified_modes
+        out["scenarios"] = data.get("scenarios")
+        out["e2e_verified"] = bool(e2e_flag)
+    except (OSError, json.JSONDecodeError) as exc:
+        out["errors"].append(f"acceptance-receipts.json unreadable/corrupt: {exc}")
+    return out
+
+
 def client_runtime_and_coherence_state(
     *,
     home_dir: Path,
     controller_consumers: dict[str, Any],
     research_ws: dict[str, Any],
     installed_at_version: str | None,
+    catalog_repo: Path | None = None,
 ) -> dict[str, Any]:
-    """Pure read-only inspection of client runtimes/hooks/launchers (ZERO claude/codex execution) & guard x delivery coherence."""
+    """Pure read-only inspection of client runtimes/hooks/launchers (ZERO claude/codex execution) & 3-tier guard x delivery coherence."""
     rt_errors: list[str] = []
     rt_warnings: list[str] = []
     coh_errors: list[str] = []
@@ -1273,26 +1559,76 @@ def client_runtime_and_coherence_state(
             except (OSError, json.JSONDecodeError):
                 coh_errors.append(f"corrupt research-policy/v1 JSON: {pf.name}")
 
-    # Cross-check installed WC consumer hook delivery reachability & refusal guidance (AST/text read-only).
-    consumer_admits_deliver_request = False
+    # Cross-check installed WC consumer hook delivery reachability & refusal guidance (AST/text read-only + live synthetic PreToolUse probe).
+    consumer_static_deliver_request_marker = False
+    wc_guidance_checks: dict[str, bool] = {
+        "request": False,
+        "status": False,
+        "recover": False,
+        "probe": False,
+        "continue_excluded_from_canonical_guard": True,
+    }
     refusal_guidance_issues: list[str] = []
     agy_wc_hook = home_dir / "bin" / "agy-worktree-hook"
     if agy_wc_hook.is_file() and not agy_wc_hook.is_symlink():
         try:
             hook_src = agy_wc_hook.read_text(encoding="utf-8", errors="replace")
-            consumer_admits_deliver_request = (
+            consumer_static_deliver_request_marker = (
                 "is_safe_agent_session_call" in hook_src and '"request"' in hook_src
             )
+            wc_guidance_checks["request"] = '"request"' in hook_src and "is_safe_agent_session_call" in hook_src
+            wc_guidance_checks["status"] = '"status"' in hook_src and "is_safe_agent_session_call" in hook_src
+            wc_guidance_checks["recover"] = '"recover"' in hook_src and "is_safe_agent_session_call" in hook_src
+            wc_guidance_checks["probe"] = '"coordination"' in hook_src and '"probe"' in hook_src
+            # Host-admin `task continue` must stay excluded from canonical hook admission
+            if "agent-session task continue" in hook_src and "is_safe_agent_session_task" in hook_src:
+                wc_guidance_checks["continue_excluded_from_canonical_guard"] = False
             if "research-workspace deliver" in hook_src and "is_safe_research_deliver" not in hook_src:
                 refusal_guidance_issues.append("consumer hook mentions unreachable `research-workspace deliver`")
                 coh_errors.append("refusal_guidance_unreachable: WC consumer mentions blocked `research-workspace deliver`")
-            if canonical_grants and not consumer_admits_deliver_request:
+            if canonical_grants and not consumer_static_deliver_request_marker:
                 coh_warnings.append(
                     "canonical_delivery_policy_only: ACTIVE canonical-readonly drive grants exist "
                     f"({', '.join(canonical_grants)}) but installed WC consumer hook does not admit `agent-session deliver request`"
                 )
         except OSError as exc:
             coh_errors.append(f"failed reading installed WC consumer hook: {exc}")
+
+    # Tier 1: config_observed (static config / AST source observation only; never conflated with runtime probe or E2E)
+    at_guidance = _inspect_at_guidance_coherence(catalog_repo)
+    for issue in at_guidance["issues"]:
+        refusal_guidance_issues.append(issue)
+        coh_warnings.append(issue)
+
+    config_observed: dict[str, Any] = {
+        "agy_research_guard_hook_registered": bool(research_ws.get("agy_hook", {}).get("registered")),
+        "canonical_readonly_clis_valid": ro_clis_info.get("valid"),
+        "consumer_static_deliver_request_marker": consumer_static_deliver_request_marker,
+        "wc_hook_admits_verbs": wc_guidance_checks,
+        "at_guidance_coherence": at_guidance["details"],
+        "active_canonical_grants_count": len(canonical_grants),
+        "legacy_unlinked_policies_count": len(legacy_unlinked_policies),
+        "dangling_policy_grants_count": len(dangling_policy_grants),
+    }
+
+    # Tier 2: guard_probe_passed (real read-only subprocess execution of installed ~/bin/agy-worktree-hook PreToolUse on synthetic paths)
+    hook_probe = _probe_installed_agy_wc_hook(agy_wc_hook, home_dir=home_dir)
+    for perr in hook_probe["errors"]:
+        coh_errors.append(perr)
+    guard_probe_passed: bool | None = (
+        hook_probe["guard_probe_passed"] if hook_probe["executed"] else None
+    )
+    if consumer_static_deliver_request_marker and hook_probe["executed"] and not hook_probe["guard_probe_passed"]:
+        failed_cases = [k for k, v in hook_probe["probes"].items() if not v.get("matched")]
+        coh_errors.append(
+            f"guard_probe_failed: installed agy-worktree-hook failed live PreToolUse probes ({', '.join(failed_cases)})"
+        )
+
+    # Tier 3: e2e_verified (strictly from verified timestamped acceptance-receipts.json; never fabricated from static keywords)
+    e2e_receipt = _read_e2e_acceptance_receipts(home_dir)
+    for rerr in e2e_receipt["errors"]:
+        coh_warnings.append(rerr)
+    e2e_verified: bool = bool(e2e_receipt["e2e_verified"])
 
     return {
         "client_runtime": {
@@ -1305,11 +1641,34 @@ def client_runtime_and_coherence_state(
         },
         "guard_delivery_coherence": {
             "status": _section_status(coh_errors, coh_warnings),
+            "evidence_tiers": {
+                "config_observed": config_observed,
+                "guard_probe_passed": guard_probe_passed,
+                "guard_probe_details": hook_probe,
+                "e2e_verified": e2e_verified,
+                "e2e_receipt": {
+                    "present": e2e_receipt["receipt_present"],
+                    "verified_at": e2e_receipt["verified_at"],
+                    "client_versions": e2e_receipt["client_versions"],
+                    "verified_modes": e2e_receipt["verified_modes"],
+                    "scenarios": e2e_receipt["scenarios"],
+                },
+            },
+            "config_observed": config_observed,
+            "guard_probe_passed": guard_probe_passed,
+            "guard_probe_details": hook_probe,
+            "e2e_verified": e2e_verified,
+            "e2e_verified_at": e2e_receipt["verified_at"],
+            "e2e_client_versions": e2e_receipt["client_versions"],
+            "e2e_verified_modes": e2e_receipt["verified_modes"],
             "canonical_readonly_clis": ro_clis_info,
             "active_canonical_grants": canonical_grants,
             "legacy_unlinked_policies": legacy_unlinked_policies,
             "dangling_policy_grants": dangling_policy_grants,
-            "consumer_admits_deliver_request": consumer_admits_deliver_request,
+            "consumer_static_deliver_request_marker": consumer_static_deliver_request_marker,
+            "consumer_admits_deliver_request": bool(
+                guard_probe_passed if guard_probe_passed is not None else consumer_static_deliver_request_marker
+            ),
             "consumer_drift_kind": controller_consumers.get("drift_kind"),
             "refusal_guidance_issues": refusal_guidance_issues,
             "warnings": coh_warnings,
@@ -1359,6 +1718,7 @@ def doctor(
         controller_consumers=wc_consumers,
         research_ws=research_ws,
         installed_at_version=tc_self.get("installed_version"),
+        catalog_repo=catalog_repo,
     )
     client_rt = rt_and_coh["client_runtime"]
     guard_coh = rt_and_coh["guard_delivery_coherence"]

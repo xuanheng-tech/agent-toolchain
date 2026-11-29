@@ -1656,6 +1656,71 @@ def _validate_and_rewrite_canonical_command(
         return False, str(exc), None
 
 
+_CANONICAL_BWRAP_COMPUTE_PROGS = frozenset({"python3", "python", "pytest", "sqlite3", "ruff", "uv"})
+_CANONICAL_BWRAP_FORBIDDEN_PROGS = frozenset({
+    "rclone",
+    "agent-session",
+    "research-workspace",
+    "worktree-controller",
+    "worktree-session",
+    "git-finalize",
+    "ssh",
+    "scp",
+    "curl",
+    "wget",
+})
+
+
+def _maybe_rewrite_canonical_bwrap_compute(
+    cmd: str,
+    *,
+    effective_read_root: Path,
+    outbox_dir: Path,
+    eff_base: Path,
+    cfg: GuardConfig,
+) -> tuple[bool, str | None]:
+    """Route recognized compute commands inside canonical-readonly v2 into inner `/usr/bin/bwrap` (`_canonical-exec`).
+
+    Preserves fail-closed PreToolUse denial for governance/exfil commands, arbitrary host commands,
+    and subpath boundaries (binds only ``effective_read_root`` RO and ``outbox_dir`` RW).
+    """
+    if not cmd or not cmd.strip() or "\x00" in cmd:
+        return False, None
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return False, None
+    if not tokens:
+        return False, None
+    lead = tokens[0]
+    if "/" in lead or "\\" in lead or lead not in _CANONICAL_BWRAP_COMPUTE_PROGS:
+        return False, None
+    for tok in tokens:
+        base_tok = Path(tok).name if ("/" in tok or "\\" in tok) else tok
+        if base_tok in _CANONICAL_BWRAP_FORBIDDEN_PROGS:
+            return False, None
+        for bad in _CANONICAL_BWRAP_FORBIDDEN_PROGS:
+            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])", tok):
+                return False, None
+    rw_prefix = _resolve_rw_exec_prefix(cfg)
+    if not rw_prefix:
+        return False, None
+    argv = [
+        *rw_prefix,
+        "_canonical-exec",
+        "--canonical-root",
+        str(effective_read_root),
+        "--outbox-dir",
+        str(outbox_dir),
+    ]
+    if eff_base != effective_read_root and eff_base.is_relative_to(effective_read_root):
+        rel = eff_base.relative_to(effective_read_root).as_posix()
+        if rel and rel != ".":
+            argv.extend(["--rel-cwd", rel])
+    argv.extend(["--", "/bin/bash", "-c", cmd])
+    return True, shlex.join(argv)
+
+
 def _evaluate_canonical_readonly_hook(
     session: dict[str, Any],
     payload: Any,
@@ -1865,6 +1930,17 @@ def _evaluate_canonical_readonly_hook(
             repo_subpath=repo_subpath,
             effective_read_root=effective_read_root,
         )
+        if (not ok_cmd or rewritten_cmd is None) and session.get("compute_boundary") == "inner-bwrap-v2" and outbox_dir is not None:
+            bwrap_ok, bwrap_rewritten = _maybe_rewrite_canonical_bwrap_compute(
+                cmd_val,
+                effective_read_root=effective_read_root,
+                outbox_dir=outbox_dir,
+                eff_base=eff_base,
+                cfg=cfg,
+            )
+            if bwrap_ok and bwrap_rewritten is not None:
+                ok_cmd = True
+                rewritten_cmd = bwrap_rewritten
         if not ok_cmd or rewritten_cmd is None:
             return _deny(err_reason)
         if cmd_key and rewritten_cmd != cmd_val:

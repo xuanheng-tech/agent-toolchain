@@ -4837,6 +4837,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sexec.add_argument("--rel-cwd", default=None)
     p_sexec.add_argument("--timeout", type=float, default=None)
 
+    sub.add_parser(
+        "_canonical-exec",
+        add_help=False,
+        help="internal inner-bwrap read-only compute runner for canonical-readonly v2",
+    )
+
     from agent_toolchain.research_jobs import add_job_and_policy_subparsers
 
     add_job_and_policy_subparsers(sub)
@@ -4845,8 +4851,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, *, _config: StorageConfig | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "_canonical-exec":
+        from agent_toolchain.canonical_sandbox import main as _canonical_sandbox_main
+
+        return _canonical_sandbox_main(raw_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     config = _config if _config is not None else StorageConfig()
     try:
         if args.subcommand in {"job", "policy"}:

@@ -4,6 +4,16 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.3 - 2026-11-29
+
+- Fixed: unified `task-admission/v1` source-root resolution in `artifact_delivery.py` (`_resolve_admitted_task_source_roots`) to reuse formal `task_mode`, `write_scope.{outbox_dir,outbox_dev,outbox_ino}`, and `repository_scope.worktree_path` fields, validating task state and outbox `(st_dev, st_ino)` against directory replacement while retaining legacy record compatibility.
+- Fixed: unified caller principal resolution and task/session isolation across `deliver request`, `status`, `list`, and `recover` (`strict_crs`, verified `managed_worktree_agent`, `bare_client_session`, explicit `host_admin`), closing cross-task listing and recovery leaks, enforcing fail-closed `host-check` refusal handling, and gating global manifest listing behind host-admin-only `deliver list --all` (blocked in guarded sessions).
+- Added: end-to-end strict `canonical-readonly` automatic host artifact delivery (`governance/v1/deliveries/.dispatch-trigger`, `request_delivery_host_dispatch`, `dispatch_pending_deliveries`, host CLI `agent-session deliver dispatch-pending`, and unified systemd user `.path`/`.service` dispatcher support), crash-safe one-by-one `CLAIMED` + `/proc` `claim_owner_process` recovery in both Research Jobs and Artifact Deliveries, real `--wait` polling, and mode-aware reachable `next_steps`.
+- Fixed: `probe_coordination_live` canonical remediation guidance and extended `continue_task` / `agent-session task continue` with read-only `--reference-handoff-worktree` binding for frozen `HANDOFF_READY` / `PRESERVED` checkouts without mutating their lifecycle or queued integration intents.
+- Added: inner `/usr/bin/bwrap` read-only compute sandbox (`src/agent_toolchain/canonical_sandbox.py`, `research-workspace _canonical-exec`, and `research_guard.py` `inner-bwrap-v2` routing with explicit `INNER_BWRAP_COMPUTE_BOUNDARY_ONLY` / `outer_client_kernel_isolated: false` boundary declaration) isolating read-only repo analysis with sole writable `outbox_dir`, masked `.env`/`.runtime`/`holdout`, and `--unshare-net`.
+- Added: `drive_grant_ref` (backward-compatible with legacy `drive_parent_grant`) and structured `correlation_refs` (`wc_ref=null` for research/read-only tasks) across `research_jobs.py` and `artifact_delivery.py`.
+- Changed: upgraded `workflow_health.py` `guard_delivery_coherence` from static keyword matching into 3 explicit evidence tiers (`config_observed`, real read-only `PreToolUse` hook subprocess probes `guard_probe_passed`, and timestamped `acceptance-receipts.json` `e2e_verified`).
+
 ## 1.4.2 - 2026-11-29
 
 - Fixed: `agent_session._launch_managed_worktree` and `launch_admitted_task` now always generate and forward an explicit non-empty `--run-id` to `worktree-session` (defaulting to `agtrun-<hex>`), closing the Nexus `authenticate()` `coordination_no_verified_agent_session` refusal caused by `holder.run_id=null` leases.

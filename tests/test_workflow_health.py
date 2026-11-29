@@ -673,6 +673,114 @@ class WorkflowHealthTests(unittest.TestCase):
         self.assertFalse(hook_bad["agy_hook"]["enabled"])
         self.assertFalse(hook_bad["agy_hook"]["matcher_ok"])
 
+    def test_guard_delivery_coherence_three_evidence_tiers_and_live_hook_probe(self) -> None:
+        fake_home = self.root / "tier_home"
+        (fake_home / "bin").mkdir(parents=True)
+        (fake_home / ".local" / "bin").mkdir(parents=True)
+
+        # Install the real WC consumer script if present on host, or a minimal faithful PreToolUse simulator
+        host_hook = Path("/home") / os.environ.get("USER", "") / "bin" / "agy-worktree-hook"
+        installed_hook = fake_home / "bin" / "agy-worktree-hook"
+        if host_hook.is_file():
+            installed_hook.write_bytes(host_hook.read_bytes())
+        else:
+            installed_hook.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "# is_safe_agent_session_call \"request\" \"status\" \"recover\" \"coordination\" \"probe\"\n"
+                "payload = json.load(sys.stdin)\n"
+                "cmd = payload.get('toolCall', {}).get('args', {}).get('CommandLine', '')\n"
+                "if any(x in cmd for x in ('deliver request', 'deliver status', 'deliver recover', 'coordination probe')):\n"
+                "    print(json.dumps({'decision': 'allow'}))\n"
+                "else:\n"
+                "    print(json.dumps({'decision': 'deny', 'reason': 'blocked'}))\n",
+                encoding="utf-8",
+            )
+        installed_hook.chmod(0o755)
+        fake_as = fake_home / "bin" / "agent-session"
+        fake_as.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_as.chmod(0o755)
+
+        # 1. No acceptance-receipts.json -> config_observed + guard_probe_passed True, e2e_verified False!
+        res1 = health.client_runtime_and_coherence_state(
+            home_dir=fake_home,
+            controller_consumers={"drift_kind": "aligned_with_active_core"},
+            research_ws={"agy_hook": {"registered": True}},
+            installed_at_version="1.4.2",
+        )["guard_delivery_coherence"]
+
+        self.assertTrue(res1["config_observed"]["consumer_static_deliver_request_marker"])
+        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["request"])
+        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["status"])
+        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["recover"])
+        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["probe"])
+        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["continue_excluded_from_canonical_guard"])
+        self.assertTrue(res1["guard_probe_passed"], res1["guard_probe_details"])
+        probes = res1["guard_probe_details"]["probes"]
+        self.assertEqual(probes["allow_deliver_request"]["observed"], "allow")
+        self.assertTrue(probes["allow_deliver_request"]["matched"])
+        self.assertEqual(probes["deny_deliver_execute"]["observed"], "deny")
+        self.assertTrue(probes["deny_deliver_execute"]["matched"])
+        self.assertEqual(probes["deny_deliver_reconcile_remote"]["observed"], "deny")
+        self.assertTrue(probes["deny_deliver_reconcile_remote"]["matched"])
+        self.assertEqual(probes["deny_rclone_copy"]["observed"], "deny")
+        self.assertTrue(probes["deny_rclone_copy"]["matched"])
+        # Without receipt file, e2e_verified MUST be False and metadata None!
+        self.assertFalse(res1["e2e_verified"])
+        self.assertIsNone(res1["e2e_verified_at"])
+        self.assertIsNone(res1["e2e_client_versions"])
+        self.assertIsNone(res1["e2e_verified_modes"])
+
+        # 2. Valid acceptance-receipts.json -> e2e_verified True with metadata
+        gov_dir = fake_home / ".local" / "state" / "agent-toolchain" / "governance" / "v1"
+        gov_dir.mkdir(parents=True, exist_ok=True)
+        receipt_file = gov_dir / "acceptance-receipts.json"
+        receipt_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "e2e_verified": True,
+                    "verified_at": "2026-11-29T16:55:00+08:00",
+                    "client_versions": {"agy": "1.5.20"},
+                    "verified_modes": ["canonical-readonly", "managed-worktree"],
+                    "scenarios": {"S03": "VERIFIED_E2E_CLIENT"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        receipt_file.chmod(0o600)
+        res2 = health.client_runtime_and_coherence_state(
+            home_dir=fake_home,
+            controller_consumers={"drift_kind": "aligned_with_active_core"},
+            research_ws={"agy_hook": {"registered": True}},
+            installed_at_version="1.4.2",
+        )["guard_delivery_coherence"]
+        self.assertTrue(res2["e2e_verified"])
+        self.assertEqual(res2["e2e_verified_at"], "2026-11-29T16:55:00+08:00")
+        self.assertEqual(res2["e2e_client_versions"], {"agy": "1.5.20"})
+        self.assertEqual(res2["e2e_verified_modes"], ["canonical-readonly", "managed-worktree"])
+
+        # 3. Hook with static keyword marker that actually DENIES deliver request at runtime -> guard_probe_passed False & FAIL!
+        installed_hook.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "# has keyword is_safe_agent_session_call and \"request\" in comments only\n"
+            "print(json.dumps({'decision': 'deny', 'reason': 'broken hook'}))\n",
+            encoding="utf-8",
+        )
+        installed_hook.chmod(0o755)
+        res3 = health.client_runtime_and_coherence_state(
+            home_dir=fake_home,
+            controller_consumers={"drift_kind": "aligned_with_active_core"},
+            research_ws={"agy_hook": {"registered": True}},
+            installed_at_version="1.4.2",
+        )["guard_delivery_coherence"]
+        self.assertTrue(res3["config_observed"]["consumer_static_deliver_request_marker"])
+        self.assertFalse(res3["guard_probe_passed"])
+        self.assertFalse(res3["consumer_admits_deliver_request"])
+        self.assertEqual(res3["status"], "FAIL")
+        self.assertTrue(any("guard_probe_failed" in e for e in res3["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

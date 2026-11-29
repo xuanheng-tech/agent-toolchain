@@ -419,31 +419,82 @@ def _seal_trusted_ca_file(config: JobStorageConfig, raw_ca_path: str) -> dict[st
     }
 
 
-def _assert_job_policy_active(config: JobStorageConfig, record: dict[str, Any]) -> dict[str, Any]:
-    """Verify the job's pinned research-policy/v1 (and any linked drive-grant/v1) is still ACTIVE & unmodified."""
-    policy, _pk = _load_and_verify_policy(config, str(record["policy_id"]))
-    if policy.get("status") != "ACTIVE" or policy.get("policy_sha256") != record.get("policy_sha256"):
-        raise JobError(
-            "POLICY_CHANGED_OR_REVOKED",
-            f"policy {record['policy_id']!r} was revoked or modified after job submission",
-        )
-    dpg = policy.get("drive_parent_grant")
-    if isinstance(dpg, dict):
-        from agent_toolchain import artifact_delivery as _ad
+def _resolve_policy_drive_grant_effective(
+    config: JobStorageConfig,
+    policy: dict[str, Any],
+    *,
+    require_active: bool = True,
+) -> dict[str, Any] | None:
+    """Resolve effective Drive delivery grant from either Phase-1 ``drive_grant_ref`` or legacy ``drive_parent_grant``."""
+    from agent_toolchain import artifact_delivery as _ad
 
+    dgr = policy.get("drive_grant_ref")
+    dpg = policy.get("drive_parent_grant")
+
+    if isinstance(dgr, dict):
+        gid = str(dgr.get("grant_id") or "").strip()
+        if not gid:
+            raise JobError("INVALID_POLICY", f"policy {policy.get('policy_id')!r} drive_grant_ref missing grant_id")
+        dg_root = dgr.get("governance_root") or (dpg.get("governance_root") if isinstance(dpg, dict) else None)
+        groot = (
+            Path(str(dg_root))
+            if dg_root
+            else (config.governance_root or config.ws_config.governance_root or _ad.default_governance_root())
+        )
+        gcfg = _ad.GovernanceConfig(governance_root=groot, storage=config.ws_config)
+        try:
+            grec = _ad.load_and_verify_drive_grant(gcfg, gid, require_active=require_active)
+        except _ad.GovernanceError as exc:
+            raise JobError(exc.code, exc.reason) from exc
+        expected_sha = str(dgr.get("grant_sha256") or "").strip()
+        if expected_sha and grec.get("grant_sha256") != expected_sha:
+            raise JobError(
+                "GRANT_INTEGRITY_VIOLATION",
+                f"policy {policy.get('policy_id')!r} drive_grant_ref grant_sha256 mismatch for {gid!r}",
+            )
+        gbody = grec["grant"]
+        if "research-workspace" not in set(gbody.get("allowed_modes") or []):
+            raise JobError(
+                "MODE_NOT_ALLOWED_BY_GRANT",
+                f"linked drive-grant/v1 {gid!r} does not permit 'research-workspace' mode",
+            )
+        max_file = int(dgr.get("max_file_bytes", gbody.get("max_file_bytes", 0)))
+        max_total = int(dgr.get("max_total_bytes", gbody.get("max_total_bytes", 0)))
+        if max_file > int(gbody.get("max_file_bytes", 0)) or max_total > int(gbody.get("max_total_bytes", 0)):
+            raise JobError(
+                "POLICY_EXCEEDS_GRANT_QUOTA",
+                f"policy {policy.get('policy_id')!r} byte quota exceeds linked drive-grant/v1 {gid!r}",
+            )
+        denied_ids = sorted(
+            {
+                *rw.HARD_DENIED_DRIVE_TOKENS,
+                *(str(x).strip() for x in (dgr.get("denied_folder_ids") or []) if str(x).strip()),
+            }
+        )
+        return {
+            "remote": str(gbody["remote"]),
+            "parent_prefix": str(gbody["allowed_prefix"]),
+            "parent_folder_id": str(gbody["target_folder_id"]),
+            "allowed_subdir_pattern": str(dgr.get("allowed_subdir_pattern") or ""),
+            "denied_folder_ids": denied_ids,
+            "max_file_bytes": max_file,
+            "max_total_bytes": max_total,
+            "drive_grant_id": gid,
+            "drive_grant_sha256": str(grec["grant_sha256"]),
+            "governance_root": str(groot),
+        }
+
+    if isinstance(dpg, dict):
         dg_root = dpg.get("governance_root")
         groot = (
             Path(str(dg_root))
             if dg_root
             else (config.governance_root or config.ws_config.governance_root or _ad.default_governance_root())
         )
-        gcfg = _ad.GovernanceConfig(
-            governance_root=groot,
-            storage=config.ws_config,
-        )
+        gcfg = _ad.GovernanceConfig(governance_root=groot, storage=config.ws_config)
         if dpg.get("drive_grant_id"):
             try:
-                grec = _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=True)
+                grec = _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=require_active)
             except _ad.GovernanceError as exc:
                 raise JobError(exc.code, exc.reason) from exc
             gbody = grec["grant"]
@@ -466,10 +517,14 @@ def _assert_job_policy_active(config: JobStorageConfig, record: dict[str, Any]) 
             ) > int(gbody.get("max_total_bytes", 0)):
                 raise JobError(
                     "POLICY_EXCEEDS_GRANT_QUOTA",
-                    f"policy {record['policy_id']!r} byte quota exceeds linked drive-grant/v1 {dpg['drive_grant_id']!r}",
+                    f"policy {policy.get('policy_id')!r} byte quota exceeds linked drive-grant/v1 {dpg['drive_grant_id']!r}",
                 )
-        else:
-            # Phase 0 single-source revocation closure for legacy unlinked policies (e.g. drive_grant_id=null).
+            return {
+                **dpg,
+                "drive_grant_sha256": str(grec["grant_sha256"]),
+            }
+        # Phase 0 single-source revocation closure for legacy unlinked policies (e.g. drive_grant_id=null).
+        if require_active:
             try:
                 _ad._assert_no_revoked_drive_grant_for_target(
                     gcfg,
@@ -479,6 +534,20 @@ def _assert_job_policy_active(config: JobStorageConfig, record: dict[str, Any]) 
                 )
             except _ad.GovernanceError as exc:
                 raise JobError(exc.code, exc.reason) from exc
+        return dict(dpg)
+
+    return None
+
+
+def _assert_job_policy_active(config: JobStorageConfig, record: dict[str, Any]) -> dict[str, Any]:
+    """Verify the job's pinned research-policy/v1 (and any linked drive-grant/v1 / drive_grant_ref) is still ACTIVE."""
+    policy, _pk = _load_and_verify_policy(config, str(record["policy_id"]))
+    if policy.get("status") != "ACTIVE" or policy.get("policy_sha256") != record.get("policy_sha256"):
+        raise JobError(
+            "POLICY_CHANGED_OR_REVOKED",
+            f"policy {record['policy_id']!r} was revoked or modified after job submission",
+        )
+    _resolve_policy_drive_grant_effective(config, policy, require_active=True)
     return policy
 
 
@@ -574,9 +643,108 @@ def register_policy(config: JobStorageConfig, raw_policy: dict[str, Any]) -> dic
             seen_ca_shas.add(sealed_info["sha256"])
             verified_cas.append(sealed_info)
 
+    drive_grant_ref_raw = raw_policy.get("drive_grant_ref")
     drive_parent_raw = raw_policy.get("drive_parent_grant")
+    drive_grant_ref: dict[str, Any] | None = None
     drive_parent_grant: dict[str, Any] | None = None
-    if drive_parent_raw is not None:
+
+    if drive_grant_ref_raw is not None:
+        if not isinstance(drive_grant_ref_raw, dict):
+            raise JobError("INVALID_POLICY", "drive_grant_ref must be an object")
+        from agent_toolchain import artifact_delivery as _ad
+
+        ref_gid = str(drive_grant_ref_raw.get("grant_id") or "").strip()
+        if not ref_gid:
+            raise JobError("INVALID_POLICY", "drive_grant_ref.grant_id is required")
+        gov_root_override = drive_grant_ref_raw.get("governance_root")
+        groot = (
+            Path(os.path.expanduser(str(gov_root_override))).resolve(strict=False)
+            if gov_root_override
+            else (config.governance_root or config.ws_config.governance_root or _ad.default_governance_root())
+        )
+        gcfg = _ad.GovernanceConfig(governance_root=groot, storage=config.ws_config)
+        try:
+            grec = _ad.load_and_verify_drive_grant(gcfg, ref_gid, require_active=True)
+        except _ad.GovernanceError as exc:
+            raise JobError(exc.code, exc.reason) from exc
+        gbody = grec["grant"]
+        actual_sha = str(grec["grant_sha256"])
+        declared_sha = str(drive_grant_ref_raw.get("grant_sha256") or "").strip()
+        if declared_sha and declared_sha != actual_sha:
+            raise JobError(
+                "GRANT_INTEGRITY_VIOLATION",
+                f"drive_grant_ref.grant_sha256 disagrees with live drive-grant/v1 {ref_gid!r}",
+            )
+        if "research-workspace" not in set(gbody.get("allowed_modes") or []):
+            raise JobError(
+                "MODE_NOT_ALLOWED_BY_GRANT",
+                f"referenced drive-grant/v1 {ref_gid!r} does not allow 'research-workspace' mode",
+            )
+        subdir_pattern = str(drive_grant_ref_raw.get("allowed_subdir_pattern") or "").strip()
+        if not subdir_pattern:
+            raise JobError("INVALID_POLICY", "drive_grant_ref.allowed_subdir_pattern is required")
+        try:
+            re.compile(subdir_pattern)
+        except re.error as exc:
+            raise JobError("INVALID_POLICY", f"invalid allowed_subdir_pattern regex: {exc}") from exc
+        denied_ids_raw = drive_grant_ref_raw.get("denied_folder_ids", [])
+        if not isinstance(denied_ids_raw, list):
+            raise JobError("INVALID_POLICY", "drive_grant_ref.denied_folder_ids must be a list")
+        denied_ids = sorted({*rw.HARD_DENIED_DRIVE_TOKENS, *(str(x).strip() for x in denied_ids_raw if str(x).strip())})
+        parent_folder_id = str(gbody["target_folder_id"])
+        if parent_folder_id in denied_ids:
+            raise JobError("DRIVE_DESTINATION_FORBIDDEN", f"target_folder_id is hard-denied: {parent_folder_id!r}")
+        max_dlv_file = _require_int(
+            drive_grant_ref_raw.get("max_file_bytes", int(gbody["max_file_bytes"])),
+            field_name="drive_grant_ref.max_file_bytes",
+        )
+        max_dlv_total = _require_int(
+            drive_grant_ref_raw.get("max_total_bytes", int(gbody["max_total_bytes"])),
+            field_name="drive_grant_ref.max_total_bytes",
+        )
+        if not (1024 <= max_dlv_file <= rw.HARD_MAX_DELIVERY_FILE_BYTES):
+            raise JobError("INVALID_POLICY", f"drive max_file_bytes out of bounds: {max_dlv_file}")
+        if not (max_dlv_file <= max_dlv_total <= rw.HARD_MAX_DELIVERY_TOTAL_BYTES):
+            raise JobError("INVALID_POLICY", f"drive max_total_bytes out of bounds: {max_dlv_total}")
+        if max_dlv_file > int(gbody["max_file_bytes"]) or max_dlv_total > int(gbody["max_total_bytes"]):
+            raise JobError(
+                "POLICY_EXCEEDS_GRANT_QUOTA",
+                f"policy byte limits ({max_dlv_file}/{max_dlv_total}) exceed linked drive-grant/v1 {ref_gid!r} "
+                f"({gbody['max_file_bytes']}/{gbody['max_total_bytes']})",
+            )
+        remote = str(gbody["remote"])
+        parent_prefix = str(gbody["allowed_prefix"])
+        try:
+            live_parent_id = rw._resolve_drive_folder_id(remote, parent_prefix, config.ws_config)
+        except rw.WorkspaceError as exc:
+            raise JobError("DRIVE_PARENT_UNVERIFIED", exc.reason) from exc
+        if live_parent_id != parent_folder_id:
+            raise JobError(
+                "DRIVE_FOLDER_ID_MISMATCH",
+                f"live folder ID for {remote}{parent_prefix} is {live_parent_id!r}, expected {parent_folder_id!r}",
+            )
+        drive_grant_ref = {
+            "grant_id": ref_gid,
+            "grant_sha256": actual_sha,
+            "governance_root": str(groot),
+            "allowed_subdir_pattern": subdir_pattern,
+            "denied_folder_ids": denied_ids,
+            "max_file_bytes": max_dlv_file,
+            "max_total_bytes": max_dlv_total,
+        }
+        drive_parent_grant = {
+            "remote": remote,
+            "parent_prefix": parent_prefix,
+            "parent_folder_id": parent_folder_id,
+            "allowed_subdir_pattern": subdir_pattern,
+            "denied_folder_ids": denied_ids,
+            "max_file_bytes": max_dlv_file,
+            "max_total_bytes": max_dlv_total,
+            "drive_grant_id": ref_gid,
+            "drive_grant_sha256": actual_sha,
+            "governance_root": str(groot),
+        }
+    elif drive_parent_raw is not None:
         if not isinstance(drive_parent_raw, dict):
             raise JobError("INVALID_POLICY", "drive_parent_grant must be an object")
         remote = str(drive_parent_raw.get("remote") or "").strip()
@@ -744,6 +912,7 @@ def register_policy(config: JobStorageConfig, raw_policy: dict[str, Any]) -> dic
         "allowed_domains": allowed_domains,
         "trusted_tls_ca_files": verified_cas,
         "drive_parent_grant": drive_parent_grant,
+        **({"drive_grant_ref": drive_grant_ref} if drive_grant_ref is not None else {}),
         "quotas": quotas,
     }
     policy_sha = hashlib.sha256(rw.canonical_json_bytes(policy_body)).hexdigest()
@@ -1130,7 +1299,7 @@ def _validate_job_request_against_policy(
                 "POLICY_DRIVE_DEST_DENIED",
                 f"drive_delivery may only specify subdir_name/source (forbidden fields: {sorted(forbidden_dlv_keys)})",
             )
-        parent_grant = policy.get("drive_parent_grant")
+        parent_grant = policy.get("drive_parent_grant") or policy.get("drive_grant_ref")
         if not isinstance(parent_grant, dict):
             raise JobError(
                 "POLICY_DRIVE_DEST_DENIED",
@@ -1374,6 +1543,14 @@ def submit_job(
         rw._ensure_private_dir(jdir, create=True)
         rw._ensure_private_dir(jdir / "segments", create=True)
         now = _now_iso()
+        eff_dpg = _resolve_policy_drive_grant_effective(config, policy, require_active=False)
+        corr_dg_ref: dict[str, Any] | None = None
+        if isinstance(eff_dpg, dict):
+            corr_dg_ref = {
+                "grant_id": eff_dpg.get("drive_grant_id"),
+                "grant_sha256": eff_dpg.get("drive_grant_sha256"),
+                "target_folder_id": eff_dpg.get("parent_folder_id"),
+            }
         record: dict[str, Any] = {
             "schema_version": JOB_SCHEMA_VERSION,
             "contract": JOB_CONTRACT,
@@ -1391,6 +1568,10 @@ def submit_job(
             "created_at": now,
             "updated_at": now,
             "owner_uid": os.getuid(),
+            "correlation_refs": {
+                "wc_ref": None,
+                "drive_grant_ref": corr_dg_ref,
+            },
             "request": normalized,
             "active_orchestrator": None,
             "workspace_id": None,
@@ -1698,7 +1879,12 @@ def _create_independent_drive_folder(
     job_id: str,
     ws_config: rw.StorageConfig,
 ) -> dict[str, Any]:
-    parent_grant = policy["drive_parent_grant"]
+    parent_grant = _resolve_policy_drive_grant_effective(config, policy, require_active=True)
+    if not isinstance(parent_grant, dict):
+        raise JobError(
+            "POLICY_DRIVE_DEST_DENIED",
+            f"policy {policy.get('policy_id')!r} has no effective Drive delivery grant",
+        )
     remote = str(parent_grant["remote"])
     parent_prefix = str(parent_grant["parent_prefix"])
     parent_folder_id = str(parent_grant["parent_folder_id"])
@@ -2826,7 +3012,7 @@ def run_job(
                     spec += f":{gitem['subpath']}"
                 ro_git_exports.append(spec)
 
-            parent_grant = policy.get("drive_parent_grant") or {}
+            parent_grant = _resolve_policy_drive_grant_effective(config, policy, require_active=False) or {}
             trusted_cas: list[str] = []
             for ca_rec in policy.get("trusted_tls_ca_files") or []:
                 ca_p = Path(str(ca_rec["path"]))
@@ -3553,12 +3739,17 @@ def request_host_dispatch(
                 f"job {job_id!r} is in state {record['state']!r}; only SUBMITTED jobs can be host-dispatched",
             )
         record["host_dispatch"] = {
+            "state": "PENDING",
             "requested": True,
             "requested_at": now,
             "requested_by_mode": caller["mode"],
             "requested_by_session": caller.get("session_id"),
             "no_deliver": bool(no_deliver),
             "max_segments": int(max_segments) if max_segments is not None else None,
+            "claim_owner_process": None,
+            "claimed_at": None,
+            "completed_at": None,
+            "last_error": None,
         }
         _sign_and_write_job(mpath, record, key)
         rw._append_audit_chained(
@@ -3606,79 +3797,148 @@ def dispatch_pending_jobs(
     max_jobs: int = 8,
     job_id: str | None = None,
 ) -> dict[str, Any]:
-    """Host-trusted worker advancing HMAC-verified SUBMITTED jobs marked for host dispatch."""
+    """Host-trusted worker advancing pending/crashed SUBMITTED jobs with crash-safe one-by-one claim.
+
+    Never batch-clears ``requested`` before execution: each job is atomically claimed with
+    ``host_dispatch.state = "CLAIMED"`` + kernel ``/proc`` ``claim_owner_process`` and immediately
+    executed; if a prior dispatcher crashed mid-claim, liveness checks detect the dead PID and
+    safely take over recovery while still refusing live concurrent dispatchers.
+    """
     _assert_trusted_policy_admin_caller(config)
     _ensure_jobs_dirs(config)
+    dispatcher_ident = rw.current_process_identity()
     jobs_root = config.state_root / "jobs"
-    reg_lock = jobs_root / "registry.lock"
     limit = max(1, min(64, int(max_jobs)))
 
-    candidates: list[tuple[str, bool, int | None]] = []
-    with rw._file_lock(reg_lock):
-        entries = (
-            [_job_paths(config.state_root, job_id)[0]]
-            if job_id is not None
-            else sorted(jobs_root.iterdir())
-        )
-        for child in entries:
-            if len(candidates) >= limit:
-                break
-            if not child.is_dir() or child.is_symlink() or not (child / "manifest.json").is_file():
-                continue
-            jid = child.name
-            try:
-                rec, key, mpath, apath, lpath = _load_and_verify_job(config, jid)
-            except JobError:
-                continue
-            hd = rec.get("host_dispatch")
-            if (
-                rec.get("state") != "SUBMITTED"
-                or not isinstance(hd, dict)
-                or hd.get("requested") is not True
-                or rec.get("active_orchestrator") is not None
-            ):
-                continue
-            with rw._file_lock(lpath):
-                rec2, key2, mpath2, apath2, _lp2 = _load_and_verify_job(config, jid)
-                hd2 = rec2.get("host_dispatch")
-                if (
-                    rec2.get("state") != "SUBMITTED"
-                    or not isinstance(hd2, dict)
-                    or hd2.get("requested") is not True
-                    or rec2.get("active_orchestrator") is not None
-                ):
-                    continue
-                hd2 = dict(hd2)
-                hd2["requested"] = False
-                hd2["claimed_at"] = _now_iso()
-                rec2["host_dispatch"] = hd2
-                _sign_and_write_job(mpath2, rec2, key2)
-                rw._append_audit_chained(
-                    apath2,
-                    key2,
-                    {"at": _now_iso(), "event": "job_host_dispatch_claimed", "job_id": jid},
-                )
-                candidates.append(
-                    (
-                        jid,
-                        bool(hd2.get("no_deliver")),
-                        hd2.get("max_segments") if isinstance(hd2.get("max_segments"), int) else None,
-                    )
-                )
+    entries = (
+        [_job_paths(config.state_root, job_id)[0]]
+        if job_id is not None
+        else sorted(jobs_root.iterdir())
+    )
 
     dispatched: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
-    for jid, no_deliver, max_seg in candidates:
+    skipped_live: list[str] = []
+    processed = 0
+
+    for child in entries:
+        if processed >= limit:
+            break
+        if not child.is_dir() or child.is_symlink() or not (child / "manifest.json").is_file():
+            continue
+        jid = child.name
+        _jd, _mp, _ap, lpath = _job_paths(config.state_root, jid)
+
+        claimed = False
+        reclaimed_from_crash = False
+        no_deliver = False
+        max_seg: int | None = None
+
+        with rw._file_lock(lpath):
+            try:
+                rec2, key2, mpath2, apath2, _lp2 = _load_and_verify_job(config, jid)
+            except JobError:
+                continue
+            hd2 = rec2.get("host_dispatch")
+            if rec2.get("state") != "SUBMITTED" or not isinstance(hd2, dict):
+                continue
+            if rec2.get("active_orchestrator") is not None:
+                if rw.is_process_identity_alive(rec2.get("active_orchestrator")):
+                    skipped_live.append(jid)
+                continue
+
+            hd_state = str(hd2.get("state") or "")
+            is_pending = hd_state == "PENDING" or (
+                hd2.get("requested") is True and hd_state not in {"CLAIMED", "COMPLETED", "FAILED"}
+            )
+            is_claimed = hd_state == "CLAIMED"
+            if not is_pending and not is_claimed:
+                continue
+
+            if is_claimed:
+                if rw.is_process_identity_alive(hd2.get("claim_owner_process")):
+                    skipped_live.append(jid)
+                    continue
+                reclaimed_from_crash = True
+
+            now = _now_iso()
+            new_hd = dict(hd2)
+            new_hd["state"] = "CLAIMED"
+            new_hd["requested"] = True
+            new_hd["claimed_at"] = now
+            new_hd["claim_owner_process"] = dispatcher_ident
+            new_hd["reclaimed_from_crash"] = reclaimed_from_crash
+            rec2["host_dispatch"] = new_hd
+            _sign_and_write_job(mpath2, rec2, key2)
+            rw._append_audit_chained(
+                apath2,
+                key2,
+                {
+                    "at": now,
+                    "event": "job_host_dispatch_reclaimed" if reclaimed_from_crash else "job_host_dispatch_claimed",
+                    "job_id": jid,
+                    "dispatcher_pid": dispatcher_ident["pid"],
+                },
+            )
+            no_deliver = bool(new_hd.get("no_deliver"))
+            max_seg = new_hd.get("max_segments") if isinstance(new_hd.get("max_segments"), int) else None
+            claimed = True
+
+        if not claimed:
+            continue
+        processed += 1
+
         try:
             res = run_job(config, jid, no_deliver=no_deliver, max_segments_override=max_seg)
+            with rw._file_lock(lpath):
+                fin_rec, fin_key, fin_mp, fin_ap, _flp = _load_and_verify_job(config, jid)
+                fin_hd = dict(fin_rec.get("host_dispatch") or {})
+                fin_hd["state"] = "COMPLETED"
+                fin_hd["requested"] = False
+                fin_hd["claim_owner_process"] = None
+                fin_hd["completed_at"] = _now_iso()
+                fin_hd["last_error"] = None
+                fin_rec["host_dispatch"] = fin_hd
+                _sign_and_write_job(fin_mp, fin_rec, fin_key)
+                rw._append_audit_chained(
+                    fin_ap,
+                    fin_key,
+                    {
+                        "at": _now_iso(),
+                        "event": "job_host_dispatch_completed",
+                        "job_id": jid,
+                        "state": res["job"]["state"],
+                    },
+                )
             dispatched.append(
                 {
                     "job_id": jid,
                     "state": res["job"]["state"],
                     "delivery_status": res["job"].get("delivery_status"),
+                    "reclaimed_from_crash": reclaimed_from_crash,
                 }
             )
         except (JobError, rw.WorkspaceError) as exc:
+            with rw._file_lock(lpath), suppress(JobError):
+                err_rec, err_key, err_mp, err_ap, _elp = _load_and_verify_job(config, jid)
+                err_hd = dict(err_rec.get("host_dispatch") or {})
+                err_hd["state"] = "FAILED"
+                err_hd["requested"] = False
+                err_hd["claim_owner_process"] = None
+                err_hd["last_error"] = {"code": exc.code, "reason": exc.reason}
+                err_rec["host_dispatch"] = err_hd
+                _sign_and_write_job(err_mp, err_rec, err_key)
+                rw._append_audit_chained(
+                    err_ap,
+                    err_key,
+                    {
+                        "at": _now_iso(),
+                        "event": "job_host_dispatch_failed",
+                        "job_id": jid,
+                        "code": exc.code,
+                        "reason": exc.reason[:240],
+                    },
+                )
             failed.append({"job_id": jid, "code": exc.code, "reason": exc.reason})
 
     return {
@@ -3686,8 +3946,10 @@ def dispatch_pending_jobs(
         "command": "job dispatch-pending",
         "dispatched_count": len(dispatched),
         "failed_count": len(failed),
+        "skipped_live_count": len(skipped_live),
         "dispatched": dispatched,
         "failed": failed,
+        "skipped_live": skipped_live,
     }
 
 
@@ -3696,9 +3958,10 @@ def install_job_dispatcher(
     *,
     unit_dir: Path | None = None,
     rw_bin: Path | None = None,
+    agent_session_bin: Path | None = None,
     enable: bool = True,
 ) -> dict[str, Any]:
-    """Host-trusted installer for fixed least-privilege systemd user units watching Research Jobs."""
+    """Host-trusted installer for unified least-privilege systemd user units watching Research Jobs & Deliveries."""
     _assert_trusted_policy_admin_caller(config)
     _ensure_jobs_dirs(config)
     exe = (
@@ -3708,6 +3971,27 @@ def install_job_dispatcher(
     )
     if not exe.is_file() or not os.access(exe, os.X_OK):
         raise JobError("RW_BIN_UNAVAILABLE", f"research-workspace executable unavailable: {exe}")
+
+    if agent_session_bin is not None:
+        as_exe = agent_session_bin.expanduser().resolve(strict=True)
+    else:
+        sibling_as = exe.parent / "agent-session"
+        default_as = Path.home() / ".local" / "bin" / "agent-session"
+        if sibling_as.is_file() and os.access(sibling_as, os.X_OK):
+            as_exe = sibling_as.resolve(strict=True)
+        elif default_as.is_file() and os.access(default_as, os.X_OK):
+            as_exe = default_as.resolve(strict=True)
+        else:
+            as_exe = sibling_as
+
+    from agent_toolchain import artifact_delivery as _ad
+
+    gov_root = (
+        config.governance_root
+        or config.ws_config.governance_root
+        or _ad.default_governance_root()
+    ).resolve(strict=False)
+    delivery_trigger = _ad._delivery_dispatch_trigger_path(gov_root)
 
     target_dir = (
         unit_dir.expanduser().resolve(strict=False)
@@ -3720,23 +4004,28 @@ def install_job_dispatcher(
     path_unit = (
         f"{DISPATCHER_UNIT_MARKER}"
         "[Unit]\n"
-        "Description=Agent Toolchain Research Jobs host dispatch trigger\n\n"
+        "Description=Agent Toolchain Research Jobs & Controlled Deliveries host dispatch trigger\n\n"
         "[Path]\n"
         f"PathChanged={_unit_escape_path(trigger)}\n"
+        f"PathChanged={_unit_escape_path(delivery_trigger)}\n"
         f"Unit={DISPATCHER_SERVICE_UNIT}\n\n"
         "[Install]\n"
         "WantedBy=default.target\n"
     )
-    exec_argv = " ".join(
+    exec_jobs_argv = " ".join(
         _unit_quote_arg(tok) for tok in (str(exe), "job", "dispatch-pending", "--json")
+    )
+    exec_deliveries_argv = " ".join(
+        _unit_quote_arg(tok) for tok in (str(as_exe), "deliver", "dispatch-pending", "--json")
     )
     service_unit = (
         f"{DISPATCHER_UNIT_MARKER}"
         "[Unit]\n"
-        "Description=Agent Toolchain Research Jobs fixed host dispatcher\n\n"
+        "Description=Agent Toolchain Research Jobs & Controlled Deliveries fixed host dispatcher\n\n"
         "[Service]\n"
         "Type=oneshot\n"
-        f"ExecStart={exec_argv}\n"
+        f"ExecStart={exec_jobs_argv}\n"
+        f"ExecStart={exec_deliveries_argv}\n"
         "UMask=0077\n"
     )
     units = {
@@ -3770,6 +4059,8 @@ def install_job_dispatcher(
 
     if not trigger.exists():
         rw._atomic_write_json(trigger, {"initialized_at": _now_iso()})
+    if not delivery_trigger.exists():
+        rw._atomic_write_json(delivery_trigger, {"initialized_at": _now_iso()})
 
     systemd_activated = False
     real_user_dir = (Path.home() / ".config" / "systemd" / "user").resolve(strict=False)
@@ -3787,7 +4078,9 @@ def install_job_dispatcher(
         "unit_dir": str(target_dir),
         "units": [str(target_dir / name) for name in units],
         "trigger_path": str(trigger),
+        "delivery_trigger_path": str(delivery_trigger),
         "rw_bin": str(exe),
+        "agent_session_bin": str(as_exe),
         "backups": backups,
         "systemd_activated": systemd_activated,
     }
