@@ -1277,7 +1277,10 @@ def _resolve_trusted_user_bin(prog: str) -> tuple[bool, str, Path | None]:
         return False, f"{prog} target resolves outside trusted directories", None
     if not stat.S_ISREG(est.st_mode) or not os.access(resolved_exe, os.X_OK) or not is_safe_owner_and_mode(est, allow_root=True):
         return False, f"{prog} binary permissions or ownership unsafe", None
-    return True, "", resolved_exe
+    # Return the validated trusted user-bin entrypoint (e.g. ~/.local/bin/<prog> or ~/bin/<prog>)
+    # rather than its internal uv-tools symlink target so downstream Controller hooks validating
+    # `allowed_link_dirs` agree 100% without hook-chain contradiction.
+    return True, "", lex_parent / cand.name
 
 
 def _validate_canonical_agent_session(
@@ -1288,24 +1291,52 @@ def _validate_canonical_agent_session(
     allowed_roots: tuple[Path, ...],
     forbidden_roots: tuple[Path, ...],
 ) -> tuple[bool, str, str | None]:
-    """Allow strictly structured `agent-session deliver {request,status,recover,list}` & `grant list` in CRS."""
-    if len(args) < 2:
-        return False, "only `agent-session deliver {request,status,recover,list}` or `grant list` is permitted in Canonical Read-only mode", None
-    verb, action = args[0], args[1]
-    if verb == "grant":
+    """Allow strictly structured `agent-session deliver {request,status,recover,list}`, `grant list`, & `readiness` in CRS."""
+    if not args:
+        return False, "only `agent-session deliver {request,status,recover,list}`, `grant list`, or `readiness` is permitted in Canonical Read-only mode", None
+    verb = args[0]
+    if verb == "readiness":
+        action: str | None = None
+        spec: dict[str, Any] = {
+            "value_flags": {
+                "--client": "id",
+                "--mode": "id",
+                "--drive-grant-id": "id",
+            },
+            "bool_flags": frozenset({
+                "--json",
+                "--needs-compute",
+                "--needs-repo-read",
+                "--needs-repo-write",
+                "--needs-report-output",
+                "--needs-public-data",
+                "--delivery-required",
+                "--require-coordination-ready",
+            }),
+            "required_flags": frozenset(),
+            "xor_flags": None,
+        }
+        flag_start_idx = 1
+    elif len(args) < 2:
+        return False, "only `agent-session deliver {request,status,recover,list}`, `grant list`, or `readiness` is permitted in Canonical Read-only mode", None
+    elif verb == "grant":
+        action = args[1]
         if action != "list":
             return False, f"disallowed agent-session grant action {action!r} in Canonical Read-only mode", None
-        spec: dict[str, Any] = {
+        spec = {
             "value_flags": {},
             "bool_flags": frozenset({"--json"}),
             "required_flags": frozenset(),
             "xor_flags": None,
         }
+        flag_start_idx = 2
     elif verb == "deliver":
+        action = args[1]
         found_spec = _CANONICAL_AGENT_SESSION_DELIVER_ACTIONS.get(action)
         if found_spec is None:
             return False, f"disallowed agent-session deliver action {action!r} in Canonical Read-only mode", None
         spec = found_spec
+        flag_start_idx = 2
     else:
         return False, f"disallowed agent-session verb {verb!r} in Canonical Read-only mode", None
 
@@ -1318,8 +1349,8 @@ def _validate_canonical_agent_session(
     value_flags: dict[str, str] = spec["value_flags"]
     bool_flags: frozenset[str] = spec["bool_flags"]
     seen: set[str] = set()
-    clean_args: list[str] = [verb, action]
-    i = 2
+    clean_args: list[str] = [verb, action] if action is not None else [verb]
+    i = flag_start_idx
     while i < len(args):
         tok = args[i]
         if tok == "--" or not tok.startswith("--"):
