@@ -495,10 +495,14 @@ def _run_wc_integration_queue(repo_path: Path, config: GovernanceConfig) -> list
     if isinstance(raw_payload, list):
         return [row for row in raw_payload if isinstance(row, dict)]
     if isinstance(raw_payload, dict):
-        for key in ("intents", "items", "queue", "integration_intents"):
-            val = raw_payload.get(key)
-            if isinstance(val, list):
-                return [row for row in val if isinstance(row, dict)]
+        containers: list[dict[str, Any]] = [raw_payload]
+        if isinstance(raw_payload.get("decision"), dict):
+            containers.append(raw_payload["decision"])
+        for container in containers:
+            for key in ("intents", "items", "queue", "integration_intents"):
+                val = container.get(key)
+                if isinstance(val, list):
+                    return [row for row in val if isinstance(row, dict)]
     return []
 
 
@@ -2408,11 +2412,11 @@ def admit_task(
         if selected_mode == "managed-worktree":
             wt_disp = str(repo_scope.get("worktree_path") or "")
             lawful_path = (
-                f"agent-session task launch --task-id {tid} "
+                f"agent-session launch --task-id {tid} "
                 f"(topology: agent-session -> worktree-session --path {wt_disp} -> {client_id})"
             )
         else:
-            lawful_path = f"agent-session task launch --task-id {tid} (mode: {selected_mode}, client: {client_id})"
+            lawful_path = f"agent-session launch --task-id {tid} (mode: {selected_mode}, client: {client_id})"
         cont_payload = dict(continuation_context)
         cont_payload.setdefault("lawful_continuation_path", lawful_path)
         brief_doc = {
@@ -2936,12 +2940,18 @@ def continue_task(
                 matched_rows: list[dict[str, Any]] = []
                 for irow in iq_rows:
                     i_alloc = str(irow.get("allocation_id") or "").strip()
+                    i_src_alloc = str(irow.get("source_allocation_id") or "").strip()
+                    i_src_allocs = {
+                        str(x).strip()
+                        for x in (irow.get("source_allocations") or [])
+                        if isinstance(x, str) and x.strip()
+                    }
                     i_auth = str(irow.get("authority_key") or "").strip()
                     i_wt = str(
                         irow.get("worktree_path") or irow.get("source_worktree") or irow.get("path") or ""
                     ).strip()
                     if (
-                        (ref_alloc_id and i_alloc == ref_alloc_id)
+                        (ref_alloc_id and (i_alloc == ref_alloc_id or i_src_alloc == ref_alloc_id or ref_alloc_id in i_src_allocs))
                         or (i_wt and i_wt == str(ref_resolved))
                         or (ref_auth_key and i_auth == ref_auth_key)
                     ):
