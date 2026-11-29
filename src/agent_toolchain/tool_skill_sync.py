@@ -25,7 +25,7 @@ import time
 import tomllib
 from typing import Any
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 SCHEMA_VERSION = 1
 TOOL_SKILL_MANIFEST_SCHEMA_VERSION = 2
 SKILL_NAME = "git-change-delivery"
@@ -3128,6 +3128,7 @@ def parser() -> argparse.ArgumentParser:
     )
     doctor_parser.add_argument("--repo", type=Path)
     doctor_parser.add_argument("--summary", action="store_true")
+    doctor_parser.add_argument("--strict-warnings", action="store_true")
     doctor_parser.add_argument("--previous-fingerprint")
     doctor_parser.add_argument(
         "--codex-home",
@@ -3250,6 +3251,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 previous_fingerprint=args.previous_fingerprint,
             )
             print(canonical_json(workflow_health.summary(output) if args.summary else output).decode(), end="")
+            if args.strict_warnings:
+                return 0 if output.get("health_grade") == "PASS" else 1
             return 0 if output["status"] == "PASS" else 1
         if args.command == "status":
             output = status(sources, args.agents_root.resolve(), args.bin_dir)

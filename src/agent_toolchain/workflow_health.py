@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Sequence
+from contextlib import suppress
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -16,8 +19,35 @@ import tomllib
 from typing import Any
 
 # INTEGRATION-ADAPTER: workflow-deployment-health (single site; read-only installed runtime probes)
+from . import __version__ as _AT_VERSION
 from . import research_guard as _research_guard
 from . import tool_skill_sync as sync
+
+WC_CONSUMER_TARGETS: tuple[str, ...] = (
+    ".local/bin/codex-worktree",
+    ".local/bin/codex-worktree-session-end",
+    "bin/codex-worktree-writer-lease",
+    "bin/claude-worktree-hook",
+    "bin/claude-worktree",
+    "bin/grok-worktree-hook",
+    "bin/codex-worktree-hook",
+    "bin/agy-worktree-hook",
+)
+AT_CONSOLE_SCRIPTS: tuple[str, ...] = (
+    "tool-skill-sync",
+    "tool-temp-dir",
+    "wc-deliver",
+    "research-workspace",
+    "agent-session",
+)
+
+
+def _section_status(errors: list[str], warnings: list[str]) -> str:
+    if errors:
+        return "FAIL"
+    if warnings:
+        return "WARN"
+    return "PASS"
 
 
 def readonly_git(repo: Path, *arguments: str) -> str:
@@ -189,6 +219,9 @@ def controller_state(
                 result["errors"].append(f"{name}: expected >= {expected}, observed {caps.get(name)}")
         result["capability_versions"] = {
             name: caps.get(name) for name in requirements.get("capability_versions", {})
+        }
+        result["_observed_capabilities"] = {
+            str(k): v for k, v in caps.items() if type(v) is int
         }
         result["active_runtime"] = str(runtime)
         contracts = list(runtime.glob("lib/python*/site-packages/worktree_controller/tool_cli_contract.json"))
@@ -756,6 +789,535 @@ def research_workspace_state(
     }
 
 
+def _parse_consumer_requirements_ast(source_text: str) -> dict[str, int] | None:
+    """Safely extract CONTROLLER_REQUIREMENTS dict via AST without executing the consumer script."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "CONTROLLER_REQUIREMENTS":
+                    try:
+                        val = ast.literal_eval(node.value)
+                    except (ValueError, SyntaxError):
+                        return None
+                    if isinstance(val, dict):
+                        caps = val.get("capability_versions")
+                        if isinstance(caps, dict):
+                            return {str(k): int(v) for k, v in caps.items() if isinstance(v, int)}
+                        return {str(k): int(v) for k, v in val.items() if isinstance(v, int)}
+    return None
+
+
+def toolchain_self_state(
+    catalog_repo: Path | None,
+    *,
+    home_dir: Path,
+    bin_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only self-check of installed coding-agent-toolchain package, entrypoints, and guard protocol."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    installed_ver: str | None = _AT_VERSION
+    try:
+        installed_ver = importlib.metadata.version("coding-agent-toolchain")
+    except importlib.metadata.PackageNotFoundError:
+        installed_ver = _AT_VERSION
+
+    search_dirs: list[Path] = []
+    if bin_dir is not None:
+        search_dirs.append(bin_dir)
+    search_dirs.extend([home_dir / ".local" / "bin", home_dir / "bin"])
+
+    entrypoints: dict[str, dict[str, Any]] = {}
+    resolved_parents: set[str] = set()
+    rw_bin_found: Path | None = None
+    any_installed_under_home = False
+
+    for script in AT_CONSOLE_SCRIPTS:
+        found: Path | None = None
+        for d in search_dirs:
+            cand = d / script
+            if cand.exists() or cand.is_symlink():
+                found = cand
+                any_installed_under_home = True
+                break
+        if found is None:
+            entrypoints[script] = {"present": False, "path": None, "realpath": None}
+            continue
+        try:
+            real = found.resolve(strict=True)
+            st = real.stat()
+            ok_exec = stat.S_ISREG(st.st_mode) and os.access(real, os.X_OK)
+        except OSError:
+            real = None
+            ok_exec = False
+        entrypoints[script] = {
+            "present": True,
+            "path": str(found),
+            "realpath": str(real) if real else None,
+            "executable": ok_exec,
+        }
+        if not ok_exec:
+            errors.append(f"AT entrypoint is missing target or not executable: {found}")
+        elif real is not None:
+            resolved_parents.add(str(real.parent))
+            if script == "research-workspace":
+                rw_bin_found = found
+
+    if any_installed_under_home:
+        missing_scripts = [s for s, info in entrypoints.items() if not info["present"]]
+        if missing_scripts:
+            errors.append(f"AT console scripts missing under user bin dirs: {', '.join(missing_scripts)}")
+        # Check ~/bin vs ~/.local/bin alignment for research-workspace and agent-session when both exist.
+        for mirror_name in ("research-workspace", "agent-session"):
+            p_bin = home_dir / "bin" / mirror_name
+            p_loc = home_dir / ".local" / "bin" / mirror_name
+            if (p_bin.exists() or p_bin.is_symlink()) and (p_loc.exists() or p_loc.is_symlink()):
+                try:
+                    if p_bin.resolve(strict=True) != p_loc.resolve(strict=True):
+                        errors.append(f"AT entrypoint split between ~/bin/{mirror_name} and ~/.local/bin/{mirror_name}")
+                except OSError:
+                    errors.append(f"AT entrypoint broken symlink for {mirror_name}")
+        if len(resolved_parents) > 1:
+            warnings.append(f"AT console scripts resolve to multiple bin directories: {sorted(resolved_parents)}")
+
+    proto_info: dict[str, Any] = {"checked": False, "ok": None, "tool_version": None}
+    if rw_bin_found is not None:
+        try:
+            probe_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            proc = subprocess.run(
+                [str(rw_bin_found), "guard-hook", "--protocol-check"],
+                capture_output=True,
+                text=True,
+                env=probe_env,
+                timeout=5.0,
+                check=False,
+            )
+            proto_info["checked"] = True
+            if proc.returncode != 0:
+                proto_info["ok"] = False
+                errors.append(f"research-workspace guard-hook --protocol-check failed (rc={proc.returncode})")
+            else:
+                pdata = json.loads(proc.stdout)
+                proto_info["ok"] = bool(pdata.get("ok") is True)
+                proto_info["tool_version"] = pdata.get("tool_version")
+                if not proto_info["ok"]:
+                    errors.append("research-workspace guard-hook --protocol-check returned ok!=true")
+                elif installed_ver and pdata.get("tool_version") != installed_ver:
+                    warnings.append(
+                        f"guard-hook tool_version ({pdata.get('tool_version')}) differs from loaded package ({installed_ver})"
+                    )
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            proto_info["checked"] = True
+            proto_info["ok"] = False
+            errors.append(f"guard-hook --protocol-check error: {exc}")
+
+    source_candidate: dict[str, Any] = {"present": False, "repo": None, "version": None, "head": None, "dirty": None}
+    if catalog_repo is not None:
+        pyproject = catalog_repo / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                py_data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                proj = py_data.get("project") if isinstance(py_data, dict) else None
+                if isinstance(proj, dict) and proj.get("name") == "coding-agent-toolchain":
+                    src_ver = str(proj.get("version") or "")
+                    head_oid = readonly_git(catalog_repo, "rev-parse", "HEAD")
+                    dirty = bool(readonly_git(catalog_repo, "status", "--porcelain"))
+                    source_candidate = {
+                        "present": True,
+                        "repo": str(catalog_repo),
+                        "version": src_ver,
+                        "head": head_oid,
+                        "dirty": dirty,
+                    }
+                    if dirty or (src_ver and installed_ver and src_ver != installed_ver):
+                        warnings.append(
+                            f"candidate_unactivated: source repo {catalog_repo} (version={src_ver}, dirty={dirty}) "
+                            f"differs from installed coding-agent-toolchain {installed_ver}"
+                        )
+            except (OSError, tomllib.TOMLDecodeError, sync.SyncError):
+                pass
+
+    return {
+        "status": _section_status(errors, warnings),
+        "installed_version": installed_ver,
+        "entrypoints": entrypoints,
+        "guard_protocol": proto_info,
+        "source_candidate": source_candidate,
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
+def controller_consumer_state(
+    controller_result: dict[str, Any],
+    *,
+    home_dir: Path,
+) -> dict[str, Any]:
+    """Read-only drift check between WC core active_commit and installed consumer hooks/shims."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    active_commit = controller_result.get("active_commit")
+    source_repo_raw = controller_result.get("source_repo")
+    source_repo = Path(str(source_repo_raw)) if isinstance(source_repo_raw, str) and source_repo_raw else None
+    source_head: str | None = None
+    active_expected_sha: str | None = None
+    source_head_sha: str | None = None
+
+    if source_repo is not None and source_repo.is_dir():
+        try:
+            source_head = readonly_git(source_repo, "rev-parse", "HEAD")
+        except sync.SyncError:
+            source_head = None
+        for label, oid in (("active", active_commit), ("source_head", source_head)):
+            if isinstance(oid, str) and sync.FULL_GIT_OID.fullmatch(oid):
+                proc = sync.run(
+                    ["git", "-c", "core.fsmonitor=false", "-C", str(source_repo), "show", f"{oid}:scripts/controller-consumer"],
+                    env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1"),
+                )
+                if proc.returncode == 0:
+                    digest_hex = hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest()
+                    if label == "active":
+                        active_expected_sha = digest_hex
+                    else:
+                        source_head_sha = digest_hex
+
+    targets: dict[str, dict[str, Any]] = {}
+    observed_shas: set[str] = set()
+    installed_count = 0
+    sample_source_text: str | None = None
+
+    for rel in WC_CONSUMER_TARGETS:
+        p = home_dir / rel
+        if not p.exists() and not p.is_symlink():
+            targets[rel] = {"present": False, "sha256": None, "ok": False}
+            continue
+        installed_count += 1
+        try:
+            lst = p.lstat()
+        except OSError as exc:
+            targets[rel] = {"present": True, "sha256": None, "ok": False, "error": str(exc)}
+            errors.append(f"WC consumer unreadable: {p}")
+            continue
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            targets[rel] = {"present": True, "sha256": None, "ok": False, "error": "symlink_or_nonregular"}
+            errors.append(f"WC consumer must be a regular non-symlink file: {p}")
+            continue
+        if lst.st_uid != os.getuid() or (lst.st_mode & 0o022) or not os.access(p, os.X_OK):
+            targets[rel] = {"present": True, "sha256": None, "ok": False, "error": "unsafe_owner_or_mode"}
+            errors.append(f"WC consumer permissions/owner invalid: {p}")
+            continue
+        raw = p.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        observed_shas.add(sha)
+        if sample_source_text is None:
+            sample_source_text = raw.decode("utf-8", errors="replace")
+        targets[rel] = {"present": True, "sha256": sha, "ok": True}
+
+    drift_kind = "not_installed"
+    if installed_count == 0:
+        return {
+            "status": "PASS",
+            "installed_count": 0,
+            "expected_count": len(WC_CONSUMER_TARGETS),
+            "drift_kind": drift_kind,
+            "installed_sha256": None,
+            "active_commit_sha256": active_expected_sha,
+            "source_head_sha256": source_head_sha,
+            "targets": targets,
+            "warnings": [],
+            "errors": [],
+        }
+
+    if installed_count < len(WC_CONSUMER_TARGETS):
+        missing = [rel for rel, info in targets.items() if not info["present"]]
+        errors.append(f"partial WC consumer install; missing {len(missing)} target(s): {', '.join(missing)}")
+
+    if len(observed_shas) > 1:
+        drift_kind = "split_consumers"
+        errors.append(f"WC consumer targets are split across {len(observed_shas)} distinct SHA-256 digests")
+    elif len(observed_shas) == 1:
+        only_sha = next(iter(observed_shas))
+        if active_expected_sha and only_sha == active_expected_sha:
+            drift_kind = "aligned_with_active_core"
+        elif source_head_sha and only_sha == source_head_sha and active_expected_sha and only_sha != active_expected_sha:
+            drift_kind = "core_consumer_commit_drift"
+            warnings.append(
+                f"WC core active_commit ({str(active_commit)[:8]}) expects consumer {active_expected_sha[:12]}, "
+                f"but installed consumers match source_head ({str(source_head)[:8]}) {only_sha[:12]}"
+            )
+        elif active_expected_sha or source_head_sha:
+            drift_kind = "unknown_consumer_drift"
+            errors.append(
+                f"installed WC consumer SHA {only_sha[:12]} matches neither active_commit nor source_head"
+            )
+        else:
+            drift_kind = "unverified_source"
+
+    # AST-verify CONTROLLER_REQUIREMENTS against active core capabilities (zero execution).
+    cap_versions = controller_result.get("_observed_capabilities") or controller_result.get("capability_versions")
+    parsed_reqs = _parse_consumer_requirements_ast(sample_source_text) if sample_source_text else None
+    if parsed_reqs and isinstance(cap_versions, dict):
+        for cap_name, req_ver in parsed_reqs.items():
+            cur_ver = cap_versions.get(cap_name)
+            if not isinstance(cur_ver, int) or cur_ver < req_ver:
+                errors.append(
+                    f"installed WC consumer requires capability {cap_name}>={req_ver}, "
+                    f"but active core reports {cur_ver!r}"
+                )
+
+    return {
+        "status": _section_status(errors, warnings),
+        "installed_count": installed_count,
+        "expected_count": len(WC_CONSUMER_TARGETS),
+        "drift_kind": drift_kind,
+        "installed_sha256": next(iter(observed_shas)) if len(observed_shas) == 1 else None,
+        "active_commit_sha256": active_expected_sha,
+        "source_head_sha256": source_head_sha,
+        "targets": targets,
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
+def client_runtime_and_coherence_state(
+    *,
+    home_dir: Path,
+    controller_consumers: dict[str, Any],
+    research_ws: dict[str, Any],
+    installed_at_version: str | None,
+) -> dict[str, Any]:
+    """Pure read-only inspection of client runtimes/hooks/launchers (ZERO claude/codex execution) & guard x delivery coherence."""
+    rt_errors: list[str] = []
+    rt_warnings: list[str] = []
+    coh_errors: list[str] = []
+    coh_warnings: list[str] = []
+
+    clients: dict[str, dict[str, Any]] = {}
+
+    # --- AGY (stat + hooks.json only; no volatile mtime in identity!) ---
+    agy_bin = home_dir / ".local" / "bin" / "agy"
+    agy_hooks = home_dir / ".gemini" / "config" / "hooks.json"
+    agy_info: dict[str, Any] = {"installed": agy_bin.exists() or agy_bin.is_symlink(), "hooks_present": False}
+    if agy_hooks.exists() or agy_hooks.is_symlink():
+        try:
+            hdata = json.loads(agy_hooks.read_text(encoding="utf-8"))
+            if isinstance(hdata, dict):
+                agy_info["hooks_present"] = True
+                agy_info["worktree_guard"] = "worktree-controller-guard" in hdata
+                agy_info["research_guard"] = "research-workspace-guard" in hdata
+                agy_info["session_context"] = "session-context-recovery" in hdata
+            else:
+                rt_errors.append(f"AGY hooks.json is not a JSON object: {agy_hooks}")
+        except (OSError, json.JSONDecodeError) as exc:
+            rt_errors.append(f"AGY hooks.json unreadable/corrupt: {exc}")
+    clients["agy"] = agy_info
+
+    # --- Claude Code (ZERO execution: read ~/.local/bin/claude realpath basename & settings.json) ---
+    claude_bin = home_dir / ".local" / "bin" / "claude"
+    claude_settings = home_dir / ".claude" / "settings.json"
+    claude_info: dict[str, Any] = {"installed": claude_bin.exists() or claude_bin.is_symlink(), "version": None}
+    if claude_info["installed"]:
+        try:
+            claude_info["version"] = claude_bin.resolve(strict=True).name
+        except OSError:
+            claude_info["version"] = None
+    if claude_settings.exists() or claude_settings.is_symlink():
+        try:
+            cdata = json.loads(claude_settings.read_text(encoding="utf-8"))
+            if isinstance(cdata, dict):
+                sb = cdata.get("sandbox") if isinstance(cdata.get("sandbox"), dict) else {}
+                sb_enabled = sb.get("enabled")
+                claude_info["sandbox_enabled"] = sb_enabled
+                perms = cdata.get("permissions") if isinstance(cdata.get("permissions"), dict) else {}
+                claude_info["default_mode"] = perms.get("defaultMode")
+                if sb_enabled is False and sb.get("filesystem"):
+                    rt_warnings.append("Claude sandbox.enabled=false while sandbox.filesystem rules are configured")
+            else:
+                rt_errors.append(f"Claude settings.json is not a JSON object: {claude_settings}")
+        except (OSError, json.JSONDecodeError) as exc:
+            rt_errors.append(f"Claude settings.json unreadable/corrupt: {exc}")
+    clients["claude"] = claude_info
+
+    # --- Codex CLI (ZERO execution: read package.json version & ~/.codex/{hooks.json,config.toml}) ---
+    codex_hooks = home_dir / ".codex" / "hooks.json"
+    codex_cfg = home_dir / ".codex" / "config.toml"
+    codex_info: dict[str, Any] = {"hooks_present": codex_hooks.exists(), "version": None}
+    if codex_hooks.exists():
+        codex_pkg = Path("/usr/local/lib/node_modules/@openai/codex/package.json")
+        if codex_pkg.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                codex_info["version"] = json.loads(codex_pkg.read_text(encoding="utf-8")).get("version")
+        if codex_cfg.is_file():
+            try:
+                toml_d = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+                hs = toml_d.get("hooks", {}).get("state", {}) if isinstance(toml_d.get("hooks"), dict) else {}
+                codex_info["trusted_hook_entries"] = len(hs) if isinstance(hs, dict) else 0
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                rt_errors.append(f"Codex config.toml unreadable/corrupt: {exc}")
+    clients["codex"] = codex_info
+
+    # --- Grok CLI (ZERO execution: read ~/.grok/version.json & hooks) ---
+    grok_ver = home_dir / ".grok" / "version.json"
+    grok_hook = home_dir / ".grok" / "hooks" / "worktree-controller.json"
+    grok_info: dict[str, Any] = {"installed": grok_ver.is_file() or grok_hook.is_file(), "version": None}
+    if grok_ver.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            grok_info["version"] = json.loads(grok_ver.read_text(encoding="utf-8")).get("version")
+    if grok_hook.is_file():
+        try:
+            gdata = json.loads(grok_hook.read_text(encoding="utf-8"))
+            if isinstance(gdata, dict):
+                hooks_map = gdata.get("hooks") if isinstance(gdata.get("hooks"), dict) else gdata
+                has_stop = "Stop" in hooks_map
+                grok_info["has_stop_hook"] = has_stop
+                if not has_stop:
+                    rt_warnings.append("Grok worktree-controller hook lacks Stop lifecycle hook")
+        except (OSError, json.JSONDecodeError) as exc:
+            rt_errors.append(f"Grok hook unreadable/corrupt: {exc}")
+    clients["grok"] = grok_info
+
+    # --- Launchers & qp-scope ---
+    launchers: dict[str, Any] = {}
+    agy_wt = home_dir / "bin" / "agy-worktree"
+    if agy_wt.exists() or agy_wt.is_symlink():
+        try:
+            wt_text = agy_wt.read_text(encoding="utf-8", errors="replace")
+            has_host_check = "writer-session" in wt_text and "host-check" in wt_text
+            launchers["agy-worktree"] = {
+                "present": True,
+                "sha256": hashlib.sha256(wt_text.encode("utf-8")).hexdigest()[:16],
+                "sandbox_host_check_guard": has_host_check,
+            }
+            if not has_host_check:
+                rt_warnings.append("agy-worktree lacks writer-session host-check sandbox guard (impacts Nexus coordination)")
+        except OSError as exc:
+            rt_errors.append(f"agy-worktree unreadable: {exc}")
+    qp_scope_bin = home_dir / "bin" / "qp-scope"
+    qp_bindings = home_dir / ".local" / "share" / "qp-user-scope" / "bindings.json"
+    if qp_scope_bin.exists():
+        scoped_mode = qp_bindings.is_file() and not qp_bindings.is_symlink()
+        launchers["qp-scope"] = {
+            "present": True,
+            "binding_mode": "scoped" if scoped_mode else "legacy_global",
+        }
+        if not scoped_mode:
+            rt_warnings.append("qp-scope lacks bindings.json (risk of indiscriminate Stage 1 ETF injection)")
+
+    # --- Guard x Delivery x Grant x Policy Coherence (pure read-only) ---
+    ro_clis_toml = home_dir / ".config" / "worktree-controller" / "canonical-readonly-clis.toml"
+    ro_clis_info: dict[str, Any] = {"present": ro_clis_toml.exists() or ro_clis_toml.is_symlink(), "valid": None}
+    if ro_clis_info["present"]:
+        try:
+            rst = ro_clis_toml.lstat()
+            if stat.S_ISLNK(rst.st_mode) or not stat.S_ISREG(rst.st_mode) or rst.st_uid != os.getuid() or (rst.st_mode & 0o022):
+                ro_clis_info["valid"] = False
+                coh_errors.append(f"canonical-readonly-clis.toml unsafe permissions/owner: {ro_clis_toml}")
+            else:
+                rdata = tomllib.loads(ro_clis_toml.read_text(encoding="utf-8"))
+                ro_clis_info["valid"] = isinstance(rdata, dict) and rdata.get("schema_version") == 1
+                if not ro_clis_info["valid"]:
+                    coh_errors.append(f"canonical-readonly-clis.toml invalid schema_version: {ro_clis_toml}")
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            ro_clis_info["valid"] = False
+            coh_errors.append(f"canonical-readonly-clis.toml parse error: {exc}")
+
+    # Inspect Drive grants & Research policies read-only.
+    grants_dir = home_dir / ".local" / "state" / "agent-toolchain" / "governance" / "v1" / "grants"
+    grants_by_id: dict[str, dict[str, Any]] = {}
+    canonical_grants: list[str] = []
+    if grants_dir.is_dir() and not grants_dir.is_symlink():
+        for gf in sorted(grants_dir.glob("*.json")):
+            try:
+                grec = json.loads(gf.read_text(encoding="utf-8"))
+                if isinstance(grec, dict) and isinstance(grec.get("grant_id"), str):
+                    grants_by_id[grec["grant_id"]] = grec
+                    gbody = grec.get("grant") or {}
+                    if grec.get("status") == "ACTIVE" and "canonical-readonly" in (gbody.get("allowed_modes") or []):
+                        canonical_grants.append(grec["grant_id"])
+            except (OSError, json.JSONDecodeError):
+                coh_errors.append(f"corrupt drive-grant/v1 JSON: {gf.name}")
+
+    policies_dir = home_dir / ".local" / "state" / "agent-toolchain" / "research-jobs" / "v1" / "policies"
+    legacy_unlinked_policies: list[str] = []
+    dangling_policy_grants: list[str] = []
+    if policies_dir.is_dir() and not policies_dir.is_symlink():
+        for pf in sorted(policies_dir.glob("*.json")):
+            try:
+                prec = json.loads(pf.read_text(encoding="utf-8"))
+                if not isinstance(prec, dict) or prec.get("status") != "ACTIVE":
+                    continue
+                pid = str(prec.get("policy_id") or pf.stem)
+                dpg = prec.get("drive_parent_grant")
+                if isinstance(dpg, dict):
+                    gid = dpg.get("drive_grant_id")
+                    if not gid:
+                        legacy_unlinked_policies.append(pid)
+                        coh_warnings.append(
+                            f"legacy_embedded_grant: ACTIVE research-policy/v1 {pid!r} has drive_grant_id=null"
+                        )
+                    else:
+                        grec = grants_by_id.get(str(gid))
+                        if grec is None or grec.get("status") != "ACTIVE":
+                            dangling_policy_grants.append(f"{pid}->{gid}")
+                            coh_errors.append(
+                                f"ACTIVE research-policy/v1 {pid!r} references missing or non-ACTIVE drive-grant/v1 {gid!r}"
+                            )
+                allowed_cls = prec.get("allowed_clients") or []
+                if "agy" in allowed_cls and research_ws.get("agy_hook", {}).get("registered") is False:
+                    coh_errors.append(f"ACTIVE policy {pid!r} allows 'agy' but AGY research-workspace-guard hook is not registered")
+            except (OSError, json.JSONDecodeError):
+                coh_errors.append(f"corrupt research-policy/v1 JSON: {pf.name}")
+
+    # Cross-check installed WC consumer hook delivery reachability & refusal guidance (AST/text read-only).
+    consumer_admits_deliver_request = False
+    refusal_guidance_issues: list[str] = []
+    agy_wc_hook = home_dir / "bin" / "agy-worktree-hook"
+    if agy_wc_hook.is_file() and not agy_wc_hook.is_symlink():
+        try:
+            hook_src = agy_wc_hook.read_text(encoding="utf-8", errors="replace")
+            consumer_admits_deliver_request = (
+                "is_safe_agent_session_call" in hook_src and '"request"' in hook_src
+            )
+            if "research-workspace deliver" in hook_src and "is_safe_research_deliver" not in hook_src:
+                refusal_guidance_issues.append("consumer hook mentions unreachable `research-workspace deliver`")
+                coh_errors.append("refusal_guidance_unreachable: WC consumer mentions blocked `research-workspace deliver`")
+            if canonical_grants and not consumer_admits_deliver_request:
+                coh_warnings.append(
+                    "canonical_delivery_policy_only: ACTIVE canonical-readonly drive grants exist "
+                    f"({', '.join(canonical_grants)}) but installed WC consumer hook does not admit `agent-session deliver request`"
+                )
+        except OSError as exc:
+            coh_errors.append(f"failed reading installed WC consumer hook: {exc}")
+
+    return {
+        "client_runtime": {
+            "status": _section_status(rt_errors, rt_warnings),
+            "installed_at_version": installed_at_version,
+            "clients": clients,
+            "launchers": launchers,
+            "warnings": rt_warnings,
+            "errors": rt_errors,
+        },
+        "guard_delivery_coherence": {
+            "status": _section_status(coh_errors, coh_warnings),
+            "canonical_readonly_clis": ro_clis_info,
+            "active_canonical_grants": canonical_grants,
+            "legacy_unlinked_policies": legacy_unlinked_policies,
+            "dangling_policy_grants": dangling_policy_grants,
+            "consumer_admits_deliver_request": consumer_admits_deliver_request,
+            "consumer_drift_kind": controller_consumers.get("drift_kind"),
+            "refusal_guidance_issues": refusal_guidance_issues,
+            "warnings": coh_warnings,
+            "errors": coh_errors,
+        },
+    }
+
+
 def doctor(
     sources: sync.Sources,
     *,
@@ -778,25 +1340,76 @@ def doctor(
             results.append({"tool": name, "status": "FAIL", "errors": [str(exc)]})
     runtime_requirements = sources.compatibility.get("runtime_requirements", {})
     requirements = runtime_requirements.get("worktree-controller") if isinstance(runtime_requirements, dict) else None
-    results.append(controller_state(requirements, controller, controller_runtime_root, controller_source, agents_root))
+    ctrl_res = controller_state(requirements, controller, controller_runtime_root, controller_source, agents_root)
+    results.append(ctrl_res)
     instructions = instruction_state(repo, agents_root, codex_home, claude_home)
-    research_ws = research_workspace_state(home_dir=codex_home.parent)
+    home_dir = codex_home.parent
+    research_ws = research_workspace_state(home_dir=home_dir)
+
+    catalog_repo: Path | None = None
+    src_root = getattr(sources, "source_root", None)
+    if isinstance(src_root, Path):
+        cand_at = src_root / "agent-toolchain"
+        if cand_at.is_dir():
+            catalog_repo = cand_at
+    tc_self = toolchain_self_state(catalog_repo, home_dir=home_dir, bin_dir=bin_dir)
+    wc_consumers = controller_consumer_state(ctrl_res, home_dir=home_dir)
+    rt_and_coh = client_runtime_and_coherence_state(
+        home_dir=home_dir,
+        controller_consumers=wc_consumers,
+        research_ws=research_ws,
+        installed_at_version=tc_self.get("installed_version"),
+    )
+    client_rt = rt_and_coh["client_runtime"]
+    guard_coh = rt_and_coh["guard_delivery_coherence"]
+
+    all_sections = [*results, instructions, research_ws, tc_self, wc_consumers, client_rt, guard_coh]
+    has_fail = any(item["status"] == "FAIL" for item in all_sections)
+    all_warnings = [w for item in all_sections for w in (item.get("warnings") or [])]
+    has_warn = any(item["status"] == "WARN" for item in all_sections) or bool(all_warnings)
+    health_grade = "FAIL" if has_fail else ("WARN" if has_warn else "PASS")
+
     compatibility_sha = fingerprint(sources.compatibility)
     identity = {
         "compatibility_sha256": compatibility_sha,
-        "tools": [{k: v for k, v in item.items() if k not in {"artifact_verification"}} for item in results],
+        "tools": [
+            {k: v for k, v in item.items() if k not in {"artifact_verification", "_observed_capabilities"}}
+            for item in results
+        ],
         "instructions": instructions,
         "research_workspace": research_ws,
+        "toolchain_self": {
+            "status": tc_self["status"],
+            "installed_version": tc_self["installed_version"],
+            "guard_protocol": tc_self["guard_protocol"],
+        },
+        "controller_consumers": {
+            "status": wc_consumers["status"],
+            "drift_kind": wc_consumers["drift_kind"],
+            "installed_sha256": wc_consumers["installed_sha256"],
+        },
+        "client_runtime": {
+            "status": client_rt["status"],
+            "clients": client_rt["clients"],
+            "launchers": client_rt["launchers"],
+        },
+        "guard_delivery_coherence": guard_coh,
     }
     digest = fingerprint(identity)
+    baseline_provided = previous_fingerprint is not None
+    fp_status = (
+        "no_baseline"
+        if not baseline_provided
+        else ("unchanged" if previous_fingerprint == digest else "changed")
+    )
     return {
         "schema_version": 1,
         "operation": "doctor",
-        "status": (
-            "PASS"
-            if all(item["status"] == "PASS" for item in [*results, instructions, research_ws])
-            else "FAIL"
-        ),
+        "status": "FAIL" if has_fail else "PASS",
+        "health_grade": health_grade,
+        "warnings_count": len(all_warnings),
+        "baseline_fingerprint_provided": baseline_provided,
+        "fingerprint_status": fp_status,
         "fingerprint": digest,
         "compatibility_sha256": compatibility_sha,
         "toolchain_contract_version": sources.compatibility.get("toolchain_contract_version"),
@@ -804,6 +1417,10 @@ def doctor(
         "tools": results,
         "instructions": instructions,
         "research_workspace": research_ws,
+        "toolchain_self": tc_self,
+        "controller_consumers": wc_consumers,
+        "client_runtime": client_rt,
+        "guard_delivery_coherence": guard_coh,
         "mutation_performed": False,
     }
 
@@ -816,12 +1433,17 @@ def summary(result: dict[str, Any]) -> dict[str, Any]:
                 "schema_version",
                 "operation",
                 "status",
+                "health_grade",
+                "warnings_count",
+                "baseline_fingerprint_provided",
+                "fingerprint_status",
                 "fingerprint",
                 "toolchain_contract_version",
                 "compatibility_sha256",
                 "refresh_required",
                 "mutation_performed",
             )
+            if k in result
         },
         "tools": [
             {
@@ -869,4 +1491,10 @@ def summary(result: dict[str, Any]) -> dict[str, Any]:
                 "errors",
             )
         }
+    for extra_key in ("toolchain_self", "controller_consumers", "client_runtime", "guard_delivery_coherence"):
+        if extra_key in result:
+            sec = result[extra_key]
+            out[extra_key] = {
+                k: v for k, v in sec.items() if k != "targets"
+            }
     return out

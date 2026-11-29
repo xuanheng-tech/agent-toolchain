@@ -169,6 +169,10 @@ def _default_wc_bin() -> Path:
     return Path.home() / ".local" / "bin" / "worktree-controller"
 
 
+def _default_qp_nexus_bin() -> Path:
+    return Path.home() / ".local" / "bin" / "qp-nexus"
+
+
 @dataclass(frozen=True)
 class SessionLaunchConfig:
     """Internal launcher configuration (isolated tests may inject binaries/hooks/runners)."""
@@ -180,6 +184,7 @@ class SessionLaunchConfig:
     agy_worktree_bin: Path = field(default_factory=_default_agy_worktree_bin)
     worktree_session_bin: Path = field(default_factory=_default_worktree_session_bin)
     wc_bin: Path = field(default_factory=_default_wc_bin)
+    qp_nexus_bin: Path = field(default_factory=_default_qp_nexus_bin)
     upstream_model_proxy: tuple[str, int] = DEFAULT_UPSTREAM_MODEL_PROXY
     start_pid: int | None = None
     expected_exe_realpath: str | None = None
@@ -314,6 +319,7 @@ def _launch_managed_worktree(
     run_id: str | None,
     client_args: list[str],
     config: SessionLaunchConfig,
+    continuation_brief_path: Path | None = None,
 ) -> int:
     resolved = target_path.expanduser().resolve(strict=True)
     if not resolved.is_dir():
@@ -354,6 +360,9 @@ def _launch_managed_worktree(
         ws_bin = Path(found_ws)
 
     sid = session_id or f"agtsess-{secrets.token_hex(6)}"
+    # Always pass an explicit non-empty run_id so Controller writer leases satisfy
+    # Nexus coordination `authenticate()` (`holder.run_id` required).
+    rid = run_id or f"agtrun-{secrets.token_hex(6)}"
     if client == "agy":
         if not config.agy_worktree_bin.is_file():
             raise SessionError("LAUNCHER_UNAVAILABLE", f"agy-worktree not found: {config.agy_worktree_bin}")
@@ -369,18 +378,105 @@ def _launch_managed_worktree(
         client,
         "--session-id",
         sid,
+        "--run-id",
+        rid,
+        "--",
+        *client_cmd,
     ]
-    if run_id:
-        argv.extend(["--run-id", run_id])
-    argv.extend(["--", *client_cmd])
 
     env = dict(os.environ)
     env.pop("AGENT_SESSION_MODE", None)
     env.pop("RESEARCH_WORKSPACE_ID", None)
+    if continuation_brief_path is not None:
+        env["AGENT_SESSION_CONTINUATION_BRIEF"] = str(continuation_brief_path)
+    else:
+        env.pop("AGENT_SESSION_CONTINUATION_BRIEF", None)
     if config.delegated_runner is not None:
         return config.delegated_runner(argv, resolved, env)
     proc = subprocess.run(argv, cwd=str(resolved), env=env, check=False)
     return proc.returncode
+
+
+def probe_coordination_live(
+    *,
+    path: Path | None = None,
+    state_dir: Path | None = None,
+    vault_dir: Path | None = None,
+    catalog_ref: str | None = None,
+    config: SessionLaunchConfig | None = None,
+) -> dict[str, Any]:
+    """Run live Nexus `provider-probe` inside the current process tree without forging identity."""
+    scfg = config if config is not None else SessionLaunchConfig()
+    target = (path or Path.cwd()).expanduser().resolve(strict=True)
+    if not target.is_dir():
+        raise SessionError("INVALID_PATH", f"coordination probe target must be a directory: {target}")
+
+    nexus_bin = scfg.qp_nexus_bin
+    if not nexus_bin.is_file() or not os.access(nexus_bin, os.X_OK):
+        found = shutil.which("qp-nexus")
+        if not found:
+            raise SessionError("QP_NEXUS_UNAVAILABLE", "qp-nexus executable not found")
+        nexus_bin = Path(found)
+
+    argv = [str(nexus_bin), "coordination", "--repo", str(target)]
+    if state_dir is not None:
+        argv.extend(["--state", str(state_dir.expanduser().resolve(strict=False))])
+    if vault_dir is not None:
+        argv.extend(["--vault", str(vault_dir.expanduser().resolve(strict=False))])
+    if catalog_ref:
+        argv.extend(["--catalog-ref", catalog_ref])
+    argv.append("provider-probe")
+
+    proc = subprocess.run(argv, cwd=str(target), capture_output=True, text=True, check=False)
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    try:
+        parsed = json.loads(raw_out) if raw_out else {}
+    except json.JSONDecodeError:
+        parsed = {"raw_stdout": raw_out[:400]}
+
+    hosted_env_present = bool(
+        os.environ.get("CONTROLLER_WRITER_MODE") or os.environ.get("CONTROLLER_WRITER_CONTEXT")
+    )
+    if proc.returncode == 0 and isinstance(parsed, dict) and isinstance(parsed.get("author"), dict):
+        author = parsed["author"]
+        return {
+            "ok": True,
+            "command": "coordination.probe",
+            "live_probe_executed": True,
+            "authenticated": True,
+            "write_enabled": bool(parsed.get("write_enabled")),
+            "hosted_env_present": hosted_env_present,
+            "provider": author.get("provider"),
+            "authentication": author.get("authentication"),
+            "owner": author.get("owner"),
+            "authority_key": author.get("authority_key"),
+            "task_key": author.get("task_key"),
+            "allocation_id": author.get("allocation_id"),
+            "lease_id": author.get("lease_id"),
+            "holder": author.get("holder"),
+            "agent_process": author.get("agent_process"),
+            "addresses": author.get("addresses"),
+            "raw_probe": parsed,
+        }
+
+    err_code = str(parsed.get("error") or "") if isinstance(parsed, dict) else ""
+    remediation = (
+        f"Launch the entire client session inside the verified managed topology: "
+        f"agent-session --mode managed-worktree --path {target} --client agy -- <client-args>"
+    )
+    return {
+        "ok": False,
+        "command": "coordination.probe",
+        "live_probe_executed": True,
+        "authenticated": False,
+        "write_enabled": False,
+        "hosted_env_present": hosted_env_present,
+        "exit_code": proc.returncode,
+        "error": err_code or raw_err[:240] or "provider_probe_failed",
+        "raw_probe": parsed,
+        "remediation": remediation,
+    }
 
 
 def _validate_research_agy_args(client_args: list[str]) -> None:
@@ -1293,13 +1389,17 @@ def launch_admitted_task(
         wt_raw = (task.get("repository_scope") or {}).get("worktree_path")
         if not isinstance(wt_raw, str) or not wt_raw:
             raise SessionError("TASK_AUTH_INVALID", f"task {task_id!r} missing repository_scope.worktree_path")
+        cont_ctx = (task.get("recovery") or {}).get("continuation_context")
+        brief_raw = cont_ctx.get("brief_path") if isinstance(cont_ctx, dict) else None
+        brief_path = Path(brief_raw) if isinstance(brief_raw, str) and brief_raw else None
         rc = _launch_managed_worktree(
             client=client,
             target_path=Path(wt_raw),
             session_id=sid,
-            run_id=None,
+            run_id=f"agtrun-{secrets.token_hex(6)}",
             client_args=extra_args,
             config=scfg,
+            continuation_brief_path=brief_path,
         )
     else:
         raise SessionError("INVALID_MODE", f"unsupported admitted task mode: {mode!r}")
@@ -1377,7 +1477,9 @@ def run_session(
     raise SessionError("INVALID_MODE", f"unsupported mode: {mode!r}")
 
 
-_SUBCOMMAND_VERBS = frozenset({"readiness", "admit", "launch", "task", "grant", "deliver", "clients"})
+_SUBCOMMAND_VERBS = frozenset(
+    {"readiness", "admit", "launch", "task", "grant", "deliver", "clients", "coordination"}
+)
 
 
 def _add_admission_flags(p: argparse.ArgumentParser) -> None:
@@ -1411,6 +1513,8 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_ready = sub.add_parser("readiness", help="read-only end-to-end admission & delivery readiness check")
     _add_admission_flags(p_ready)
     p_ready.add_argument("--skip-live-drive", action="store_true", default=False)
+    p_ready.add_argument("--require-coordination-ready", action="store_true", default=False)
+    p_ready.add_argument("--json", action="store_true", default=False)
 
     p_admit = sub.add_parser("admit", help="unified task admission, workspace/outbox setup, and signed task envelope")
     p_admit.add_argument("--task-id", default=None)
@@ -1419,6 +1523,7 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_admit.add_argument("--readonly-file", action="append", default=[])
     p_admit.add_argument("--readonly-dir", action="append", default=[])
     p_admit.add_argument("--require-delivery-ready", action="store_true", default=False)
+    p_admit.add_argument("--require-coordination-ready", action="store_true", default=False)
     p_admit.add_argument("--note", default="")
     _add_admission_flags(p_admit)
 
@@ -1429,7 +1534,7 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--dry-run-delivery", action="store_true", default=False)
     p_launch.add_argument("client_args", nargs=argparse.REMAINDER)
 
-    p_task = sub.add_parser("task", help="inspect, list, or formally hand off admitted tasks")
+    p_task = sub.add_parser("task", help="inspect, list, continue, or formally hand off admitted tasks")
     task_sub = p_task.add_subparsers(dest="task_action", required=True)
     p_ti = task_sub.add_parser("inspect")
     p_ti.add_argument("--task-id", required=True)
@@ -1437,6 +1542,7 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_th = task_sub.add_parser("handoff")
     p_th.add_argument("--from-task-id", default=None)
     p_th.add_argument("--from-session-id", default=None)
+    p_th.add_argument("--from-conversation-id", default=None)
     p_th.add_argument("--new-task-id", default=None)
     p_th.add_argument("--to-mode", required=True, choices=SESSION_MODES)
     p_th.add_argument("--client", default="agy")
@@ -1454,7 +1560,45 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_th.add_argument("--drive-grant-prefix", default=None)
     p_th.add_argument("--drive-folder-id", default=None)
     p_th.add_argument("--destination", default=None)
+    p_th.add_argument("--checkpoint", action="append", default=[])
+    p_th.add_argument("--governance-matter-id", default=None)
+    p_th.add_argument("--summary", default="")
+    p_th.add_argument("--require-coordination-ready", action="store_true", default=False)
     p_th.add_argument("--note", default="")
+
+    p_tc = task_sub.add_parser(
+        "continue",
+        help="controlled legacy/old-session continuation reusing Controller lifecycle & preserved checkpoints",
+    )
+    p_tc.add_argument("--from-task-id", default=None)
+    p_tc.add_argument("--from-session-id", default=None)
+    p_tc.add_argument("--from-conversation-id", default=None)
+    p_tc.add_argument("--new-task-id", default=None)
+    p_tc.add_argument("--to-mode", default="managed-worktree", choices=SESSION_MODES)
+    p_tc.add_argument("--client", default="agy")
+    p_tc.add_argument("--repo", type=Path, default=None)
+    p_tc.add_argument("--repo-ref", default="HEAD")
+    p_tc.add_argument("--repo-subpath", default="")
+    p_tc.add_argument("--path", type=Path, default=None)
+    p_tc.add_argument("--workspace-id", default=None)
+    p_tc.add_argument("--checkpoint", action="append", default=[])
+    p_tc.add_argument("--governance-matter-id", default=None)
+    p_tc.add_argument("--summary", default="")
+    p_tc.add_argument("--resume-retained", action="store_true", default=False)
+    p_tc.add_argument("--owner", default=None)
+    p_tc.add_argument("--require-coordination-ready", action="store_true", default=False)
+    p_tc.add_argument("--note", default="")
+    p_tc.add_argument("--launch", action="store_true", default=False)
+    p_tc.add_argument("client_args", nargs=argparse.REMAINDER)
+
+    p_coord = sub.add_parser("coordination", help="live Nexus coordination identity & readiness probes")
+    coord_sub = p_coord.add_subparsers(dest="coord_action", required=True)
+    p_cp = coord_sub.add_parser("probe", help="run real qp-nexus provider-probe in the current process tree")
+    p_cp.add_argument("--path", type=Path, default=None)
+    p_cp.add_argument("--state", type=Path, default=None)
+    p_cp.add_argument("--vault", type=Path, default=None)
+    p_cp.add_argument("--catalog-ref", default=None)
+    p_cp.add_argument("--json", action="store_true", default=False)
 
     p_grant = sub.add_parser("grant", help="manage reusable scoped Google Drive target grants")
     grant_sub = p_grant.add_subparsers(dest="grant_action", required=True)
@@ -1466,15 +1610,59 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_gr.add_argument("--max-file-bytes", type=int, default=50 * 1024 * 1024)
     p_gr.add_argument("--max-total-bytes", type=int, default=200 * 1024 * 1024)
     p_gr.add_argument("--note", default="")
-    grant_sub.add_parser("list")
+    p_gl = grant_sub.add_parser("list")
+    p_gl.add_argument("--json", action="store_true", default=False)
     p_gi = grant_sub.add_parser("inspect")
     p_gi.add_argument("--grant-id", required=True)
     p_gv = grant_sub.add_parser("revoke")
     p_gv.add_argument("--grant-id", required=True)
     p_gv.add_argument("--reason", default="")
 
-    p_dlv = sub.add_parser("deliver", help="host-trusted unified artifact delivery & legacy recovery")
+    p_dlv = sub.add_parser("deliver", help="unified controlled artifact delivery, status, recovery, and reconciliation")
     dlv_sub = p_dlv.add_subparsers(dest="deliver_action", required=True)
+
+    p_dreq = dlv_sub.add_parser(
+        "request",
+        help="submit (and optionally execute on-demand) a controlled Drive delivery using a registered drive-grant/v1",
+    )
+    p_dreq.add_argument("--source", "--source-file", dest="source", default=None)
+    p_dreq.add_argument("--request-file", type=Path, default=None)
+    p_dreq.add_argument("--drive-grant-id", default=None)
+    p_dreq.add_argument("--subpath", default="")
+    p_dreq.add_argument("--target-name", default=None)
+    p_dreq.add_argument("--task-id", default=None)
+    p_dreq.add_argument("--idempotency-key", default=None)
+    p_dreq.add_argument("--delivery-id", default=None)
+    p_dreq.add_argument("--dry-run", action="store_true", default=False)
+    p_dreq.add_argument("--execute", action="store_true", default=False)
+    p_dreq.add_argument("--wait", action="store_true", default=False)
+    p_dreq.add_argument("--note", default="")
+    p_dreq.add_argument("--json", action="store_true", default=False)
+
+    p_dst = dlv_sub.add_parser("status", help="read-only status and integrity verification for a delivery")
+    p_dst.add_argument("--delivery-id", required=True)
+    p_dst.add_argument("--verbose", action="store_true", default=False)
+    p_dst.add_argument("--json", action="store_true", default=False)
+
+    p_drec = dlv_sub.add_parser(
+        "reconcile-remote",
+        help="host-admin read-only reconciliation for externally uploaded Drive objects (zero re-upload)",
+    )
+    p_drec.add_argument("--drive-grant-id", required=True)
+    p_drec.add_argument("--remote-path", required=True)
+    p_drec.add_argument("--remote-file-id", required=True)
+    p_drec.add_argument("--delivery-channel", required=True, choices=delivery.EXTERNAL_RECONCILE_CHANNELS)
+    p_drec.add_argument("--origin-client-id", required=True)
+    p_drec.add_argument("--origin-session-id", required=True)
+    p_drec.add_argument("--origin-task-id", required=True)
+    p_drec.add_argument("--expected-bytes", type=int, default=None)
+    p_drec.add_argument("--expected-md5", default=None)
+    p_drec.add_argument("--expected-sha256", default=None)
+    p_drec.add_argument("--post-hoc-remote-scan", action=argparse.BooleanOptionalAction, default=True)
+    p_drec.add_argument("--delivery-id", default=None)
+    p_drec.add_argument("--note", default="")
+    p_drec.add_argument("--json", action="store_true", default=False)
+
     p_ds = dlv_sub.add_parser("submit")
     p_ds.add_argument("--task-id", required=True)
     p_ds.add_argument("--source", required=True)
@@ -1510,11 +1698,19 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
 
     p_dr = dlv_sub.add_parser("recover")
     p_dr.add_argument("--delivery-id", required=True)
+    p_dr.add_argument("--execute", action="store_true", default=False)
+    p_dr.add_argument("--json", action="store_true", default=False)
 
     p_di = dlv_sub.add_parser("inspect")
     p_di.add_argument("--delivery-id", required=True)
+    p_di.add_argument("--json", action="store_true", default=False)
 
-    dlv_sub.add_parser("list")
+    p_dl = dlv_sub.add_parser("list")
+    p_dl.add_argument("--task-id", default=None)
+    p_dl.add_argument("--drive-grant-id", default=None)
+    p_dl.add_argument("--state", default=None)
+    p_dl.add_argument("--limit", type=int, default=None)
+    p_dl.add_argument("--json", action="store_true", default=False)
 
     sub.add_parser("clients", help="print authoritative cross-client compatibility matrix")
     return parser
@@ -1556,6 +1752,19 @@ def _dispatch_subcommand(
             )
             return 0
 
+        if args.verb == "coordination":
+            if args.coord_action == "probe":
+                res = probe_coordination_live(
+                    path=args.path,
+                    state_dir=args.state,
+                    vault_dir=args.vault,
+                    catalog_ref=args.catalog_ref,
+                    config=scfg,
+                )
+                print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+                return 0 if res["ok"] else 2
+            raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown coordination action: {args.coord_action!r}")
+
         if args.verb == "readiness":
             res = delivery.evaluate_readiness(
                 gcfg,
@@ -1580,6 +1789,7 @@ def _dispatch_subcommand(
                 destination=args.destination,
                 memory_bytes=args.memory_bytes,
                 check_live_drive=not args.skip_live_drive,
+                require_coordination_ready=args.require_coordination_ready,
             )
             print(json.dumps(res, ensure_ascii=False, sort_keys=True))
             return 0 if res["ok"] else 2
@@ -1612,6 +1822,7 @@ def _dispatch_subcommand(
                 drive_folder_id=args.drive_folder_id,
                 destination=args.destination,
                 require_delivery_ready=args.require_delivery_ready,
+                require_coordination_ready=args.require_coordination_ready,
                 memory_bytes=args.memory_bytes,
                 note=args.note,
             )
@@ -1659,8 +1870,44 @@ def _dispatch_subcommand(
                     drive_grant_prefix=args.drive_grant_prefix,
                     drive_folder_id=args.drive_folder_id,
                     destination=args.destination,
+                    origin_conversation_id=args.from_conversation_id,
+                    checkpoint_paths=args.checkpoint,
+                    governance_matter_id=args.governance_matter_id,
+                    summary=args.summary,
+                    require_coordination_ready=args.require_coordination_ready,
                     note=args.note,
                 )
+            elif args.task_action == "continue":
+                res = delivery.continue_task(
+                    gcfg,
+                    from_task_id=args.from_task_id,
+                    from_session_id=args.from_session_id,
+                    from_conversation_id=args.from_conversation_id,
+                    new_task_id=args.new_task_id,
+                    to_mode=args.to_mode,
+                    client_id=args.client,
+                    repo_path=args.repo,
+                    repo_ref=args.repo_ref,
+                    repo_subpath=args.repo_subpath,
+                    worktree_path=args.path,
+                    workspace_id=args.workspace_id,
+                    checkpoint_paths=args.checkpoint,
+                    governance_matter_id=args.governance_matter_id,
+                    summary=args.summary,
+                    resume_retained=args.resume_retained,
+                    resume_owner=args.owner,
+                    require_coordination_ready=args.require_coordination_ready,
+                    note=args.note,
+                )
+                if args.launch:
+                    new_tid = str(res["task"]["task_id"])
+                    rc, _dlv = launch_admitted_task(
+                        task_id=new_tid,
+                        client_args=list(args.client_args),
+                        session_config=scfg,
+                        gov_config=gcfg,
+                    )
+                    return rc
             else:
                 raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown task action: {args.task_action!r}")
             print(json.dumps(res, ensure_ascii=False, sort_keys=True))
@@ -1696,7 +1943,46 @@ def _dispatch_subcommand(
             return 0
 
         if args.verb == "deliver":
-            if args.deliver_action == "submit":
+            if args.deliver_action == "request":
+                res = delivery.request_controlled_delivery(
+                    gcfg,
+                    source=args.source,
+                    request_file=args.request_file,
+                    drive_grant_id=args.drive_grant_id,
+                    subpath=args.subpath,
+                    target_name=args.target_name,
+                    task_id=args.task_id,
+                    idempotency_key=args.idempotency_key,
+                    dry_run=args.dry_run,
+                    execute=args.execute,
+                    wait=args.wait,
+                    note=args.note,
+                    delivery_id=args.delivery_id,
+                )
+            elif args.deliver_action == "status":
+                res = delivery.status_delivery(
+                    gcfg,
+                    args.delivery_id,
+                    verbose=args.verbose,
+                )
+            elif args.deliver_action == "reconcile-remote":
+                res = delivery.reconcile_remote_delivery(
+                    gcfg,
+                    drive_grant_id=args.drive_grant_id,
+                    remote_path=args.remote_path,
+                    remote_file_id=args.remote_file_id,
+                    delivery_channel=args.delivery_channel,
+                    origin_client_id=args.origin_client_id,
+                    origin_session_id=args.origin_session_id,
+                    origin_task_id=args.origin_task_id,
+                    expected_bytes=args.expected_bytes,
+                    expected_md5=args.expected_md5,
+                    expected_sha256=args.expected_sha256,
+                    post_hoc_remote_scan=args.post_hoc_remote_scan,
+                    delivery_id=args.delivery_id,
+                    note=args.note,
+                )
+            elif args.deliver_action == "submit":
                 res = delivery.submit_task_artifact(
                     gcfg,
                     task_id=args.task_id,
@@ -1736,11 +2022,17 @@ def _dispatch_subcommand(
                     allow_missing_source=args.allow_deleted_source,
                 )
             elif args.deliver_action == "recover":
-                res = delivery.recover_delivery(gcfg, args.delivery_id)
+                res = delivery.recover_delivery(gcfg, args.delivery_id, execute=args.execute)
             elif args.deliver_action == "inspect":
                 res = delivery.inspect_delivery(gcfg, args.delivery_id)
             elif args.deliver_action == "list":
-                res = delivery.list_deliveries(gcfg)
+                res = delivery.list_deliveries(
+                    gcfg,
+                    task_id=args.task_id,
+                    drive_grant_id=args.drive_grant_id,
+                    status=args.state,
+                    limit=args.limit,
+                )
             else:
                 raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown deliver action: {args.deliver_action!r}")
             print(json.dumps(res, ensure_ascii=False, sort_keys=True))
@@ -1804,6 +2096,7 @@ __all__ = [
     "build_subcommand_parser",
     "launch_admitted_task",
     "main",
+    "probe_coordination_live",
     "run_session",
     "verify_agy_research_preflight",
 ]

@@ -1643,6 +1643,276 @@ class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):
                 idx = argv.index(flag)
                 self.assertEqual(argv[idx + 1], val, f"unexpected {flag} value in {argv}")
 
+    def test_coordination_readiness_separates_dev_admission_topology_and_live_probe(self) -> None:
+        linked_wt = self.root / "linked-wt-coord"
+        linked_wt.mkdir()
+        fake_ws = self.root / "fake-ws"
+        fake_ws.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_ws, 0o755)
+        fake_nexus = self.root / "fake-qp-nexus"
+        fake_nexus.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_nexus, 0o755)
+        safe_agy_wt = self.root / "safe-agy-worktree"
+        safe_agy_wt.write_text(
+            "#!/usr/bin/env bash\n# CONTROLLER_WRITER_MODE host-check guard\nextra=(--sandbox)\n",
+            encoding="utf-8",
+        )
+        os.chmod(safe_agy_wt, 0o755)
+        buggy_agy_wt = self.root / "buggy-agy-worktree"
+        buggy_agy_wt.write_text(
+            "#!/usr/bin/env bash\nextra=(--sandbox)\nexec agy \"${extra[@]}\" \"$@\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(buggy_agy_wt, 0o755)
+
+        def _cfg(desc: dict, agy_wt: Path = safe_agy_wt) -> ad.GovernanceConfig:
+            return ad.GovernanceConfig(
+                governance_root=self.gov_root,
+                outbox_root=self.outbox_root,
+                storage=self.storage,
+                wc_describe_runner=lambda _p: desc,
+                worktree_session_bin=fake_ws,
+                agy_worktree_bin=agy_wt,
+                qp_nexus_bin=fake_nexus,
+            )
+
+        # 1. Healthy ACTIVE linked worktree -> dev ready + topology ready + provider proof honestly deferred to live session.
+        ok_desc = {
+            "code": "WRITER_SESSION_DESCRIBED",
+            "role": "feature",
+            "lifecycle": "ACTIVE",
+            "allocation_id": "alloc-coord-1",
+            "owner": "agy-coord",
+            "repository_path": str(self.repo),
+            "worktree_path": str(linked_wt),
+            "lease": None,
+        }
+        r_ok = ad.evaluate_readiness(
+            _cfg(ok_desc),
+            client_id="agy",
+            mode="managed-worktree",
+            worktree_path=linked_wt,
+            require_coordination_ready=True,
+        )
+        self.assertTrue(r_ok["ok"])
+        self.assertEqual(r_ok["development_admission_readiness"], "READY")
+        coord = r_ok["coordination_readiness"]
+        self.assertTrue(coord["managed_topology_ready"])
+        self.assertEqual(coord["provider_identity_verification"], "REQUIRES_LIVE_HOSTED_SESSION")
+        self.assertEqual(coord["nexus_write_readiness"], "READY_FOR_LIVE_PROBE")
+        self.assertEqual(coord["checkout_lifecycle"], "ACTIVE")
+
+        # 2. Unconditional --sandbox agy-worktree -> dev ready, coordination BLOCKED (AGY_WORKTREE_SANDBOX_CONFLICT).
+        r_bug = ad.evaluate_readiness(
+            _cfg(ok_desc, agy_wt=buggy_agy_wt),
+            client_id="agy",
+            mode="managed-worktree",
+            worktree_path=linked_wt,
+            require_coordination_ready=True,
+        )
+        self.assertFalse(r_bug["ok"])
+        self.assertEqual(r_bug["development_admission_readiness"], "READY")
+        self.assertEqual(r_bug["coordination_readiness"]["nexus_write_readiness"], "BLOCKED")
+        self.assertEqual(r_bug["coordination_blockers"][0]["code"], "AGY_WORKTREE_SANDBOX_CONFLICT")
+
+        # 3. HANDOFF_READY lifecycle -> coordination BLOCKED (CHECKOUT_LIFECYCLE_NOT_ACTIVE).
+        ho_desc = {**ok_desc, "lifecycle": "HANDOFF_READY"}
+        r_ho = ad.evaluate_readiness(
+            _cfg(ho_desc),
+            client_id="agy",
+            mode="managed-worktree",
+            worktree_path=linked_wt,
+            require_coordination_ready=True,
+        )
+        self.assertFalse(r_ho["ok"])
+        self.assertEqual(r_ho["coordination_blockers"][0]["code"], "CHECKOUT_LIFECYCLE_NOT_ACTIVE")
+
+        # 4. Live lease holder (current process identity!) -> WRITER_LEASE_HELD_BY_LIVE_HOLDER.
+        cur_ident = rw.current_process_identity()
+        live_desc = {
+            **ok_desc,
+            "lease": {
+                "lease_id": "lease-live-1",
+                "holder": {**cur_ident, "client_id": "agy", "session_id": "s-live", "run_id": "r-live"},
+            },
+        }
+        r_live = ad.evaluate_readiness(
+            _cfg(live_desc),
+            client_id="agy",
+            mode="managed-worktree",
+            worktree_path=linked_wt,
+            require_coordination_ready=True,
+        )
+        self.assertFalse(r_live["ok"])
+        self.assertEqual(r_live["coordination_blockers"][0]["code"], "WRITER_LEASE_HELD_BY_LIVE_HOLDER")
+
+        # 5. canonical-readonly forbids coordination writes without weakening dev read-only admission.
+        r_can = ad.evaluate_readiness(
+            ad.GovernanceConfig(
+                governance_root=self.gov_root,
+                outbox_root=self.outbox_root,
+                storage=self.storage,
+                agy_preflight_runner=lambda: {"agy_version": "1.5.19"},
+            ),
+            client_id="agy",
+            mode="canonical-readonly",
+            repo_path=self.repo,
+        )
+        self.assertTrue(r_can["ok"])
+        self.assertEqual(r_can["coordination_readiness"]["nexus_write_readiness"], "FORBIDDEN_BY_MODE")
+
+        # 6. Client compatibility matrix preserves pending_acceptance on non-AGY research modes & qoder-cn forbidden.
+        matrix = ad.client_compatibility_matrix()
+        self.assertEqual(matrix["agy"]["nexus_coordination_write"], "supported_via_managed_worktree")
+        for non_agy in ("codex", "claude", "grok"):
+            self.assertEqual(matrix[non_agy]["nexus_coordination_write"], "supported_via_managed_worktree")
+            self.assertEqual(matrix[non_agy]["research_workspace_launch"], "pending_acceptance")
+        self.assertEqual(matrix["qoder-cn"]["nexus_coordination_write"], "forbidden")
+
+    def test_controlled_session_continuation_preserves_checkpoints_and_respects_lifecycle(self) -> None:
+        linked_wt = self.root / "linked-wt-continue"
+        linked_wt.mkdir()
+        ckpt = self.root / "checkpoint-stage3.json"
+        ckpt.write_text('{"step": 3}\n', encoding="utf-8")
+        fake_ws = self.root / "fake-ws-c"
+        fake_ws.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_ws, 0o755)
+        fake_nexus = self.root / "fake-nexus-c"
+        fake_nexus.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_nexus, 0o755)
+        safe_agy_wt = self.root / "safe-agy-c"
+        safe_agy_wt.write_text("#!/usr/bin/env bash\n# CONTROLLER_WRITER_MODE\n", encoding="utf-8")
+        os.chmod(safe_agy_wt, 0o755)
+
+        state = {"lifecycle": "RETAINED", "record_version": 7, "lease": None}
+        resume_calls: list[tuple[Path, Path, int, str]] = []
+
+        def _describe(_p: Path) -> dict:
+            return {
+                "code": "WRITER_SESSION_DESCRIBED",
+                "role": "feature",
+                "lifecycle": state["lifecycle"],
+                "allocation_id": "alloc-cont-1",
+                "owner": "agy:orig-owner",
+                "repository_path": str(self.repo),
+                "worktree_path": str(linked_wt),
+                "lease": state["lease"],
+            }
+
+        def _status(_repo: Path) -> dict:
+            return {
+                "worktrees": [
+                    {"path": str(linked_wt.resolve()), "record_version": state["record_version"]}
+                ]
+            }
+
+        def _resume(repo: Path, wt: Path, rv: int, owner: str) -> dict:
+            resume_calls.append((repo, wt, rv, owner))
+            state["lifecycle"] = "ACTIVE"
+            state["record_version"] = rv + 1
+            return {"decision": {"code": "RESUMED"}}
+
+        cfg = ad.GovernanceConfig(
+            governance_root=self.gov_root,
+            outbox_root=self.outbox_root,
+            storage=self.storage,
+            wc_describe_runner=_describe,
+            wc_status_runner=_status,
+            wc_resume_runner=_resume,
+            worktree_session_bin=fake_ws,
+            agy_worktree_bin=safe_agy_wt,
+            qp_nexus_bin=fake_nexus,
+        )
+
+        # 1. RETAINED without --resume-retained -> fails closed.
+        with self.assertRaises(ad.GovernanceError) as ctx_ret:
+            ad.continue_task(
+                cfg,
+                from_conversation_id="b9e4aa2b-31e9-4315-a3f8-c24e5a8ed233",
+                to_mode="managed-worktree",
+                worktree_path=linked_wt,
+            )
+        self.assertEqual(ctx_ret.exception.code, "CHECKOUT_LIFECYCLE_NOT_ACTIVE")
+
+        # 2. RETAINED with wrong owner -> OWNER_MISMATCH (no resume called!).
+        with self.assertRaises(ad.GovernanceError) as ctx_own:
+            ad.continue_task(
+                cfg,
+                from_conversation_id="b9e4aa2b-31e9-4315-a3f8-c24e5a8ed233",
+                to_mode="managed-worktree",
+                worktree_path=linked_wt,
+                resume_retained=True,
+                resume_owner="impostor-owner",
+            )
+        self.assertEqual(ctx_own.exception.code, "OWNER_MISMATCH")
+        self.assertEqual(resume_calls, [])
+
+        # 3. RETAINED with exact owner + CAS -> resumes lawfully and binds 0600 continuation brief!
+        res = ad.continue_task(
+            cfg,
+            from_conversation_id="b9e4aa2b-31e9-4315-a3f8-c24e5a8ed233",
+            new_task_id="cont-task-1",
+            to_mode="managed-worktree",
+            worktree_path=linked_wt,
+            checkpoint_paths=[str(ckpt)],
+            governance_matter_id="smallcap-p2-governance-agy-coord-20261128-01",
+            summary="Continue Stage 3 coordination cleanly",
+            resume_retained=True,
+            resume_owner="agy:orig-owner",
+            require_coordination_ready=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(resume_calls), 1)
+        self.assertEqual(resume_calls[0][2], 7)
+        self.assertEqual(res["lease_recovery_status"], "RESUMED_FROM_RETAINED_CAS_V7")
+        cont_ctx = res["task"]["recovery"]["continuation_context"]
+        brief_path = Path(cont_ctx["brief_path"])
+        self.assertTrue(brief_path.is_file())
+        self.assertEqual(os.stat(brief_path).st_mode & 0o777, 0o600)
+        self.assertEqual(cont_ctx["governance_matter_id"], "smallcap-p2-governance-agy-coord-20261128-01")
+        self.assertEqual(cont_ctx["checkpoint_paths"], [str(ckpt.resolve())])
+
+        # Launch passes AGENT_SESSION_CONTINUATION_BRIEF and fresh --run-id!
+        captured: list[tuple[list[str], Path, dict[str, str]]] = []
+        scfg = session_cli.SessionLaunchConfig(
+            storage=self.storage,
+            agy_worktree_bin=safe_agy_wt,
+            worktree_session_bin=fake_ws,
+            wc_describe_runner=_describe,
+            delegated_runner=lambda argv, cwd, env: captured.append((argv, cwd, env)) or 0,
+        )
+        rc, _dlv = session_cli.launch_admitted_task(task_id="cont-task-1", session_config=scfg, gov_config=cfg)
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured[-1][2].get("AGENT_SESSION_CONTINUATION_BRIEF"), str(brief_path))
+        self.assertIn("--run-id", captured[-1][0])
+
+        # 4. Live lease holder refuses preemption (WRITER_LEASE_HELD).
+        cur_ident = rw.current_process_identity()
+        state["lease"] = {
+            "lease_id": "lease-live-c",
+            "holder": {**cur_ident, "client_id": "agy", "session_id": "s-c", "run_id": "r-c"},
+        }
+        with self.assertRaises(ad.GovernanceError) as ctx_held:
+            ad.continue_task(
+                cfg,
+                from_session_id="legacy-s2",
+                to_mode="managed-worktree",
+                worktree_path=linked_wt,
+            )
+        self.assertEqual(ctx_held.exception.code, "WRITER_LEASE_HELD")
+
+        # 5. Sensitive/Holdout checkpoint path refused.
+        state["lease"] = None
+        with self.assertRaises(ad.GovernanceError) as ctx_sec:
+            ad.continue_task(
+                cfg,
+                from_session_id="legacy-s3",
+                to_mode="managed-worktree",
+                worktree_path=linked_wt,
+                checkpoint_paths=[str(self.root / "sealed_holdout" / "secret.json")],
+            )
+        self.assertEqual(ctx_sec.exception.code, "CHECKPOINT_PATH_FORBIDDEN")
+
 
 if __name__ == "__main__":
     unittest.main()

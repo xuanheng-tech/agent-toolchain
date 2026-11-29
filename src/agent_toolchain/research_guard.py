@@ -982,6 +982,216 @@ def _validate_canonical_research_job(
     return True, "", shlex.join([str(resolved_exe), *clean_args])
 
 
+_CANONICAL_AGENT_SESSION_DELIVER_ACTIONS: dict[str, dict[str, Any]] = {
+    "request": {
+        "value_flags": {
+            "--source": "outbox_file",
+            "--source-file": "outbox_file",
+            "--request-file": "request_file",
+            "--drive-grant-id": "id",
+            "--subpath": "utf8_subpath",
+            "--target-name": "utf8_name",
+            "--task-id": "id",
+            "--idempotency-key": "idem",
+            "--delivery-id": "id",
+            "--note": "reason",
+        },
+        "bool_flags": frozenset({"--dry-run", "--execute", "--wait", "--json"}),
+        "required_flags": frozenset(),
+        "xor_flags": ("--source", "--source-file", "--request-file"),
+    },
+    "status": {
+        "value_flags": {"--delivery-id": "id"},
+        "bool_flags": frozenset({"--verbose", "--json"}),
+        "required_flags": frozenset({"--delivery-id"}),
+        "xor_flags": None,
+    },
+    "recover": {
+        "value_flags": {"--delivery-id": "id"},
+        "bool_flags": frozenset({"--execute", "--json"}),
+        "required_flags": frozenset({"--delivery-id"}),
+        "xor_flags": None,
+    },
+    "list": {
+        "value_flags": {
+            "--task-id": "id",
+            "--drive-grant-id": "id",
+            "--state": "state",
+            "--limit": "posint",
+        },
+        "bool_flags": frozenset({"--json"}),
+        "required_flags": frozenset(),
+        "xor_flags": None,
+    },
+}
+
+
+def _resolve_trusted_user_bin(prog: str) -> tuple[bool, str, Path | None]:
+    home = Path.home().resolve(strict=False)
+    allowed_link_dirs = ((home / "bin").resolve(strict=False), (home / ".local" / "bin").resolve(strict=False))
+    allowed_target_dirs = (
+        *allowed_link_dirs,
+        (home / ".local" / "share" / "uv" / "tools").resolve(strict=False),
+    )
+    cand: Path | None = None
+    for fixed in (home / "bin" / prog, home / ".local" / "bin" / prog):
+        if fixed.exists() or fixed.is_symlink():
+            cand = fixed
+            break
+    if cand is None:
+        located = shutil.which(prog)
+        if not located:
+            return False, f"{prog} binary not found in trusted user bin directories", None
+        cand = Path(located)
+    try:
+        lex_parent = cand.parent.resolve(strict=True)
+        resolved_exe = cand.resolve(strict=True)
+        est = resolved_exe.stat()
+    except OSError:
+        return False, f"{prog} binary unavailable", None
+    if not any(lex_parent == d or lex_parent.is_relative_to(d) for d in allowed_link_dirs):
+        return False, f"{prog} executable is outside trusted user bin directories", None
+    if not any(resolved_exe == d or resolved_exe.is_relative_to(d) for d in allowed_target_dirs):
+        return False, f"{prog} target resolves outside trusted directories", None
+    if not stat.S_ISREG(est.st_mode) or not os.access(resolved_exe, os.X_OK) or not is_safe_owner_and_mode(est, allow_root=True):
+        return False, f"{prog} binary permissions or ownership unsafe", None
+    return True, "", resolved_exe
+
+
+def _validate_canonical_agent_session(
+    args: list[str],
+    *,
+    canonical_root: Path,
+    base_dir: Path,
+    allowed_roots: tuple[Path, ...],
+    forbidden_roots: tuple[Path, ...],
+) -> tuple[bool, str, str | None]:
+    """Allow strictly structured `agent-session deliver {request,status,recover,list}` & `grant list` in CRS."""
+    if len(args) < 2:
+        return False, "only `agent-session deliver {request,status,recover,list}` or `grant list` is permitted in Canonical Read-only mode", None
+    verb, action = args[0], args[1]
+    if verb == "grant":
+        if action != "list":
+            return False, f"disallowed agent-session grant action {action!r} in Canonical Read-only mode", None
+        spec: dict[str, Any] = {
+            "value_flags": {},
+            "bool_flags": frozenset({"--json"}),
+            "required_flags": frozenset(),
+            "xor_flags": None,
+        }
+    elif verb == "deliver":
+        found_spec = _CANONICAL_AGENT_SESSION_DELIVER_ACTIONS.get(action)
+        if found_spec is None:
+            return False, f"disallowed agent-session deliver action {action!r} in Canonical Read-only mode", None
+        spec = found_spec
+    else:
+        return False, f"disallowed agent-session verb {verb!r} in Canonical Read-only mode", None
+
+    ok_bin, bin_err, resolved_exe = _resolve_trusted_user_bin("agent-session")
+    if not ok_bin or resolved_exe is None:
+        return False, bin_err, None
+
+    home = Path.home().resolve(strict=False)
+    outbox_only_roots = tuple(r for r in allowed_roots if r != canonical_root and not r.is_relative_to(canonical_root))
+    value_flags: dict[str, str] = spec["value_flags"]
+    bool_flags: frozenset[str] = spec["bool_flags"]
+    seen: set[str] = set()
+    clean_args: list[str] = [verb, action]
+    i = 2
+    while i < len(args):
+        tok = args[i]
+        if tok == "--" or not tok.startswith("--"):
+            return False, f"positional or passthrough argument {tok!r} forbidden in agent-session", None
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            step = 1
+        elif tok in bool_flags:
+            if tok in seen:
+                return False, f"duplicate flag {tok!r}", None
+            seen.add(tok)
+            clean_args.append(tok)
+            i += 1
+            continue
+        elif tok in value_flags:
+            if i + 1 >= len(args):
+                return False, f"missing value for {tok!r}", None
+            flag, val = tok, args[i + 1]
+            step = 2
+        else:
+            return False, f"disallowed agent-session flag {tok!r}", None
+
+        if flag not in value_flags or flag in seen:
+            return False, f"disallowed or duplicate flag {flag!r}", None
+        kind = value_flags[flag]
+        if kind in {"outbox_file", "request_file"}:
+            if not outbox_only_roots:
+                return False, "deliver request requires an admitted outbox_dir in Canonical Read-only mode", None
+            rp = _normalize_target_lexical(val, outbox_only_roots[0] if not os.path.isabs(val) else base_dir)
+            if kind == "request_file" and rp.suffix != ".json":
+                return False, f"unsafe --request-file {val!r}", None
+            try:
+                _assert_no_symlink_components(rp)
+                rres = _validate_canonical_read_path(
+                    str(rp),
+                    base_dir=outbox_only_roots[0],
+                    allowed_roots=outbox_only_roots,
+                    forbidden_roots=(
+                        *forbidden_roots,
+                        home / ".local" / "state" / "agent-toolchain",
+                    ),
+                    require_regular_file=True,
+                )
+            except (ValueError, WorkspaceError) as exc:
+                reason = exc.reason if isinstance(exc, WorkspaceError) else str(exc)
+                return False, f"disallowed {flag} refused: {reason}", None
+            val = str(rres)
+        elif kind == "utf8_subpath":
+            if (
+                not val
+                or len(val.encode("utf-8")) > 256
+                or val.startswith("/")
+                or any(ord(c) < 32 or ord(c) == 127 for c in val)
+                or any(seg in {".", "..", ".git"} or seg.startswith("-") for seg in val.strip("/").split("/"))
+            ):
+                return False, f"invalid --subpath {val!r}", None
+        elif kind == "utf8_name":
+            if (
+                not val
+                or "/" in val
+                or "\\" in val
+                or val in {".", "..", ".git"}
+                or val.startswith("-")
+                or len(val.encode("utf-8")) > 255
+                or any(ord(c) < 32 or ord(c) == 127 for c in val)
+            ):
+                return False, f"invalid --target-name {val!r}", None
+        elif kind == "id":
+            if not _CANONICAL_RESEARCH_JOB_ID_RE.fullmatch(val):
+                return False, f"invalid identifier for {flag!r}", None
+        elif kind == "idem":
+            if not _CANONICAL_RESEARCH_JOB_IDEM_RE.fullmatch(val):
+                return False, f"invalid idempotency key for {flag!r}", None
+        elif kind == "state":
+            if not _CANONICAL_RESEARCH_JOB_STATE_RE.fullmatch(val):
+                return False, f"invalid state filter {val!r}", None
+        elif kind == "posint":
+            if not _CANONICAL_RESEARCH_JOB_POSINT_RE.fullmatch(val):
+                return False, f"invalid positive integer for {flag!r}", None
+        elif kind == "reason":
+            if not val or len(val) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in val):
+                return False, "invalid --note text", None
+        seen.add(flag)
+        clean_args.extend([flag, val])
+        i += step
+
+    if not spec["required_flags"].issubset(seen):
+        return False, f"missing required flags for agent-session {verb} {action}", None
+    xor_flags = spec["xor_flags"]
+    if xor_flags is not None and sum(1 for f in xor_flags if f in seen) != 1:
+        return False, f"agent-session {verb} {action} requires exactly one of {', '.join(xor_flags)}", None
+    return True, "", shlex.join([str(resolved_exe), *clean_args])
+
+
 def _validate_and_rewrite_canonical_command(
     cmd: str,
     *,
@@ -1019,6 +1229,15 @@ def _validate_and_rewrite_canonical_command(
         if raw_prog == "research-workspace":
             return _validate_canonical_research_job(
                 args,
+                base_dir=base_dir,
+                allowed_roots=allowed_roots,
+                forbidden_roots=forbidden_roots,
+            )
+
+        if raw_prog == "agent-session":
+            return _validate_canonical_agent_session(
+                args,
+                canonical_root=canonical_root,
                 base_dir=base_dir,
                 allowed_roots=allowed_roots,
                 forbidden_roots=forbidden_roots,

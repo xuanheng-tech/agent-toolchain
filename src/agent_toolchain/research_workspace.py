@@ -239,6 +239,7 @@ class StorageConfig:
     rclone_runner: Callable[[list[str]], tuple[int, str, str]] | None = None
     allow_nonroot_bwrap_for_test: bool = False
     skip_governed_wc_check_for_test: bool = False
+    governance_root: Path | None = None
 
 
 def _now_iso() -> str:
@@ -3994,42 +3995,72 @@ def _verify_drive_grant_authority_active(drive_grant: dict[str, Any], config: St
                     f"source research-policy/v1 {pid!r} was revoked or modified; workspace delivery refused",
                 )
             dpg = pol.get("drive_parent_grant") or {}
-            if dpg.get("drive_grant_id"):
-                from agent_toolchain import artifact_delivery as _ad
+            from agent_toolchain import artifact_delivery as _ad
 
-                dg_root = dpg.get("governance_root")
-                gcfg = _ad.GovernanceConfig(
-                    governance_root=Path(str(dg_root)) if dg_root else _ad.default_governance_root(),
-                    storage=config,
-                )
+            dg_root = dpg.get("governance_root")
+            groot = (
+                Path(str(dg_root))
+                if dg_root
+                else (config.governance_root or _ad.default_governance_root())
+            )
+            gcfg = _ad.GovernanceConfig(governance_root=groot, storage=config)
+            if dpg.get("drive_grant_id"):
                 try:
-                    _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=True)
+                    grec = _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=True)
                 except _ad.GovernanceError as exc:
                     raise WorkspaceError(exc.code, exc.reason) from exc
+                gbody = grec["grant"]
+                if (
+                    gbody.get("remote") != dpg.get("remote")
+                    or gbody.get("allowed_prefix") != dpg.get("parent_prefix")
+                    or gbody.get("target_folder_id") != dpg.get("parent_folder_id")
+                ):
+                    raise WorkspaceError(
+                        "POLICY_CHANGED_OR_REVOKED",
+                        f"linked drive-grant/v1 {dpg['drive_grant_id']!r} disagrees with research-policy/v1 {pid!r}",
+                    )
+                if "research-workspace" not in set(gbody.get("allowed_modes") or []):
+                    raise WorkspaceError(
+                        "MODE_NOT_ALLOWED_BY_GRANT",
+                        f"linked drive-grant/v1 {dpg['drive_grant_id']!r} does not allow 'research-workspace' mode",
+                    )
+                return
+            # Legacy unlinked research-policy/v1 (drive_grant_id=null): enforce single-source revocation
+            # against governance/v1/grants for BOTH the policy parent and the derived workspace target.
+            try:
+                if dpg.get("remote") and dpg.get("parent_folder_id"):
+                    _ad._assert_no_revoked_drive_grant_for_target(
+                        gcfg,
+                        remote=str(dpg["remote"]),
+                        target_folder_id=str(dpg["parent_folder_id"]),
+                        prefix=str(dpg.get("parent_prefix") or ""),
+                    )
+                _ad._assert_no_revoked_drive_grant_for_target(
+                    gcfg,
+                    remote=str(drive_grant.get("remote") or ""),
+                    target_folder_id=str(drive_grant.get("target_folder_id") or ""),
+                    prefix=str(drive_grant.get("allowed_prefix") or ""),
+                )
+            except _ad.GovernanceError as exc:
+                raise WorkspaceError(exc.code, exc.reason) from exc
             return
 
     # Belt-and-suspenders: for direct legacy workspace grants without authority_ref, refuse if
-    # governance/v1/grants has matching grants for this exact (remote, target_folder_id) and ALL are REVOKED.
+    # governance/v1/grants has matching grants for this exact (remote, target_folder_id/prefix) and ALL are REVOKED.
     from agent_toolchain import artifact_delivery as _ad
 
-    default_gov = _ad.default_governance_root()
+    default_gov = config.governance_root or _ad.default_governance_root()
     if (default_gov / "grants").is_dir() and (default_gov / ".authority.key").is_file():
         gcfg = _ad.GovernanceConfig(governance_root=default_gov, storage=config)
         try:
-            listed = _ad.list_drive_grants(gcfg)["grants"]
-        except _ad.GovernanceError:
-            listed = []
-        matching = [
-            g
-            for g in listed
-            if g.get("grant", {}).get("remote") == drive_grant.get("remote")
-            and g.get("grant", {}).get("target_folder_id") == drive_grant.get("target_folder_id")
-        ]
-        if matching and all(g.get("status") != "ACTIVE" for g in matching):
-            raise WorkspaceError(
-                "DRIVE_GRANT_REVOKED",
-                f"matching drive-grant/v1 authorization for target_folder_id={drive_grant.get('target_folder_id')!r} has been REVOKED",
+            _ad._assert_no_revoked_drive_grant_for_target(
+                gcfg,
+                remote=str(drive_grant.get("remote") or ""),
+                target_folder_id=str(drive_grant.get("target_folder_id") or ""),
+                prefix=str(drive_grant.get("allowed_prefix") or ""),
             )
+        except _ad.GovernanceError as exc:
+            raise WorkspaceError(exc.code, exc.reason) from exc
 
 
 def deliver_from_workspace(

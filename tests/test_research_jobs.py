@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 from contextlib import suppress
 import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -1849,6 +1852,164 @@ class HardeningAndContractConsistencyTests(unittest.TestCase):
                     cert_txt.replace("-----END CERTIFICATE-----", "-----END TRUSTED CERTIFICATE-----").encode("utf-8")
                 )
             )
+
+    def test_canonical_readonly_host_dispatcher_decoupling_and_security(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rj-dispatch-") as td:
+            root = Path(td).resolve()
+            state_root = root / "jobs-state"
+            staging_root = root / "jobs-staging"
+            ws_state = root / "ws-state"
+            ws_data = root / "ws-data"
+            in_root = root / "inputs"
+            in_root.mkdir()
+            (in_root / "note.txt").write_text("clean research input\n", encoding="utf-8")
+            unit_dir = root / "systemd-user"
+            fake_rw = root / "fake-research-workspace"
+            fake_rw.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_rw, 0o755)
+
+            drive_store: dict[str, dict[str, Any]] = {}
+
+            def fake_rclone(args: list[str]) -> tuple[int, str, str]:
+                if args[:2] == ["mkdir", "gdrive:Org/TestParent/rj-disp-out"]:
+                    return 0, "", ""
+                if args[:2] == ["lsjson", "gdrive:Org/TestParent"]:
+                    return (
+                        0,
+                        json.dumps([{"Name": "rj-disp-out", "ID": "folder-disp-123", "IsDir": True}]),
+                        "",
+                    )
+                if args[:1] == ["lsjson"]:
+                    return 0, json.dumps([]), ""
+                if args[:1] == ["copy"]:
+                    return 0, "", ""
+                return 0, "", ""
+
+            ws_cfg = rw.StorageConfig(
+                state_root=ws_state,
+                data_root=ws_data,
+                rclone_runner=fake_rclone,
+                bwrap_bin=Path("/usr/bin/bwrap"),
+            )
+            host_cfg = rj.JobStorageConfig(
+                state_root=state_root,
+                staging_root=staging_root,
+                ws_config=ws_cfg,
+                skip_caller_boundary_check_for_test=True,
+                host_dispatcher_active_check=lambda: True,
+            )
+
+            # 1. install_job_dispatcher creates owned units, backs up on reinstall, refuses unowned/symlinked.
+            inst1 = rj.install_job_dispatcher(host_cfg, unit_dir=unit_dir, rw_bin=fake_rw, enable=False)
+            self.assertTrue(inst1["ok"])
+            path_u = unit_dir / rj.DISPATCHER_PATH_UNIT
+            svc_u = unit_dir / rj.DISPATCHER_SERVICE_UNIT
+            self.assertTrue(path_u.read_text(encoding="utf-8").startswith(rj.DISPATCHER_UNIT_MARKER))
+            self.assertIn("job", svc_u.read_text(encoding="utf-8"))
+            self.assertIn("dispatch-pending", svc_u.read_text(encoding="utf-8"))
+
+            inst2 = rj.install_job_dispatcher(host_cfg, unit_dir=unit_dir, rw_bin=fake_rw, enable=False)
+            self.assertEqual(len(inst2["backups"]), 2)
+
+            unowned_dir = root / "unowned-units"
+            unowned_dir.mkdir()
+            (unowned_dir / rj.DISPATCHER_PATH_UNIT).write_text("user owned\n", encoding="utf-8")
+            with self.assertRaises(rj.JobError) as ctx_un:
+                rj.install_job_dispatcher(host_cfg, unit_dir=unowned_dir, rw_bin=fake_rw, enable=False)
+            self.assertEqual(ctx_un.exception.code, "UNIT_NOT_OWNED")
+
+            # 2. Register active host policy.
+            pol = rj.register_policy(
+                host_cfg,
+                {
+                    "policy_id": "pol-dispatch-test",
+                    "allowed_task_id_pattern": "^task-disp-[0-9]+$",
+                    "allowed_caller_roots": [str(root)],
+                    "allowed_input_roots": [str(in_root)],
+                    "allowed_drive_parent_prefix": "gdrive:Org/TestParent/",
+                    "allowed_drive_parent_folder_id": "parent-fid-1",
+                    "allowed_drive_subdir_pattern": "^rj-disp-[a-z0-9-]+$",
+                    "allowed_network_profiles": ["offline"],
+                    "allowed_domains": [],
+                },
+            )
+            self.assertTrue(pol["ok"])
+
+            # 3. Guarded canonical-readonly caller CANNOT run install-dispatcher or dispatch-pending!
+            canon_caller = {
+                "mode": "canonical-readonly",
+                "session_id": "crs-test-1",
+                "task_id": "task-disp-1",
+                "canonical_root": str(root),
+            }
+            req_payload = {
+                "policy_id": "pol-dispatch-test",
+                "task_id": "task-disp-1",
+                "idempotency_key": "idem-disp-1",
+                "objective": "Verify decoupled dispatch",
+                "prompt": {"brief_markdown": "Produce summary"},
+                "local_inputs": [{"alias": "in1", "path": str(in_root)}],
+                "drive_output": {"subdir": "rj-disp-out"},
+                "network_profile": "offline",
+                "expected_outputs": ["report.md"],
+            }
+            req_file = root / "req.json"
+            req_file.write_text(json.dumps(req_payload), encoding="utf-8")
+
+            with mock.patch.object(rj, "_get_caller_context", return_value=canon_caller):
+                with self.assertRaises(rj.JobError) as ctx_inst_forb:
+                    rj.install_job_dispatcher(host_cfg, unit_dir=unit_dir, rw_bin=fake_rw, enable=False)
+                self.assertEqual(ctx_inst_forb.exception.code, "POLICY_ADMIN_FORBIDDEN")
+                with self.assertRaises(rj.JobError) as ctx_disp_forb:
+                    rj.dispatch_pending_jobs(host_cfg)
+                self.assertEqual(ctx_disp_forb.exception.code, "POLICY_ADMIN_FORBIDDEN")
+
+                # 4. Strict canonical-readonly `job submit --run` decouples cleanly to host dispatcher!
+                args_ns = argparse.Namespace(
+                    subcommand="job",
+                    job_action="submit",
+                    request_file=str(req_file),
+                    request_b64=None,
+                    policy_id="pol-dispatch-test",
+                    task_id="task-disp-1",
+                    idempotency_key="idem-disp-1",
+                    max_segments=None,
+                    run=True,
+                    wait=False,
+                    no_deliver=True,
+                    json=True,
+                )
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = rj.dispatch_job_or_policy_cli(args_ns, host_cfg)
+                self.assertEqual(rc, 0)
+                sub_out = json.loads(buf.getvalue())
+                self.assertTrue(sub_out["ok"])
+                self.assertTrue(sub_out["dispatched_to_host_worker"])
+                self.assertEqual(sub_out["execution_mode"], "host_dispatcher_decoupled")
+                self.assertFalse(sub_out["ran"])
+                jid = sub_out["job"]["job_id"]
+                self.assertTrue(sub_out["job"]["host_dispatch"]["requested"])
+                self.assertTrue(rj._dispatch_trigger_path(state_root).is_file())
+
+            # 5. Host dispatcher claims & advances ONLY signed jobs (and respects policy revocation!).
+            ran_ids: list[str] = []
+
+            def fake_run_job(_cfg: rj.JobStorageConfig, job_id: str, **_kw: Any) -> dict[str, Any]:
+                ran_ids.append(job_id)
+                return {"ok": True, "job": {"job_id": job_id, "state": "COMPLETE", "delivery_status": None}}
+
+            with mock.patch.object(rj, "run_job", side_effect=fake_run_job):
+                disp_res = rj.dispatch_pending_jobs(host_cfg)
+            self.assertTrue(disp_res["ok"])
+            self.assertEqual(disp_res["dispatched_count"], 1)
+            self.assertEqual(ran_ids, [jid])
+            # Second pass must NOT re-dispatch the same job (requested cleared before run_job).
+            with mock.patch.object(rj, "run_job", side_effect=fake_run_job):
+                disp_res2 = rj.dispatch_pending_jobs(host_cfg)
+            self.assertEqual(disp_res2["dispatched_count"], 0)
+            self.assertEqual(len(ran_ids), 1)
+            _ = drive_store
 
 
 if __name__ == "__main__":

@@ -531,10 +531,79 @@ class ResearchGuardAndSessionTests(unittest.TestCase):
             config=cfg_linked,
         )
         self.assertEqual(rc_wt, 0)
+        wt_argv = captured_delegations[-1][0]
+        self.assertEqual(
+            wt_argv[:7],
+            [str(fake_ws_bin), "--path", str(self.root.resolve()), "--client-id", "agy", "--session-id", "wt-s1"],
+        )
+        self.assertEqual(wt_argv[7], "--run-id")
+        self.assertTrue(wt_argv[8].startswith("agtrun-"))
+        self.assertEqual(wt_argv[9:], ["--", str(fake_agy_wt)])
+
+        rc_wt_explicit = session_cli.run_session(
+            mode="managed-worktree",
+            client="agy",
+            path=self.root,
+            session_id="wt-s1",
+            run_id="explicit-run-42",
+            config=cfg_linked,
+        )
+        self.assertEqual(rc_wt_explicit, 0)
         self.assertEqual(
             captured_delegations[-1][0],
-            [str(fake_ws_bin), "--path", str(self.root.resolve()), "--client-id", "agy", "--session-id", "wt-s1", "--", str(fake_agy_wt)],
+            [
+                str(fake_ws_bin),
+                "--path",
+                str(self.root.resolve()),
+                "--client-id",
+                "agy",
+                "--session-id",
+                "wt-s1",
+                "--run-id",
+                "explicit-run-42",
+                "--",
+                str(fake_agy_wt),
+            ],
         )
+
+        # Live coordination probe delegates to real qp-nexus without forging identity.
+        fake_nexus_ok = self.root / "fake-qp-nexus-ok"
+        fake_nexus_ok.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "print(json.dumps({'write_enabled': True, 'author': {'provider': 'agy', "
+            "'authentication': 'controller-writer-session+provider-ancestor', 'owner': 'agy-o', "
+            "'authority_key': 'platform-nexus-v1', 'task_key': 't1', 'allocation_id': 'alloc1', "
+            "'lease_id': 'lease1', 'holder': {'pid': 10}, 'agent_process': {'pid': 11}, 'addresses': []}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_nexus_ok, 0o755)
+        probe_ok = session_cli.probe_coordination_live(
+            path=self.root,
+            config=session_cli.SessionLaunchConfig(storage=self.storage, qp_nexus_bin=fake_nexus_ok),
+        )
+        self.assertTrue(probe_ok["ok"])
+        self.assertTrue(probe_ok["authenticated"])
+        self.assertTrue(probe_ok["write_enabled"])
+        self.assertEqual(probe_ok["provider"], "agy")
+        self.assertEqual(probe_ok["allocation_id"], "alloc1")
+
+        fake_nexus_fail = self.root / "fake-qp-nexus-fail"
+        fake_nexus_fail.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "print(json.dumps({'status': 'failed', 'error': 'coordination_hosted_provider_not_verified'}))\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_nexus_fail, 0o755)
+        probe_fail = session_cli.probe_coordination_live(
+            path=self.root,
+            config=session_cli.SessionLaunchConfig(storage=self.storage, qp_nexus_bin=fake_nexus_fail),
+        )
+        self.assertFalse(probe_fail["ok"])
+        self.assertFalse(probe_fail["authenticated"])
+        self.assertEqual(probe_fail["error"], "coordination_hosted_provider_not_verified")
 
         for can_decision in (
             {"code": "WRITER_SESSION_DESCRIBED", "role": "canonical", "canonical_protected": True},
