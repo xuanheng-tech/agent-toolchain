@@ -4,6 +4,14 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.5 - 2026-12-02
+
+- Fixed (security): host-only verbs now enforce the host-terminal boundary themselves, instead of relying on the Worktree Controller hook's text classifier. These verbs are grant register/revoke, `task admit/handoff/continue`, `deliver submit/adopt/execute/dispatch/reconcile-remote`, and Research Job policy register/revoke, worker dispatch and unit installer. They return `UNTRUSTED_CALLER_CONTEXT` / `POLICY_ADMIN_FORBIDDEN` in either of two cases, both judged from kernel facts:
+  - the caller runs in a non-initial user namespace (the Controller write floor, or any bwrap sandbox);
+  - a verified agent client (`claude`/`codex`/`grok`/`agy`) is in its `/proc` ancestry.
+  `deliver request/recover --execute` still runs its own grant-bound delivery for a plain agent caller, but refuses inside a user namespace. A Claude `!` command counts as an agent caller, so run host-only verbs from your own terminal.
+- Security note: residual risk outside the declared threat model is a same-UID agent that deliberately detaches from its ancestry through a user service manager (`systemd-run --user`, `at`, cron).
+
 ## 1.4.4 - 2026-11-30
 
 - Fixed (AT-A): replaced ephemeral CLI-PID creator binding in `bare_client_session` with kernel-verified `/proc` native Provider ancestor identity (`agy`/`claude`/`codex`/`grok`, rejecting generic shells, `python`, `systemd`, `init`, `tmux`, `screen`, `sshd`, forbidden `qoder-cn`, and self-reported `session_id` env) persisted in `caller_binding.provider_ancestor`, enabling cross-CLI `request -> status/list/recover/same-key idempotent retry` for the same live Agent while denying other Agents and plain shells, plus lawful host-signed `continue_task` recovery continuity (`continued_from_delivery_ids` / `continued_from_provider_ancestor`).

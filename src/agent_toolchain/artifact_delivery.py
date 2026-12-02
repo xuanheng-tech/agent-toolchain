@@ -317,8 +317,68 @@ def _compute_record_mac(key: bytes, record: dict[str, Any], mac_field: str) -> s
     return rw._hmac_hex(key, rw.canonical_json_bytes(unsigned))
 
 
-def _ensure_trusted_host_caller(config: GovernanceConfig) -> dict[str, Any]:
-    """Verify caller is NOT inside any active guarded Research/Canonical session."""
+_UID_MAP_PATH = Path("/proc/self/uid_map")
+_INITIAL_USER_NS_UID_MAP = ("0", "0", "4294967295")
+
+
+def _user_namespace_violation() -> str | None:
+    try:
+        uid_map = tuple(_UID_MAP_PATH.read_text(encoding="ascii").split())
+    except OSError as exc:
+        return f"cannot read {_UID_MAP_PATH}: {exc}"
+    if uid_map != _INITIAL_USER_NS_UID_MAP:
+        return "caller runs inside a non-initial user namespace (agent write floor or sandbox)"
+    return None
+
+
+def _agent_lineage_violation(start_pid: int | None) -> str | None:
+    try:
+        provider = _detect_provider_ancestor_from_lineage(rw.collect_ancestor_lineage(start_pid))
+    except GovernanceError as exc:
+        return exc.reason
+    if provider is not None:
+        return f"agent client {provider['provider']!r} (pid {provider['pid']}) is in the caller's process ancestry"
+    return None
+
+
+def host_terminal_violation(start_pid: int | None = None, *, agent_request_bound: bool = False) -> str | None:
+    """Return why the caller is not the user's own host terminal, or ``None`` when it is.
+
+    Host-only verbs (grant/policy administration, admission, delivery execute/dispatch, job
+    worker and unit installer) are reserved for the user's terminal. Two kernel facts identify
+    the contexts a same-UID agent runs in, whatever command text it uses:
+
+    - a non-initial user namespace (the Worktree Controller write floor and every bwrap sandbox);
+    - a verified agent client process (claude/codex/grok/agy) in the ``/proc`` ancestry.
+
+    ``agent_request_bound`` skips only the ancestry fact; it is used by the controlled
+    ``deliver request/recover --execute`` path, whose caller is already bound to its grant.
+
+    Residual risk (outside the declared threat model): an agent that deliberately detaches a
+    process from its own ancestry through a same-UID service manager (``systemd-run --user``,
+    ``at``, cron) is not detected here.
+    """
+    violation = _user_namespace_violation()
+    if violation is None and not agent_request_bound:
+        violation = _agent_lineage_violation(start_pid)
+    return violation
+
+
+def _ensure_trusted_host_caller(
+    config: GovernanceConfig, *, agent_request_bound: bool = False
+) -> dict[str, Any]:
+    """Verify the caller is the user's host terminal, not a guarded session or an agent."""
+    violation = host_terminal_violation(config.start_pid, agent_request_bound=agent_request_bound)
+    if violation is not None:
+        raise GovernanceError(
+            "UNTRUSTED_CALLER_CONTEXT",
+            f"host-only operation refused: {violation}",
+            recovery_state="REQUIRES_HOST_TRUSTED_ENTRYPOINT",
+            next_steps=[
+                "Run this command from your own terminal (not from an agent session, a Claude `!` "
+                "command, or a sandboxed/floored shell).",
+            ],
+        )
     try:
         active = rw.find_matching_ancestor_session(config.storage, start_pid=config.start_pid)
     except rw.WorkspaceError as exc:
@@ -4240,7 +4300,34 @@ def execute_delivery(
     allow_missing_source: bool = False,
 ) -> dict[str, Any]:
     """Execute host-trusted Drive delivery (dry-run or real) with remote MD5 readback & idempotent recovery."""
-    caller = _ensure_trusted_host_caller(config)
+    return _execute_delivery(
+        config,
+        caller=_ensure_trusted_host_caller(config),
+        delivery_id=delivery_id,
+        dry_run=dry_run,
+        allow_missing_source=allow_missing_source,
+    )
+
+
+def _execute_request_bound_delivery(config: GovernanceConfig, *, delivery_id: str, dry_run: bool) -> dict[str, Any]:
+    """Inline execution for ``deliver request/recover --execute`` after the caller was bound to its grant."""
+    return _execute_delivery(
+        config,
+        caller=_ensure_trusted_host_caller(config, agent_request_bound=True),
+        delivery_id=delivery_id,
+        dry_run=dry_run,
+        allow_missing_source=False,
+    )
+
+
+def _execute_delivery(
+    config: GovernanceConfig,
+    *,
+    caller: dict[str, Any],
+    delivery_id: str,
+    dry_run: bool,
+    allow_missing_source: bool,
+) -> dict[str, Any]:
     did = _validate_gov_id(delivery_id, field_name="delivery_id", code="INVALID_DELIVERY_ID")
     _ddir, _mp, _ap, lock_path, pdir = _delivery_paths(config.governance_root, did)
     receipt_id = f"rcpt-{secrets.token_hex(6)}"
@@ -6392,14 +6479,14 @@ def request_controlled_delivery(
     dry_run_receipt: dict[str, Any] | None = None
     final_exec: dict[str, Any] | None = None
     if dry_run:
-        final_exec = execute_delivery(config, delivery_id=did, dry_run=True)
+        final_exec = _execute_request_bound_delivery(config, delivery_id=did, dry_run=True)
         dry_run_receipt = final_exec.get("receipt")
     elif execute:
         # Mandatory dry-run precheck before first real upload.
         if int(record.get("attempt_count", 0)) == 0:
-            dr_res = execute_delivery(config, delivery_id=did, dry_run=True)
+            dr_res = _execute_request_bound_delivery(config, delivery_id=did, dry_run=True)
             dry_run_receipt = dr_res.get("receipt")
-        final_exec = execute_delivery(config, delivery_id=did, dry_run=False)
+        final_exec = _execute_request_bound_delivery(config, delivery_id=did, dry_run=False)
 
     refreshed, _k, _mp, _ap, _lp, _pd = load_and_verify_delivery(config, did)
     out: dict[str, Any] = {
@@ -6969,7 +7056,7 @@ def recover_delivery(
             }
         # Verify sealed payload & active grant before executing idempotent reconciliation/upload.
         _verify_sealed_payload(pdir, list(record["files"]))
-        exec_res = execute_delivery(config, delivery_id=did, dry_run=False)
+        exec_res = _execute_request_bound_delivery(config, delivery_id=did, dry_run=False)
         return {
             "ok": True,
             "command": "deliver.recover",

@@ -20,6 +20,20 @@ from agent_toolchain import research_jobs as rj  # noqa: E402
 from agent_toolchain import research_workspace as rw  # noqa: E402
 from tests.test_report24_remediation import FakeDriveRclone  # noqa: E402
 
+# These tests run the delivery/admission flows in-process; the host-terminal kernel facts
+# (user namespace, agent ancestry) describe the test runner, not the flows under test.
+_HOST_TERMINAL = mock.patch(
+    "agent_toolchain.artifact_delivery.host_terminal_violation", return_value=None
+)
+
+
+def setUpModule() -> None:
+    _HOST_TERMINAL.start()
+
+
+def tearDownModule() -> None:
+    _HOST_TERMINAL.stop()
+
 
 class TestR26AtABAndGrants(unittest.TestCase):
     def setUp(self) -> None:

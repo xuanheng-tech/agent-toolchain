@@ -12,6 +12,7 @@ import sys
 import tempfile
 from typing import Any
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -54,6 +55,21 @@ def _hook_payload(tool_name: str, args: dict[str, object], cwd: str) -> dict[str
         "cwd": cwd,
         "toolCall": {"id": "call-1", "name": tool_name, "args": args},
     }
+
+
+# These tests run the delivery/admission flows in-process; the host-terminal kernel facts
+# (user namespace, agent ancestry) describe the test runner, not the flows under test.
+_HOST_TERMINAL = mock.patch(
+    "agent_toolchain.artifact_delivery.host_terminal_violation", return_value=None
+)
+
+
+def setUpModule() -> None:
+    _HOST_TERMINAL.start()
+
+
+def tearDownModule() -> None:
+    _HOST_TERMINAL.stop()
 
 
 class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):

@@ -30,6 +30,21 @@ def _init_git_repo(repo_dir: Path) -> str:
     return subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
 
 
+# These tests run the delivery/admission flows in-process; the host-terminal kernel facts
+# (user namespace, agent ancestry) describe the test runner, not the flows under test.
+_HOST_TERMINAL = mock.patch(
+    "agent_toolchain.artifact_delivery.host_terminal_violation", return_value=None
+)
+
+
+def setUpModule() -> None:
+    _HOST_TERMINAL.start()
+
+
+def tearDownModule() -> None:
+    _HOST_TERMINAL.stop()
+
+
 class R25DeliveryAndGrantRefTests(unittest.TestCase):
     def setUp(self) -> None:
         self.td = tempfile.TemporaryDirectory(prefix="at-r25-test-")

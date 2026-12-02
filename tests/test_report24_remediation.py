@@ -17,6 +17,20 @@ from agent_toolchain import research_jobs as rj
 from agent_toolchain import research_workspace as rw
 from agent_toolchain import workflow_health as wh
 
+# These tests run the delivery/admission flows in-process; the host-terminal kernel facts
+# (user namespace, agent ancestry) describe the test runner, not the flows under test.
+_HOST_TERMINAL = mock.patch(
+    "agent_toolchain.artifact_delivery.host_terminal_violation", return_value=None
+)
+
+
+def setUpModule() -> None:
+    _HOST_TERMINAL.start()
+
+
+def tearDownModule() -> None:
+    _HOST_TERMINAL.stop()
+
 
 class FakeDriveRclone:
     """In-memory Google Drive simulator supporting lsjson/about/copy/cat/mkdir."""

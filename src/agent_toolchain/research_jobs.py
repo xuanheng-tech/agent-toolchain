@@ -254,6 +254,16 @@ def _assert_trusted_policy_admin_caller(config: JobStorageConfig) -> None:
             "POLICY_ADMIN_FORBIDDEN",
             f"policy administration is forbidden inside guarded session mode {caller['mode']!r}",
         )
+    if config.skip_caller_boundary_check_for_test:
+        return
+    from agent_toolchain import artifact_delivery as _ad
+
+    violation = _ad.host_terminal_violation()
+    if violation is not None:
+        raise JobError(
+            "POLICY_ADMIN_FORBIDDEN",
+            f"host-only operation refused: {violation}; run it from your own terminal",
+        )
 
 
 def _ensure_jobs_dirs(config: JobStorageConfig) -> bytes:
