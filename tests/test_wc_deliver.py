@@ -431,7 +431,8 @@ class WcDeliverUnitTests(unittest.TestCase):
             owner="dev",
             remote="origin",
             candidate_allocation="alloc-cand",
-            tests_receipt_id="tests-1",
+            tests_receipt_id=f"sha256:{HEX64_A}",
+            tests_evidence_file="/evidence/tests.log",
             validation_evidence_id="ev-1",
             task_branch="feat/demo",
             mainline="main",
@@ -511,7 +512,7 @@ class WcDeliverUnitTests(unittest.TestCase):
                 "verify_branch_review",
                 return_value=(f"snapshot-runner:{HEX64_A}", {"snapshot_id": HEX64_A}),
             ),
-            mock.patch.object(wd, "controller", side_effect=[{"code": "OK"}, lease, done_pending]),
+            mock.patch.object(wd, "controller", side_effect=[{"code": "OK"}, lease, done_pending]) as ctrl,
             mock.patch.object(wd, "status_of", return_value=make_status(run_id)),
             mock.patch.object(wd, "finalizer", return_value=make_pub_receipt(run_id)),
             redirect_stdout(stdout_3),
@@ -520,6 +521,8 @@ class WcDeliverUnitTests(unittest.TestCase):
         ):
             wd.land(base_args)
         self.assertEqual(ctx_3.exception.code, 3)
+        validate_args = ctrl.call_args_list[0].args
+        self.assertEqual(validate_args[validate_args.index("--tests-evidence-file") + 1], "/evidence/tests.log")
         rep3 = _parse_trailing_json(stdout_3.getvalue())
         self.assertEqual(rep3["overall_status"], "published_cleanup_pending")
         self.assertEqual(rep3["candidate_release"]["blocker"], "IGNORED_CONTENT")

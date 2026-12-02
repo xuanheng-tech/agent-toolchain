@@ -171,6 +171,9 @@ wc-deliver --repo /path/to/repo --owner my-agent land \
   --validation-evidence-id <evidence-id> --register-reproducible-venv
 ```
 
+With WC 1.41.0, supply the original test log with `--tests-evidence-file PATH`
+when using `--tests-receipt-id sha256:<digest>`.
+
 ## Pinned Compatibility Baseline (`toolchain_compatibility.json` v6)
 
 The repository carries `toolchain_compatibility.json` (`toolchain_contract_version: 6`) and manifest pins under `manifests/`:
@@ -180,7 +183,7 @@ The repository carries `toolchain_compatibility.json` (`toolchain_contract_versi
 | `context-loader` | `1.4.0` | `4` |
 | `snapshot-runner` | `2.7.2` | `5` |
 | `git-finalizer` | `2.1.0` | `11` |
-| `worktree-controller` | external runtime | CLI `37..62`, storage `4..5`, adapter `3` |
+| `worktree-controller` | external runtime through `1.41.0` | CLI `37..64`, storage `4..5`, adapter `3` |
 
 ## Development
 

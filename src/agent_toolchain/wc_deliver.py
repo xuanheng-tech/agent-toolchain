@@ -998,6 +998,7 @@ def land(a: argparse.Namespace) -> None:
         a.validation_evidence_id,
         "--tests-receipt-id",
         a.tests_receipt_id,
+        *(["--tests-evidence-file", a.tests_evidence_file] if a.tests_evidence_file else []),
         "--snapshot-receipt-id",
         snapshot_ref,
     )
@@ -1514,6 +1515,7 @@ def build_parser() -> argparse.ArgumentParser:
     landing = commands.add_parser("land")
     landing.add_argument("--candidate-allocation", required=True)
     landing.add_argument("--tests-receipt-id", required=True)
+    landing.add_argument("--tests-evidence-file", help="original test log for a sha256: receipt")
     landing.add_argument("--validation-evidence-id", required=True)
     landing.add_argument("--task-branch", help="retire this branch after landing")
     landing.add_argument("--mainline", default="main")
