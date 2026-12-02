@@ -15,3 +15,4 @@ check:
     ./wc-deliver --version
     ./research-workspace --version
     ./agent-session --version
+    ./agent-child --version

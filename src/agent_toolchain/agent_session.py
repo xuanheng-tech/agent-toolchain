@@ -281,6 +281,19 @@ def _validate_canonical_client_args(client_args: list[str]) -> None:
             )
 
 
+def _require_verified_launch(client: str, mode: str, error_code: str) -> None:
+    root = Path(os.environ.get("AGENT_TOOLCHAIN_GOVERNANCE_DIR") or delivery.default_governance_root())
+    matrix = adapters.build_seven_capability_client_matrix(root)
+    capability = matrix.get(client, {}).get("capabilities", {}).get(mode.replace("-", "_"), {})
+    if capability.get("verification_status") != "e2e_verified":
+        raise SessionError(
+            error_code,
+            adapters.CODEX_GUARD_LIMIT if client == "codex" else f"client {client!r} {mode} launch is pending acceptance",
+            extra={"client": client, "status": "pending_acceptance",
+                   "adapter_implemented": capability.get("adapter_implemented", False)},
+        )
+
+
 def _launch_canonical_readonly(
     *,
     client: str,
@@ -293,20 +306,7 @@ def _launch_canonical_readonly(
         raise SessionError("INVALID_PATH", f"target path must be a directory: {resolved}")
     _validate_canonical_client_args(client_args)
     if client != "agy":
-        gov_root = Path(os.environ.get("AGENT_TOOLCHAIN_GOVERNANCE_DIR") or (Path.home() / ".local/state/agent-toolchain/governance/v1"))
-        matrix = adapters.build_seven_capability_client_matrix(gov_root)
-        c_status = (
-            (matrix.get(client) or {})
-            .get("capabilities", {})
-            .get("canonical_readonly", {})
-            .get("verification_status")
-        )
-        if c_status != "e2e_verified" and not getattr(config, "allow_pending_client_launch", False):
-            raise SessionError(
-                "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH",
-                f"client {client!r} canonical-readonly launch is pending acceptance; adapter code is implemented and awaits real-client L4 verification",
-                extra={"client": client, "status": "pending_acceptance", "adapter_implemented": True},
-            )
+        _require_verified_launch(client, "canonical-readonly", "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH")
         sid_c = f"crs-{client}-{secrets.token_hex(8)}"
         plan = adapters.build_client_launch_plan(
             client_id=client,
@@ -875,20 +875,7 @@ def _launch_research_workspace(
     config: SessionLaunchConfig,
 ) -> int:
     if client in PENDING_RESEARCH_CLIENTS:
-        gov_root = Path(os.environ.get("AGENT_TOOLCHAIN_GOVERNANCE_DIR") or (Path.home() / ".local/state/agent-toolchain/governance/v1"))
-        matrix = adapters.build_seven_capability_client_matrix(gov_root)
-        c_status = (
-            (matrix.get(client) or {})
-            .get("capabilities", {})
-            .get("research_workspace", {})
-            .get("verification_status")
-        )
-        if c_status != "e2e_verified" and not getattr(config, "allow_pending_client_launch", False):
-            raise SessionError(
-                "CLIENT_UNSUPPORTED_FOR_RESEARCH_LAUNCH",
-                f"client {client!r} outer Research Workspace launch is pending acceptance; only 'agy' is enabled by default",
-                extra={"client": client, "status": "pending_acceptance", "adapter_implemented": True},
-            )
+        _require_verified_launch(client, "research-workspace", "CLIENT_UNSUPPORTED_FOR_RESEARCH_LAUNCH")
         from agent_toolchain.research_workspace import launch_workspace_client_session
 
         try:
@@ -1137,20 +1124,7 @@ def _launch_governed_canonical_readonly(
         if sub_res.is_dir():
             launch_cwd = sub_res
     if client != "agy":
-        gov_root = Path(os.environ.get("AGENT_TOOLCHAIN_GOVERNANCE_DIR") or (Path.home() / ".local/state/agent-toolchain/governance/v1"))
-        matrix = adapters.build_seven_capability_client_matrix(gov_root)
-        c_status = (
-            (matrix.get(client) or {})
-            .get("capabilities", {})
-            .get("canonical_readonly", {})
-            .get("verification_status")
-        )
-        if c_status != "e2e_verified" and not getattr(config, "allow_pending_client_launch", False):
-            raise SessionError(
-                "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH",
-                f"client {client!r} canonical-readonly launch is pending acceptance; adapter code is implemented and awaits real-client L4 verification",
-                extra={"client": client, "status": "pending_acceptance", "adapter_implemented": True},
-            )
+        _require_verified_launch(client, "canonical-readonly", "CLIENT_UNSUPPORTED_FOR_CANONICAL_LAUNCH")
         resolved_outbox_pending: Path | None = None
         if outbox_dir is not None:
             try:
@@ -1599,7 +1573,7 @@ def run_session(
 
 
 _SUBCOMMAND_VERBS = frozenset(
-    {"readiness", "admit", "launch", "task", "grant", "deliver", "clients", "coordination"}
+    {"readiness", "admit", "launch", "task", "grant", "deliver", "clients", "coordination", "accept-codex-research"}
 )
 
 
@@ -1630,6 +1604,10 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-session", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"agent-session {TOOL_VERSION}")
     sub = parser.add_subparsers(dest="verb", required=True)
+
+    p_accept = sub.add_parser("accept-codex-research", help="host-only fixed Codex RWS acceptance probes")
+    p_accept.add_argument("--run-id", required=True)
+    p_accept.add_argument("--drive-grant-id", required=True)
 
     p_ready = sub.add_parser("readiness", help="read-only end-to-end admission & delivery readiness check")
     _add_admission_flags(p_ready)
@@ -1898,6 +1876,13 @@ def _dispatch_subcommand(
     gcfg = gov_config if gov_config is not None else delivery.GovernanceConfig(storage=scfg.storage)
 
     try:
+        if args.verb == "accept-codex-research":
+            from . import codex_acceptance
+
+            res = codex_acceptance.run(gcfg, args.run_id, args.drive_grant_id)
+            print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+            return 0 if res["ok"] else 2
+
         if args.verb == "clients":
             print(
                 json.dumps(

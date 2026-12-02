@@ -2,7 +2,7 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.4.6**.
+Current source version: **1.4.7**.
 
 ## Overview
 
@@ -14,6 +14,55 @@ Current source version: **1.4.6**.
 - **`research-workspace`**: Manages formal `research-workspace/v1` isolated off-repo research workspaces, host-signed `research-policy/v1` authorization policies (`policy register/inspect/list/revoke`), and autonomous end-to-end `research-job/v1` job lifecycle orchestration (`job submit/run/status/recover/cancel/result/list`). Backed by host-only `0600` HMAC authority, hash-chained audit logs, streaming audited read-only input snapshots (up to policy-bounded 128 MiB single file / 512 MiB total with overlapping-window secret scanning and strict public X.509 `.pem` verification while hard-refusing private keys), host-verified public intermediate TLS CA injection, fail-closed `/usr/bin/bwrap` `--tmpfs /` + `--unshare-net` execution with Worktree Controller `host-execution` admission, binary-framed streaming AF_UNIX `public-data` egress (up to 128 MiB with SHA-256 verification), automatic independent Drive folder creation & Folder-ID binding, bounded single-AGY continuation and crash recovery, overwrite-refusing Drive delivery with partial-failure reconciliation and remote Size + MD5 readback, and post-archive `0500`/`0400` sealing.
 - **`agent-session`**: Unified task admission, readiness, three-mode session router (`canonical-readonly`, `managed-worktree`, `research-workspace`), reusable scoped Drive target grant registry (`drive-grant/v1`), cross-mode controlled artifact delivery, and legacy-session artifact recovery (`task-admission/v1`, `artifact-delivery/v1`). Enforces fixed launch-time isolation, fail-closed AGY hook/protocol/version preflight, single active research session slot per workspace, guarded `canonical-readonly` outbox fencing and strictly whitelisted `research-workspace job` submission without relaxing canonical guard, `PR_SET_PDEATHSIG(SIGKILL)` + PGID lifecycle control, Model-Only HTTP CONNECT egress, `/proc`-lineage + cmdline HMAC session bindings, idempotent lost-receipt recovery with remote Size + MD5 readback, and hard refusal of forbidden clients (`qoder-cn`). Note: outer AGY isolation is a cooperative fence on a trusted AGY client paired with kernel-isolated `/usr/bin/bwrap` inner execution (not full kernel isolation of the outer AGY process itself) and must not be extended to untrusted clients.
 
+## Long-running child agents
+
+`agent-child` runs an authorized command in a transient systemd user service (systemd 254+
+on Linux). The service manager owns the child. An observer such as Monitor can time out
+and reconnect by name while the same job continues.
+
+```bash
+agent-child start example-01 --cwd "$PWD" -- /bin/sh -c 'sleep 5; exit 3'
+agent-child status example-01
+agent-child logs example-01 40
+agent-child wait example-01
+```
+
+Here `wait` prints `result=exit-code code=exited status=3`. Its own exit code reports whether
+it found the result. `agent-child stop example-01` explicitly stops a running unit.
+Use a unique name for each concurrent run. A later successful start with the same name replaces
+the previous result. `ExecStopPost` atomically writes the result under
+`${XDG_STATE_HOME:-$HOME/.local/state}/agent-child/<name>.result` before systemd collects the unit.
+The launcher forwards PATH, HOME, LANG and upper/lowercase HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and
+NO_PROXY by name. Supply command arguments after `--`. The child uses the host user manager and
+the existing client's permission settings. Host-only AT operations require a separate host terminal.
+See the [child launch skill](skills/agent-child/SKILL.md). To run the host integration test
+with a disposable service and a short Python command, run this from the checkout:
+
+```sh
+AT_TEST_AGENT_CHILD_SYSTEMD=1 python3 -B -m unittest discover -s tests -p test_agent_child.py
+```
+
+## Codex research acceptance
+
+From a host terminal, supply a unique run ID and a registered test delivery grant permitting
+Codex research and host adoption of the generated file.
+
+```sh
+agent-session accept-codex-research --run-id native-01 --drive-grant-id research-test
+```
+
+The command reserves a fresh offline workspace and runs the installed Codex CLI inside bwrap
+with a loopback Responses fixture and a scoped test hook. The probes check computation, read
+and write denials, an immutable input, blocked network access and a rejected escalation. The
+host seals the resulting synthetic artifact, uploads it under the run-specific directory and
+verifies its remote size and MD5. The command archives the workspace and stores the observations
+under `clients.codex.research_workspace_attempt` in the governance receipt.
+
+Version 1.4.7 returns exit 2 with `CODEX_RESEARCH_GUARD_UNAVAILABLE` even when all fixture
+checks pass. Codex 0.172.0 continues a tool call on some hook errors. Production support
+requires a mandatory executor boundary plus authenticated model-only egress and a live
+acceptance run through that same path. [Codex hook semantics](https://developers.openai.com/codex/hooks/)
+
 ## Requirements
 
 - **Python**: `>=3.12,<3.15` (pure Python standard library only; zero runtime dependencies).
@@ -24,13 +73,13 @@ Current source version: **1.4.6**.
 Install from a built wheel or source checkout:
 
 ```bash
-uv tool install 'coding-agent-toolchain==1.4.1'
+uv tool install 'coding-agent-toolchain==1.4.7'
 ```
 
 Or using `pip`:
 
 ```bash
-pip install 'coding-agent-toolchain==1.4.1'
+pip install 'coding-agent-toolchain==1.4.7'
 ```
 
 From a local source checkout, thin executable wrappers are available directly at the repository root:
@@ -41,6 +90,7 @@ From a local source checkout, thin executable wrappers are available directly at
 ./wc-deliver --version
 ./research-workspace --version
 ./agent-session --version
+./agent-child --version
 ```
 
 ## Quick Start
