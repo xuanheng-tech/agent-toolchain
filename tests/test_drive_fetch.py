@@ -359,7 +359,16 @@ class DriveFetchTests(unittest.TestCase):
         rw_bin = bin_dir / "research-workspace"
         rw_bin.touch(mode=0o700)
         units = self.home / "units"
-        jobs.install_job_dispatcher(config, unit_dir=units, rw_bin=rw_bin, enable=False)
+        proxy = {"HTTPS_PROXY": "http://127.0.0.1:7894", "NO_PROXY": "localhost"}
+        with mock.patch.dict(os.environ, proxy, clear=False):
+            for name in ("HTTP_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+                os.environ.pop(name, None)
+            jobs.install_job_dispatcher(config, unit_dir=units, rw_bin=rw_bin, enable=False)
+        for unit in ("agent-toolchain-drive-fetch.service", "agent-toolchain-research-jobs.service"):
+            body = (units / unit).read_text()
+            self.assertIn('Environment="HTTPS_PROXY=http://127.0.0.1:7894"', body)
+            self.assertIn('Environment="NO_PROXY=localhost"', body)
+            self.assertNotIn("HTTP_PROXY=", body.replace("HTTPS_PROXY=", ""))
         path = (units / "agent-toolchain-drive-fetch.path").read_text()
         service = (units / "agent-toolchain-drive-fetch.service").read_text()
         self.assertIn(

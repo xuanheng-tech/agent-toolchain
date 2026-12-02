@@ -4,6 +4,8 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+- `research-workspace job install-dispatcher` writes the installing terminal's proxy variables into the fetch and job/delivery service units. systemd user services do not inherit them, so Drive reads previously timed out without a hand-written drop-in.
+
 ## 1.4.8 - 2026-12-02
 
 - Added `agent-session fetch request/status/list` for session-scoped, host-dispatched Drive reads. Read-only grants authorize a pinned folder subtree and optional exact files. The worker verifies parent IDs, enforces byte limits and publishes content hashes and Google Docs export metadata with the inbox path.

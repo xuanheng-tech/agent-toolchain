@@ -52,6 +52,18 @@ JOB_CONTRACT = "research-job/v1"
 DISPATCHER_UNIT_MARKER = "# Managed by Agent Toolchain Research Jobs v1\n"
 DISPATCHER_PATH_UNIT = "agent-toolchain-research-jobs.path"
 DISPATCHER_SERVICE_UNIT = "agent-toolchain-research-jobs.service"
+# Host services reach Drive through the installing user's proxy; systemd user units do not
+# inherit the terminal environment, so the installer records it explicitly.
+DISPATCHER_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                        "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
+def _dispatcher_proxy_environment() -> str:
+    return "".join(
+        f"Environment={_unit_quote_arg(f'{name}={os.environ[name]}')}\n"
+        for name in DISPATCHER_PROXY_ENV
+        if os.environ.get(name)
+    )
 TERMINAL_DISPATCH_STATES = frozenset(
     {"VERIFIED_DELIVERED", "COMPLETE", "FAILED", "DELIVERY_FAILED", "CANCELLED"}
 )
@@ -4082,12 +4094,14 @@ def install_job_dispatcher(
     exec_deliveries_argv = " ".join(
         _unit_quote_arg(tok) for tok in (str(as_exe), "deliver", "dispatch-pending", "--json")
     )
+    proxy_env = _dispatcher_proxy_environment()
     service_unit = (
         f"{DISPATCHER_UNIT_MARKER}"
         "[Unit]\n"
         "Description=Agent Toolchain Research Jobs & Controlled Deliveries fixed host dispatcher\n\n"
         "[Service]\n"
         "Type=oneshot\n"
+        f"{proxy_env}"
         f"ExecStart={exec_jobs_argv}\n"
         f"ExecStart={exec_deliveries_argv}\n"
         "UMask=0077\n"
@@ -4104,7 +4118,7 @@ def install_job_dispatcher(
         ),
         fetch_service: (
             f"{DISPATCHER_UNIT_MARKER}[Unit]\nDescription=Fetch authorized Drive files\n\n"
-            f"[Service]\nType=oneshot\nExecStart={fetch_command}\nUMask=0077\n"
+            f"[Service]\nType=oneshot\n{proxy_env}ExecStart={fetch_command}\nUMask=0077\n"
         ),
         DISPATCHER_PATH_UNIT: path_unit,
         DISPATCHER_SERVICE_UNIT: service_unit,
