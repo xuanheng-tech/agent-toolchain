@@ -203,7 +203,7 @@ The repository carries `toolchain_compatibility.json` (`toolchain_contract_versi
 | `context-loader` | `1.4.1` | `4` |
 | `snapshot-runner` | `2.7.2` | `5` |
 | `git-finalizer` | `2.1.2` | `11` |
-| `worktree-controller` | external runtime through `1.41.1` | CLI `37..64`, storage `4..5`, adapter `3` |
+| `worktree-controller` | external runtime through `1.41.3` | CLI `37..64`, storage `4..5`, adapter `3` |
 
 ## Development
 
