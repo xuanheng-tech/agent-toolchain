@@ -2,7 +2,13 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
-## Unreleased
+## 1.4.9 - 2026-12-03
+
+- Run the Codex research client and all its tool processes inside the registered bwrap
+  workspace, with a scoped inference socket, isolated client home and fail-closed research hook.
+- Bind research launch to host acceptance of the installed Codex version. Acceptance now
+  checks kernel denials, a separate live model turn, verified delivery and archival.
+  Codex jobs use their signed policy and the confined session for each segment.
 
 - `research-workspace job install-dispatcher` writes the installing terminal's proxy variables into the fetch and job/delivery service units. systemd user services do not inherit them, so Drive reads previously timed out without a hand-written drop-in.
 

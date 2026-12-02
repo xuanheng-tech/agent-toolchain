@@ -2,7 +2,7 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.4.8**.
+Current source version: **1.4.9**.
 
 ## Overview
 
@@ -51,17 +51,37 @@ Codex research and host adoption of the generated file.
 agent-session accept-codex-research --run-id native-01 --drive-grant-id research-test
 ```
 
-The command reserves a fresh offline workspace and runs the installed Codex CLI inside bwrap
-with a loopback Responses fixture and a scoped test hook. The probes check computation, read
-and write denials, an immutable input, blocked network access and a rejected escalation. The
-host seals the resulting synthetic artifact, uploads it under the run-specific directory and
-verifies its remote size and MD5. The command archives the workspace and stores the observations
-under `clients.codex.research_workspace_attempt` in the governance receipt.
+The command uses synthetic inputs in a single-use research workspace. A scripted native
+Codex run checks the hook and permission decisions. An independent process-level check in
+the same mount namespace verifies that a sealed host fixture is absent and a registered
+input is read-only after a callback failure. The host then removes the generated artifact.
+A second native Codex run uses the production model transport to recreate the challenge.
+The host checks the bytes, verifies the test Drive delivery and archives the workspace
+before recording the accepted client version and network profile. Check the result with `agent-session clients`.
 
-Version 1.4.7 returns exit 2 with `CODEX_RESEARCH_GUARD_UNAVAILABLE` even when all fixture
-checks pass. Codex 0.172.0 continues a tool call on some hook errors. Production support
-requires a mandatory executor boundary plus authenticated model-only egress and a live
-acceptance run through that same path. [Codex hook semantics](https://developers.openai.com/codex/hooks/)
+The production launcher runs Codex CLI 0.173.0 or later and its children in the workspace
+bwrap namespace. The work directory is writable, staged inputs are read-only, the client
+gets a temporary CODEX_HOME, and network access follows the registered workspace profile.
+The research hook uses the synchronous `onFailure = "block"` setting. The host must
+provide a dedicated authenticated inference gateway at
+`/run/user/<uid>/agent-toolchain/codex-responses.sock`. Its contract is HTTP Responses
+inference only, with upstream credentials held by the gateway and remote tools disabled.
+The sandbox connects to this socket through namespace-local loopback. General proxies,
+shell services and Codex app-server control sockets have a different protocol and authority.
+An unavailable gateway or a changed Codex version requires host attention. An offline
+fixture cannot authorize production. [Codex gateway configuration](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway)
+
+For `public-data`, pass `--network-profile public-data` to acceptance. The broker binds a reserved test domain. The native client must receive its denied-domain response through the workspace data socket. Codex 0.173.0 on Linux denied this socket in the native tool sandbox in testing. An offline receipt only enables offline workspaces.
+
+After a successful host acceptance for the requested profile, launch a workspace registered to Codex:
+
+```sh
+agent-session --mode research-workspace --client codex --workspace-id "$workspace_id"
+```
+
+For a single turn, append `-- "your prompt"`. The default model is `gpt-6.2-astra` with
+`xhigh` effort. Signed research jobs use their declared model and effort. Job execution
+also checks the signed policy and uses the same confined launcher for every segment.
 
 ## Requirements
 
@@ -73,13 +93,13 @@ acceptance run through that same path. [Codex hook semantics](https://developers
 Install from a built wheel or source checkout:
 
 ```bash
-uv tool install 'coding-agent-toolchain==1.4.8'
+uv tool install 'coding-agent-toolchain==1.4.9'
 ```
 
 Or using `pip`:
 
 ```bash
-pip install 'coding-agent-toolchain==1.4.8'
+pip install 'coding-agent-toolchain==1.4.9'
 ```
 
 From a local source checkout, thin executable wrappers are available directly at the repository root:

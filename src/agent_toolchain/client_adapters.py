@@ -53,12 +53,9 @@ CLIENT_ADAPTER_CONTRACT = "client-adapters/v1"
 CLIENT_ADAPTER_SCHEMA_VERSION = 1
 
 SUPPORTED_MODES = ("canonical-readonly", "managed-worktree", "research-workspace")
-# Codex 0.172.0 records a failed PreToolUse handler without blocking the call.
-CODEX_GUARD_LIMIT = (
-    "Codex PreToolUse cannot enforce mandatory isolation on handler failure; "
-    "bind a kernel-confined tool executor and authenticated model-only transport "
-    "to the production session before accepting this mode"
-)
+CODEX_RWS_BOUNDARY = "codex-outer-bwrap-responses-v1"
+CODEX_GUARD_LIMIT = "Codex requires host acceptance of the outer bwrap boundary and authenticated model-only transport"
+
 
 TRUSTED_CLIENTS = ("agy", "claude", "codex", "grok")
 FORBIDDEN_CLIENTS = frozenset({"qoder-cn"})
@@ -916,6 +913,27 @@ def load_verified_acceptance_receipts(governance_root: Path | None = None) -> di
         return {}
 
 
+def accepted_codex_version(governance_root: Path | None = None, network_profile: str | None = None) -> str | None:
+    clients = load_verified_acceptance_receipts(governance_root).get("clients", {})
+    codex = clients.get("codex", {}) if isinstance(clients, dict) else {}
+    if not isinstance(codex, dict) or codex.get("e2e_verified") is not True:
+        return None
+    profiles = codex.get("research_workspace_profiles", {})
+    if not isinstance(profiles, dict) or "research-workspace" not in codex.get("verified_modes", []):
+        return None
+    for profile in ([network_profile] if network_profile else ["offline", "public-data"]):
+        attempt = profiles.get(profile)
+        if (
+            isinstance(attempt, dict)
+            and attempt.get("network_profile") == profile
+            and attempt.get("boundary") == CODEX_RWS_BOUNDARY
+            and attempt.get("status") == "e2e_verified"
+            and attempt.get("authenticated_model_egress") == "passed"
+        ):
+            return attempt.get("client_version")
+    return None
+
+
 def build_seven_capability_client_matrix(
     governance_root: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
@@ -930,6 +948,8 @@ def build_seven_capability_client_matrix(
     """
     receipts = load_verified_acceptance_receipts(governance_root)
     verified_clients = receipts.get("clients") if isinstance(receipts.get("clients"), dict) else {}
+
+    rws_status = "e2e_verified" if accepted_codex_version(governance_root) else "pending_acceptance"
 
     def _mode_verification(client_id: str, mode_key: str, default_status: str) -> str:
         c_rec = verified_clients.get(client_id)
@@ -1051,8 +1071,8 @@ def build_seven_capability_client_matrix(
             "display_name": "Codex CLI",
             "trust_tier": "trusted_pending_acceptance",
             "adapter_implemented": True,
-            "verification_status": "pending_acceptance",
-            "outer_client_kernel_isolated": False,
+            "verification_status": rws_status,
+            "outer_client_kernel_isolated": True,
             "inner_compute_boundary": "bwrap_unshare_all_net",
             "capabilities": {
                 "canonical_readonly": {
@@ -1066,9 +1086,9 @@ def build_seven_capability_client_matrix(
                     "enforcement": "worktree-session + codex-worktree-hook + Controller writer lease",
                 },
                 "research_workspace": {
-                    "adapter_implemented": False,
-                    "verification_status": "pending_acceptance",
-                    "enforcement": CODEX_GUARD_LIMIT,
+                    "adapter_implemented": True,
+                    "verification_status": rws_status,
+                    "enforcement": CODEX_RWS_BOUNDARY,
                 },
                 "research_jobs": {
                     "adapter_implemented": True,

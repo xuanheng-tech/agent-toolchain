@@ -1608,6 +1608,7 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="verb", required=True)
 
     p_accept = sub.add_parser("accept-codex-research", help="host-only fixed Codex RWS acceptance probes")
+    p_accept.add_argument("--network-profile", choices=("offline", "public-data"), default="offline")
     p_accept.add_argument("--run-id", required=True)
     p_accept.add_argument("--drive-grant-id", required=True)
 
@@ -1885,7 +1886,7 @@ def _dispatch_subcommand(
         if args.verb == "accept-codex-research":
             from . import codex_acceptance
 
-            res = codex_acceptance.run(gcfg, args.run_id, args.drive_grant_id)
+            res = codex_acceptance.run(gcfg, args.run_id, args.drive_grant_id, args.network_profile)
             print(json.dumps(res, ensure_ascii=False, sort_keys=True))
             return 0 if res["ok"] else 2
 
@@ -1895,7 +1896,7 @@ def _dispatch_subcommand(
                     {
                         "ok": True,
                         "command": "clients",
-                        "clients": delivery.client_compatibility_matrix(),
+                        "clients": delivery.client_compatibility_matrix(gcfg.governance_root),
                         "seven_capability_matrix": adapters.build_seven_capability_client_matrix(
                             gcfg.governance_root
                         ),

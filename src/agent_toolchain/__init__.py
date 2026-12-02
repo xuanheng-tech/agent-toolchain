@@ -3,6 +3,6 @@
 from __future__ import annotations
 
 TOOL_NAME = "agent-toolchain"
-__version__ = "1.4.8"
+__version__ = "1.4.9"
 
 __all__ = ["TOOL_NAME", "__version__"]

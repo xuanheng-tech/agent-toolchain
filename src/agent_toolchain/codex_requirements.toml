@@ -1,0 +1,12 @@
+allow_managed_hooks_only = true
+
+[features]
+hooks = true
+
+[[hooks.PreToolUse]]
+matcher = "*"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/usr/bin/python3 -I /work/runtime/codex_runtime.py hook"
+onFailure = "block"

@@ -654,8 +654,11 @@ def _resolve_git_head_oid(repo_path: Path, ref: str = "HEAD") -> str:
 # ---------------------------------------------------------------------------
 
 
-def client_compatibility_matrix() -> dict[str, dict[str, Any]]:
+def client_compatibility_matrix(governance_root: Path | None = None) -> dict[str, dict[str, Any]]:
     """Authoritative cross-client capability & trust-tier matrix."""
+    from .client_adapters import accepted_codex_version
+
+    codex_ready = bool(accepted_codex_version(governance_root))
     return {
         "agy": {
             "client_id": "agy",
@@ -675,15 +678,15 @@ def client_compatibility_matrix() -> dict[str, dict[str, Any]]:
         "codex": {
             "client_id": "codex",
             "trust_tier": "trusted_pending_acceptance",
-            "research_workspace_launch": "pending_acceptance",
+            "research_workspace_launch": "supported" if codex_ready else "pending_acceptance",
             "canonical_readonly_launch": "pending_acceptance",
             "managed_worktree_launch": "supported",
             "nexus_coordination_write": "supported_via_managed_worktree",
             "artifact_delivery_bridge": "host_only_managed_worktree",
-            "required_hook": "~/.codex/hooks.json (managed-worktree); isolated research guard unavailable",
+            "required_hook": "~/.codex/hooks.json (managed-worktree); session-managed research hook and outer bwrap",
             "notes": (
-                "Managed worktree and Nexus coordination supported via worktree-session; isolated "
-                "research-workspace and guarded canonical-readonly launches remain disabled until independent acceptance."
+                "Managed worktree and Nexus coordination supported via worktree-session; research "
+                "requires host acceptance of the outer bwrap profile. Canonical-readonly is pending."
             ),
         },
         "claude": {
@@ -731,8 +734,8 @@ def client_compatibility_matrix() -> dict[str, dict[str, Any]]:
     }
 
 
-def evaluate_client_mode_support(client_id: str, mode: str) -> dict[str, Any]:
-    matrix = client_compatibility_matrix()
+def evaluate_client_mode_support(client_id: str, mode: str, governance_root: Path | None = None) -> dict[str, Any]:
+    matrix = client_compatibility_matrix(governance_root)
     entry = matrix.get(client_id)
     if entry is None or entry["trust_tier"] == "untrusted_isolated_forbidden":
         return {
@@ -1831,14 +1834,20 @@ def evaluate_readiness(
 
     # 1. Client capability check (never silently enable unaccepted or forbidden clients).
     client_eval = (
-        evaluate_client_mode_support(client_id, selected_mode)
+        evaluate_client_mode_support(client_id, selected_mode, config.governance_root)
         if selected_mode is not None
-        else evaluate_client_mode_support(client_id, "research-workspace")
+        else evaluate_client_mode_support(client_id, "research-workspace", config.governance_root)
     )
     if not client_eval["allowed"]:
         research_blockers.append(
             {"code": str(client_eval["code"]), "reason": str(client_eval["reason"])}
         )
+
+    if client_id == "codex" and selected_mode == "research-workspace" and client_eval["allowed"]:
+        from .client_adapters import accepted_codex_version
+
+        if not accepted_codex_version(config.governance_root, network_profile):
+            research_blockers.append({"code": "CODEX_RESEARCH_GUARD_UNAVAILABLE", "reason": f"{network_profile} awaits host acceptance"})
 
     # 2. Isolation & hook readiness (fail-closed if bwrap or AGY guard hook is broken).
     isolation_checks: dict[str, Any] = {"bwrap_ok": None, "agy_preflight_ok": None}

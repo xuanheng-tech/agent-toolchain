@@ -2555,10 +2555,11 @@ def _spawn_detached_supervised_command(
             os.close(rc_r)
 
 
-def _invoke_isolated_agy_segment(
+def _invoke_isolated_segment(
     config: JobStorageConfig,
     *,
     workspace_id: str,
+    client_id: str,
     job_id: str,
     segment_index: int,
     prompt_text: str,
@@ -2566,20 +2567,28 @@ def _invoke_isolated_agy_segment(
     effort: str | None,
     timeout_seconds: int,
 ) -> tuple[int, str, str]:
-    client_args = [
-        "--disable-slash-commands",
-        "--mode",
-        "accept-edits",
-        "--output-format",
-        "json",
-        "--print-timeout",
-        f"{int(timeout_seconds)}s",
-    ]
-    if model:
-        client_args.extend(["--model", model])
-    if effort:
-        client_args.extend(["--effort", effort])
-    client_args.extend(["--print", prompt_text])
+    if client_id == "codex":
+        client_args = []
+        if model:
+            client_args.extend(["--model", model])
+        if effort:
+            client_args.extend(["--effort", effort])
+        client_args.extend(["--", prompt_text])
+    else:
+        client_args = [
+            "--disable-slash-commands",
+            "--mode",
+            "accept-edits",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            f"{int(timeout_seconds)}s",
+        ]
+        if model:
+            client_args.extend(["--model", model])
+        if effort:
+            client_args.extend(["--effort", effort])
+        client_args.extend(["--print", prompt_text])
 
     if config.session_launcher is not None:
         return config.session_launcher(
@@ -2603,7 +2612,7 @@ def _invoke_isolated_agy_segment(
         "--workspace-id",
         workspace_id,
         "--client",
-        "agy",
+        client_id,
         "--session-id",
         f"{job_id}-s{segment_index}-{secrets.token_hex(3)}",
         "--",
@@ -2867,9 +2876,21 @@ def _deliver_job_artifacts(
 # ---------------------------------------------------------------------------
 
 
-def _require_job_executor(record: dict[str, Any]) -> None:
-    if record["request"]["client_id"] == "codex":
+def _require_job_executor(config: JobStorageConfig, record: dict[str, Any]) -> None:
+    if record["request"]["client_id"] != "codex":
+        return
+    version = client_adapters.accepted_codex_version(
+        config.governance_root or config.ws_config.governance_root, record["request"]["network_profile"]
+    )
+    if not version:
         raise JobError("CODEX_RESEARCH_GUARD_UNAVAILABLE", client_adapters.CODEX_GUARD_LIMIT)
+    try:
+        rw.codex_model_socket()
+        current = subprocess.check_output([str(rw.resolve_codex_client()), "--version"], text=True, timeout=10)
+    except rw.WorkspaceError as exc:
+        raise JobError(exc.code, exc.reason) from exc
+    if current.strip() != version:
+        raise JobError("CODEX_VERSION_CHANGED", "repeat host acceptance of the installed Codex version")
 
 
 def run_job(
@@ -2895,7 +2916,7 @@ def run_job(
         _assert_caller_authorized_for_job(caller, policy=policy, task_id=record["task_id"], action="run")
         if record["state"] == "VERIFIED_DELIVERED":
             return {"ok": True, "command": "job run", "already_delivered": True, "job": record}
-        _require_job_executor(record)
+        _require_job_executor(config, record)
         active_orch = record.get("active_orchestrator")
         if active_orch is not None:
             if rw.is_process_identity_alive(active_orch):
@@ -3221,8 +3242,9 @@ def run_job(
                 checkpoint = _read_optional_work_json(work_dir, ".job_checkpoint.json")
                 worker_prompt = _build_worker_prompt(record, seg_idx, checkpoint)
                 started_at = _now_iso()
-                rc, stdout_txt, stderr_txt = _invoke_isolated_agy_segment(
+                rc, stdout_txt, stderr_txt = _invoke_isolated_segment(
                     config,
+                    client_id=req["client_id"],
                     workspace_id=record["workspace_id"],
                     job_id=job_id,
                     segment_index=seg_idx,
@@ -3797,7 +3819,7 @@ def request_host_dispatch(
                 "dispatched_to_host_worker": False,
                 "job": record,
             }
-        _require_job_executor(record)
+        _require_job_executor(config, record)
         active_orch = record.get("active_orchestrator")
         if active_orch is not None:
             if rw.is_process_identity_alive(active_orch):

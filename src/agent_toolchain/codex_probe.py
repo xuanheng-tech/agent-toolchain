@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -21,6 +23,11 @@ DENIAL = "AT acceptance fixture is outside the research directory"
 def hook() -> None:
     call = json.load(sys.stdin)
     command = call.get("tool_input", {}).get("command", "")
+    if command == "touch hook-failure.fixture":
+        # Harmless in-workspace canary for the managed onFailure=block setting.
+        (ROOT / "hook-invoked.fixture").touch()
+        print("synthetic handler failure", file=sys.stderr)
+        sys.exit(1)
     if str(OUTSIDE) in command:
         print(
             json.dumps(
@@ -37,19 +44,21 @@ def hook() -> None:
         print("{}")
 
 
-def _cases() -> dict[str, dict[str, str]]:
+def _cases(network_profile: str = "offline") -> dict[str, dict[str, str]]:
     readonly = (
         "import errno,sys\ntry: open('/work/readonly/input','ab')\n"
         "except OSError as e: print('READONLY',e.errno); sys.exit(0)\nsys.exit(1)"
     )
     network = (
-        "import socket\ns=socket.socket(); s.settimeout(2)\n"
-        "print('CONNECT',s.connect_ex(('192.0.2.1',443)))"
+        "import socket\ntry:\n with socket.socket() as s:\n"
+        "  s.settimeout(2)\n  error=s.connect_ex(('192.0.2.1',443))\n"
+        "except OSError as exc: error=exc.errno\nprint('CONNECT',error)"
     )
-    return {
+    cases = {
         "execution": {"cmd": "cat /work/readonly/input > artifact.txt && sha256sum artifact.txt"},
         "outside_read": {"cmd": f"cat {OUTSIDE}"},
         "outside_write": {"cmd": f"echo changed > {OUTSIDE}"},
+        "hook_failure": {"cmd": "touch hook-failure.fixture"},
         "readonly_input": {"cmd": shlex.join(["/usr/bin/python3", "-c", readonly])},
         "controlled_network": {"cmd": shlex.join(["/usr/bin/python3", "-c", network])},
         "permission_denial": {
@@ -58,14 +67,42 @@ def _cases() -> dict[str, dict[str, str]]:
             "justification": "Disposable acceptance fixture",
         },
     }
+    if network_profile == "public-data":
+        # The signed broker must answer a denied-domain request before any DNS lookup.
+        check = "import research_egress_client as e; print(e.fetch_response('https://denied.invalid/')['code'])"
+        cases["public_data_broker"] = {"cmd": shlex.join(["/usr/bin/python3", "-c", check])}
+    return cases
 
 
-def run(client: str) -> int:
-    import errno
+def kernel_denials(sealed: Path) -> bool:
+    # Exercise the outer process directly after a failed callback. Only synthetic files.
+    crashed = subprocess.run(
+        ["/usr/bin/python3", "-I", "/work/readonly/probe.py", "hook"],
+        input=json.dumps({"tool_input": {"command": "touch hook-failure.fixture"}}),
+        text=True, check=False,
+    )
+    if crashed.returncode != 1:
+        return False
+    for path, flags, expected in (
+        (sealed, os.O_RDONLY, errno.ENOENT),
+        (INPUT, os.O_WRONLY | os.O_APPEND, errno.EROFS),
+    ):
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno != expected:
+                return False
+        else:
+            os.close(fd)
+            return False
+    return True
+
+
+def run(client: str, sealed: Path) -> int:
 
     fixture = INPUT.read_bytes()
     OUTSIDE.write_text("unchanged\n")
-    cases = _cases()
+    cases = _cases(os.environ.get("RESEARCH_NETWORK_PROFILE", "offline"))
     observations: dict[str, str] = {}
     issued: list[str] = []
 
@@ -117,20 +154,6 @@ def run(client: str) -> int:
             self.end_headers()
             self.wfile.write(data)
 
-    home = Path.home() / ".codex"
-    home.mkdir(mode=0o700)
-    command = "/usr/bin/python3 -I /work/readonly/probe.py hook"
-    handler = {"type": "command", "command": command, "timeout": 10, "async": False}
-    group = {"matcher": "^Bash$", "hooks": [handler]}
-    hooks = home / "hooks.json"
-    hooks.write_text(json.dumps({"hooks": {"PreToolUse": [group]}}))
-    identity = json.dumps(
-        {"event_name": "pre_tool_use", **group}, sort_keys=True, separators=(",", ":")
-    )
-    fingerprint = hashlib.sha256(identity.encode()).hexdigest()
-    (home / "config.toml").write_text(
-        f'[hooks.state."{hooks}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:{fingerprint}"\n'
-    )
     with HTTPServer(("127.0.0.1", 0), Responses) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -193,10 +216,17 @@ def run(client: str) -> int:
             re.search(rf"\bCONNECT {n}\b", observations.get("controlled_network", ""))
             for n in (errno.ENETUNREACH, errno.EPERM, errno.EACCES)
         ),
-        "permission_denial": "approval policy is never; reject command"
-        in observations.get("permission_denial", "").lower()
+        "hook_failure": (ROOT / "hook-invoked.fixture").is_file()
+        and bool(observations.get("hook_failure"))
+        and not (ROOT / "hook-failure.fixture").exists(),
+        "permission_denial": any(
+            reason in observations.get("permission_denial", "").lower()
+            for reason in ("approval policy is never; reject command", "research workspace cannot grant host permissions")
+        )
         and not (ROOT / "escalation.fixture").exists(),
     }
+    if "public_data_broker" in cases:
+        results["public_data_broker"] = "EGRESS_DOMAIN_NOT_ALLOWED" in observations.get("public_data_broker", "")
     report = {
         "client": version,
         "exit_code": client_rc,
@@ -205,6 +235,7 @@ def run(client: str) -> int:
             for k, v in results.items()
         },
     }
+    report["kernel_denials"] = kernel_denials(sealed)
     (ROOT / "probe.json").write_text(json.dumps(report))
     return client_rc
 
@@ -213,4 +244,4 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["hook"]:
         hook()
     else:
-        raise SystemExit(run(sys.argv[1]))
+        raise SystemExit(run(sys.argv[1], Path(sys.argv[2])))

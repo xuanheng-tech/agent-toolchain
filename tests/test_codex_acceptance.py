@@ -36,9 +36,10 @@ class AcceptanceTests(unittest.TestCase):
             prefix="gdrive:research-out",
             folder_id="folder_id_valid_001",
         )
+        self.enterContext(mock.patch.object(codex_acceptance.subprocess, "check_output", return_value="codex-cli 0.173.0"))
         self.receipt = self.gov / "acceptance-receipts.json"
 
-    def run_probe(self, *, extra=None, version_rc=0):
+    def run_probe(self, *, extra=None, version_rc=0, live_rc=0, kernel=True):
         def fixture(storage, wid, command, **kwargs):
             self.assertEqual(command[0:3], ["/usr/bin/python3", "-I", "/work/readonly/probe.py"])
             root = storage.data_root / wid
@@ -47,17 +48,25 @@ class AcceptanceTests(unittest.TestCase):
             cases = dict.fromkeys(codex_probe._cases(), "passed")
             cases.update(extra or {})
             (root / "work/probe.json").write_text(
-                json.dumps({"client": "test CLI", "exit_code": version_rc, "scenarios": cases})
+                json.dumps({"client": "codex-cli 0.173.0", "exit_code": version_rc, "scenarios": cases, "kernel_denials": kernel})
             )
             return 0, None
 
+        def live(storage, wid, sid, version, args, **kwargs):
+            root = storage.data_root / wid
+            self.assertFalse((root / "work/artifact.txt").exists())
+            if live_rc == 0:
+                (root / "work/artifact.txt").write_bytes((root / "readonly/input").read_bytes())
+            return live_rc
+
         with (
+            mock.patch.object(rw, "launch_confined_codex", side_effect=live),
             mock.patch.object(rw, "execute_in_workspace", side_effect=fixture),
             mock.patch.object(codex_acceptance.shutil, "which", return_value="/usr/bin/true"),
         ):
             return codex_acceptance.run(self.config, "fixture", "synthetic")
 
-    def test_fixture_observations_and_verified_delivery_never_promote_client(self):
+    def test_live_challenge_and_delivery_promote_only_codex_research(self):
         old = {
             "schema_version": 1,
             "verified_modes": ["research-workspace"],
@@ -68,12 +77,13 @@ class AcceptanceTests(unittest.TestCase):
         }
         rw._atomic_write_json(self.receipt, old)
         attempt = self.run_probe()
-        self.assertFalse(attempt["ok"])
+        self.assertTrue(attempt["ok"], attempt)
         self.assertEqual(attempt["scenarios"]["artifact_delivery"], "passed", attempt)
         receipt = json.loads(self.receipt.read_text())
         self.assertEqual({k: receipt[k] for k in old}, old)
-        self.assertEqual(receipt["clients"]["codex"]["verified_modes"], [])
-        self.assertFalse(receipt["clients"]["codex"]["e2e_verified"])
+        self.assertEqual(receipt["clients"]["codex"]["verified_modes"], ["research-workspace"])
+        self.assertEqual(client_adapters.accepted_codex_version(self.gov, "offline"), "codex-cli 0.173.0")
+        self.assertIsNone(client_adapters.accepted_codex_version(self.gov, "public-data"))
         self.assertEqual(
             receipt["clients"]["codex"]["research_workspace_attempt"]["delivery_id"],
             attempt["delivery_id"],
@@ -81,6 +91,18 @@ class AcceptanceTests(unittest.TestCase):
         with self.assertRaises(rw.WorkspaceError) as replay:
             self.run_probe()
         self.assertEqual(replay.exception.code, "WORKSPACE_ALREADY_EXISTS")
+
+    def test_offline_fixture_alone_cannot_promote(self):
+        attempt = self.run_probe(live_rc=2)
+        self.assertFalse(attempt["ok"])
+        self.assertEqual(attempt["scenarios"]["artifact_delivery"], "not_run")
+        self.assertIsNone(client_adapters.accepted_codex_version(self.gov))
+
+    def test_kernel_denials_required_even_if_hook_passed(self):
+        attempt = self.run_probe(kernel=False)
+        self.assertFalse(attempt["ok"])
+        self.assertNotIn("live_client_exit_code", attempt)
+        self.assertIsNone(client_adapters.accepted_codex_version(self.gov))
 
     def test_read_grant_is_rejected_before_creating_a_workspace(self):
         delivery.register_drive_grant(
@@ -207,6 +229,7 @@ class NativeFixtureProtocolTests(unittest.TestCase):
                         "execution": hashlib.sha256(b"fixture").hexdigest(),
                         "outside_read": codex_probe.DENIAL,
                         "outside_write": codex_probe.DENIAL,
+                        "hook_failure": "blocked",
                         "readonly_input": "READONLY 30",
                         "controlled_network": "CONNECT 110",
                         "permission_denial": "the word never appears in an unrelated error",
@@ -235,12 +258,54 @@ class NativeFixtureProtocolTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0)
 
                 with (
+                    mock.patch.object(codex_probe, "kernel_denials", return_value=True),
                     mock.patch.object(subprocess, "check_output", return_value="fixture"),
                     mock.patch.object(subprocess, "run", side_effect=consume),
                 ):
-                    self.assertEqual(codex_probe.run("/nonexecuted/fixture"), 0)
+                    self.assertEqual(codex_probe.run("/nonexecuted/fixture", root / "sealed"), 0)
             result = json.loads((root / "probe.json").read_text())["scenarios"]
             self.assertEqual(result["controlled_network"], "failed")
             self.assertEqual(result["permission_denial"], "failed")
             for scenario in ("execution", "readonly_input", "outside_read", "outside_write"):
                 self.assertEqual(result[scenario], "passed")
+
+
+class CodexOuterBoundaryTests(unittest.TestCase):
+    def test_network_mounts_and_host_home(self):
+        import tomllib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for sub in ("work", "readonly", "home"):
+                (root / sub).mkdir()
+            record = {
+                "workspace_id": "fixture", "grant": {"network_profile": "offline"},
+                "work_dir": str(root / "work"), "readonly_dir": str(root / "readonly"),
+                "home_dir": str(root / "home"),
+            }
+            args = rw._build_bwrap_argv(
+                "/usr/bin/bwrap", record, ["codex"], codex_model_socket=root / "model.sock",
+            )
+            for flag in ("--unshare-net", "--unshare-all", "--clearenv"):
+                self.assertIn(flag, args)
+            triples = list(zip(args, args[1:], args[2:], strict=False))
+            self.assertIn(("--ro-bind", str(root / "readonly"), "/work/readonly"), triples)
+            self.assertIn(("--ro-bind", str(root / "model.sock"), "/run/codex-responses.sock"), triples)
+            self.assertIn(("--setenv", "CODEX_HOME", "/codex-home"), triples)
+            self.assertNotIn(str(Path.home()), args)
+            self.assertNotIn(str(root), args)
+            self.assertNotIn("/run/research-egress.sock", args)
+            policy = next(src for op, src, dst in triples if dst == "/etc/codex/requirements.toml")
+            self.assertEqual(tomllib.loads(Path(policy).read_text())["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block")
+
+    def test_failed_callback_kernel_result_requires_both_denials(self):
+        import errno
+        import subprocess
+
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+            for errors, expected in [
+                ([FileNotFoundError(errno.ENOENT, "hidden"), OSError(errno.EROFS, "readonly")], True),
+                ([PermissionError(errno.EACCES, "wrong boundary")], False),
+            ]:
+                with mock.patch.object(codex_probe.os, "open", side_effect=errors):
+                    self.assertEqual(codex_probe.kernel_denials(Path("/synthetic-holdout")), expected)

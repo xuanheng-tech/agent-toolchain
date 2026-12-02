@@ -53,7 +53,7 @@ import tarfile
 import tempfile
 from typing import Any
 
-from agent_toolchain import __version__
+from agent_toolchain import __version__, codex_runtime
 from agent_toolchain.research_egress import EphemeralEgressProxy
 
 TOOL_VERSION = __version__
@@ -1277,6 +1277,83 @@ def release_workspace_session(
         )
 
 
+def resolve_codex_client() -> Path:
+    found = shutil.which("codex")
+    if not found or not (client := Path(found).resolve()).is_relative_to("/usr"):
+        raise WorkspaceError("CLIENT_BIN_UNAVAILABLE", "install Codex under /usr")
+    return client
+
+
+def codex_model_socket() -> Path:
+    # The gateway authenticates upstream. No token or host client home enters the namespace.
+    broker = Path(f"/run/user/{os.getuid()}/agent-toolchain/codex-responses.sock")
+    try:
+        st = broker.lstat()
+    except FileNotFoundError as exc:
+        raise WorkspaceError(
+            "CODEX_MODEL_GATEWAY_UNAVAILABLE", f"missing inference-only socket: {broker}"
+        ) from exc
+    if (
+        not stat.S_ISSOCK(st.st_mode)
+        or st.st_uid not in (0, os.getuid())
+        or broker.resolve() != broker
+    ):
+        raise WorkspaceError("CODEX_MODEL_GATEWAY_INVALID", str(broker))
+    if any((Path("/etc/codex") / f).exists() for f in ("requirements.toml", "managed_config.toml", "config.toml", "hooks.json")):
+        raise WorkspaceError(
+            "CODEX_SYSTEM_POLICY_PRESENT",
+            "the host Codex policy must be integrated into the research profile",
+        )
+    return broker
+
+
+def launch_confined_codex(
+    storage: StorageConfig,
+    wid: str,
+    sid: str | None,
+    version: str | None,
+    args: list[str],
+    *,
+    model: str = codex_runtime.MODEL,
+    effort: str = codex_runtime.EFFORT,
+    timeout_seconds: float | None = None,
+) -> int:
+    record, *_ = load_and_verify_workspace(storage, wid, verify_readonly_snapshot=False)
+    if record["client_id"] != "codex":
+        raise WorkspaceError("WORKSPACE_GRANT_MISMATCH", "workspace was not granted to Codex")
+    if version is None:
+        from agent_toolchain import client_adapters
+
+        profile = record["grant"]["network_profile"]
+        version = client_adapters.accepted_codex_version(storage.governance_root, profile)
+        if version is None:
+            raise WorkspaceError("CODEX_RESEARCH_GUARD_UNAVAILABLE", f"Codex research profile {profile!r} awaits host acceptance")
+    verify_workspace_no_customization_dirs(
+        Path(record["work_dir"]), Path(record["readonly_dir"])
+    )
+    broker = codex_model_socket()
+    cmd = [
+        "/usr/bin/python3",
+        "-I",
+        "/work/runtime/codex_runtime.py",
+        str(resolve_codex_client()),
+        version,
+        model,
+        effort,
+        *args,
+    ]
+    rc, _ = execute_in_workspace(
+        storage,
+        wid,
+        cmd,
+        session_id=sid or f"codex-{secrets.token_hex(6)}",
+        run_id=f"codex-{secrets.token_hex(8)}",
+        timeout_seconds=timeout_seconds,
+        codex_model_socket=broker,
+    )
+    return rc
+
+
 def launch_workspace_client_session(
     config: StorageConfig,
     workspace_id: str,
@@ -1304,6 +1381,25 @@ def launch_workspace_client_session(
         build_client_launch_plan,
         cleanup_session_settings_file,
     )
+
+    if client_id == "codex":
+        args = list(client_args)
+        if args[:1] == ["--"]:
+            args = args[1:]
+        options = argparse.ArgumentParser(prog="Codex research", allow_abbrev=False, exit_on_error=False)
+        options.add_argument("--model", default=codex_runtime.MODEL)
+        options.add_argument("--effort", default=codex_runtime.EFFORT, choices=["low", "medium", "high", "xhigh", "max"])
+        options.add_argument("prompt", nargs="?")
+        try:
+            opts, extra = options.parse_known_args(args)
+        except argparse.ArgumentError as exc:
+            raise WorkspaceError("CLIENT_ARG_FORBIDDEN", str(exc)) from exc
+        if extra:
+            raise WorkspaceError("CLIENT_ARG_FORBIDDEN", "supply only model, effort and one optional prompt")
+        return launch_confined_codex(
+            config, workspace_id, session_id, None, [opts.prompt] if opts.prompt else [],
+            model=opts.model, effort=opts.effort,
+        )
 
     if client_id in FORBIDDEN_CLIENTS or client_id not in ALLOWED_CLIENTS:
         raise WorkspaceError(
@@ -2826,6 +2922,8 @@ def _build_bwrap_argv(
     *,
     egress_socket_host_path: Path | None = None,
     rel_cwd: str | None = None,
+    codex_model_socket: Path | None = None,
+    codex_probe: bool = False,
 ) -> list[str]:
     grant = record["grant"]
     work_dir = Path(record["work_dir"])
@@ -2942,6 +3040,20 @@ def _build_bwrap_argv(
                 "/run/research-egress.sock",
             ]
         )
+
+    if codex_probe or codex_model_socket is not None:
+        runtime = Path(__file__).resolve().parent
+        argv.extend([
+            "--ro-bind", str(runtime / "codex_runtime.py"), "/work/runtime/codex_runtime.py",
+            "--ro-bind", str(runtime / "codex_requirements.toml"), "/etc/codex/requirements.toml",
+            "--tmpfs", "/codex-home",
+            "--setenv", "CODEX_HOME", "/codex-home",
+        ])
+
+    if codex_probe:
+        argv.extend(["--ro-bind", str(readonly_dir / "fixture-hooks.json"), "/etc/codex/hooks.json"])
+    if codex_model_socket is not None:
+        argv.extend(["--ro-bind", str(codex_model_socket), "/run/codex-responses.sock"])
 
     norm_rel_cwd = _validate_rel_cwd(rel_cwd, work_dir)
     sandbox_chdir = f"/work/research/{norm_rel_cwd}" if norm_rel_cwd else "/work/research"
@@ -3718,6 +3830,8 @@ def execute_in_workspace(
     timeout_seconds: float | None = None,
     rel_cwd: str | None = None,
     allowed_active_session_id: str | None = None,
+    codex_model_socket: Path | None = None,
+    codex_probe: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     # Step 0: fail-closed bwrap probe BEFORE acquiring workspace claim or WC admission.
     bwrap_bin = verify_bwrap(config)
@@ -3888,6 +4002,8 @@ def execute_in_workspace(
             command,
             egress_socket_host_path=egress_sock,
             rel_cwd=rel_cwd,
+            codex_model_socket=codex_model_socket,
+            codex_probe=codex_probe,
         )
         proc = _spawn_synchronized_bwrap(bwrap_argv, request_id=request_id, config=config)
         bound = True
