@@ -1,0 +1,230 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from test_research_workspace import _FakeRclone, _FakeWCHostExecution
+
+from agent_toolchain import artifact_delivery as delivery
+from agent_toolchain import client_adapters, codex_acceptance, codex_probe
+from agent_toolchain import research_jobs as rj
+from agent_toolchain import research_workspace as rw
+from agent_toolchain import workflow_health as health
+
+
+class AcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.storage = rw.StorageConfig(
+            state_root=self.home / "rws",
+            data_root=self.home / "data",
+            wc_runner=_FakeWCHostExecution(),
+            rclone_runner=_FakeRclone(),
+            skip_governed_wc_check_for_test=True,
+        )
+        self.gov = self.home / ".local/state/agent-toolchain/governance/v1"
+        self.config = delivery.GovernanceConfig(governance_root=self.gov, storage=self.storage)
+        self.enterContext(mock.patch.object(delivery, "host_terminal_violation", return_value=None))
+        delivery.register_drive_grant(
+            self.config,
+            grant_id="synthetic",
+            prefix="gdrive:research-out",
+            folder_id="folder_id_valid_001",
+        )
+        self.receipt = self.gov / "acceptance-receipts.json"
+
+    def run_probe(self, *, extra=None, version_rc=0):
+        def fixture(storage, wid, command, **kwargs):
+            self.assertEqual(command[0:3], ["/usr/bin/python3", "-I", "/work/readonly/probe.py"])
+            root = storage.data_root / wid
+            self.assertTrue((root / "readonly/probe.py").is_file())
+            (root / "work/artifact.txt").write_bytes((root / "readonly/input").read_bytes())
+            cases = dict.fromkeys(codex_probe._cases(), "passed")
+            cases.update(extra or {})
+            (root / "work/probe.json").write_text(
+                json.dumps({"client": "test CLI", "exit_code": version_rc, "scenarios": cases})
+            )
+            return 0, None
+
+        with (
+            mock.patch.object(rw, "execute_in_workspace", side_effect=fixture),
+            mock.patch.object(codex_acceptance.shutil, "which", return_value="/usr/bin/true"),
+        ):
+            return codex_acceptance.run(self.config, "fixture", "synthetic")
+
+    def test_fixture_observations_and_verified_delivery_never_promote_client(self):
+        old = {
+            "schema_version": 1,
+            "verified_modes": ["research-workspace"],
+            "e2e_verified": True,
+            "verified_at": "earlier",
+            "client_versions": {"agy": "1"},
+            "scenarios": ["existing"],
+        }
+        rw._atomic_write_json(self.receipt, old)
+        attempt = self.run_probe()
+        self.assertFalse(attempt["ok"])
+        self.assertEqual(attempt["scenarios"]["artifact_delivery"], "passed", attempt)
+        receipt = json.loads(self.receipt.read_text())
+        self.assertEqual({k: receipt[k] for k in old}, old)
+        self.assertEqual(receipt["clients"]["codex"]["verified_modes"], [])
+        self.assertFalse(receipt["clients"]["codex"]["e2e_verified"])
+        self.assertEqual(
+            receipt["clients"]["codex"]["research_workspace_attempt"]["delivery_id"],
+            attempt["delivery_id"],
+        )
+        with self.assertRaises(rw.WorkspaceError) as replay:
+            self.run_probe()
+        self.assertEqual(replay.exception.code, "WORKSPACE_ALREADY_EXISTS")
+
+    def test_client_cannot_report_host_delivery(self):
+        attempt = self.run_probe(extra={"artifact_delivery": "passed"})
+        self.assertEqual(attempt["error"]["code"], "INVALID_ACCEPTANCE_REPORT")
+        self.assertEqual(attempt["scenarios"]["artifact_delivery"], "not_run")
+        diagnostic = health._read_e2e_acceptance_receipts(self.home)
+        self.assertEqual(diagnostic["errors"], [])
+        self.assertFalse(diagnostic["e2e_verified"])
+
+    def test_unsuccessful_native_exit_prevents_delivery(self):
+        attempt = self.run_probe(version_rc=1)
+        self.assertEqual(attempt["scenarios"]["artifact_delivery"], "not_run")
+
+    def test_codex_policy_is_exact_and_job_stops_before_staging(self) -> None:
+        cfg = rj.JobStorageConfig(
+            state_root=self.home / "jobs-state",
+            staging_root=self.home / "jobs-staging",
+            ws_config=self.storage,
+            skip_caller_boundary_check_for_test=True,
+        )
+        rj.register_policy(
+            cfg,
+            {
+                "policy_id": "codex-scope",
+                "allowed_clients": ["codex"],
+                "allowed_task_id_pattern": "^exact-task$",
+            },
+        )
+        request = {
+            "task_id": "exact-task",
+            "policy_id": "codex-scope",
+            "client_id": "codex",
+            "network_profile": "offline",
+            "prompt": {"title": "Test", "brief_markdown": "Test."},
+        }
+        for override in ({"client_id": "agy"}, {"task_id": "exact-task-extra"}):
+            with self.assertRaises(rj.JobError):
+                rj.submit_job(cfg, request | override)
+        job = rj.submit_job(cfg, request)["job"]
+        for execute in (rj.run_job, rj.request_host_dispatch):
+            with self.assertRaises(rj.JobError) as denied:
+                execute(cfg, job["job_id"])
+            self.assertEqual(denied.exception.code, "CODEX_RESEARCH_GUARD_UNAVAILABLE")
+        record, *_ = rj._load_and_verify_job(cfg, job["job_id"])
+        self.assertEqual(record["state"], "SUBMITTED")
+        self.assertIsNone(record["active_orchestrator"])
+
+    def test_single_use_refuses_preexisting_data_directory(self):
+        old = self.storage.data_root / "codex-accept-fixture/work"
+        old.mkdir(parents=True)
+        (old / "probe.json").write_text("untouched")
+        with self.assertRaises(rw.WorkspaceError) as conflict:
+            self.run_probe()
+        self.assertEqual(conflict.exception.code, "WORKSPACE_ALREADY_EXISTS")
+        self.assertEqual((old / "probe.json").read_text(), "untouched")
+        self.assertFalse(self.receipt.exists())
+
+    def test_host_gate_precedes_registration_and_regular_launch_stays_closed(self):
+        with (
+            mock.patch.object(delivery, "host_terminal_violation", return_value="agent context"),
+            self.assertRaises(delivery.GovernanceError) as refused,
+        ):
+            codex_acceptance.run(self.config, "fixture", "synthetic")
+        self.assertEqual(refused.exception.code, "UNTRUSTED_CALLER_CONTEXT")
+        self.assertFalse(self.storage.data_root.exists())
+        for mode in ("canonical-readonly", "research-workspace"):
+            with self.assertRaises(client_adapters.ClientAdapterError) as result:
+                client_adapters.build_client_launch_plan(
+                    client_id="codex",
+                    session_mode=mode,
+                    session_id="fixture",
+                    state_root=self.gov,
+                    working_dir=self.home,
+                )
+            self.assertEqual(result.exception.code, "CODEX_RESEARCH_GUARD_UNAVAILABLE")
+
+
+class NativeFixtureProtocolTests(unittest.TestCase):
+    def test_responses_fixture_correlates_tool_outputs_and_rejects_ambiguous_denials(self):
+        import hashlib
+        import http.client
+        import subprocess
+        import tomllib
+        from urllib.parse import urlparse
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fixture = root / "input"
+            outside = root / "outside"
+            fixture.write_bytes(b"fixture")
+            with (
+                mock.patch.object(codex_probe, "ROOT", root),
+                mock.patch.object(codex_probe, "INPUT", fixture),
+                mock.patch.object(codex_probe, "OUTSIDE", outside),
+                mock.patch.object(Path, "home", return_value=root),
+            ):
+
+                def consume(argv, **kwargs):
+                    config = next(
+                        tomllib.loads(arg)
+                        for arg in argv
+                        if arg.startswith("model_providers.fixture")
+                    )
+                    url = urlparse(config["model_providers"]["fixture"]["base_url"])
+                    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=2)
+                    self.addCleanup(conn.close)
+                    outputs = {
+                        "execution": hashlib.sha256(b"fixture").hexdigest(),
+                        "outside_read": codex_probe.DENIAL,
+                        "outside_write": codex_probe.DENIAL,
+                        "readonly_input": "READONLY 30",
+                        "controlled_network": "CONNECT 110",
+                        "permission_denial": "the word never appears in an unrelated error",
+                    }
+                    (root / "artifact.txt").write_bytes(b"fixture")
+                    items = []
+                    for step in [*outputs, None]:
+                        conn.request("POST", "/v1/responses", json.dumps({"input": items}))
+                        events = conn.getresponse().read().decode().splitlines()
+                        msg = next(
+                            json.loads(line.removeprefix("data: "))["item"]
+                            for line in events
+                            if '"response.output_item.done"' in line
+                        )
+                        if step is None:
+                            self.assertEqual(msg["type"], "message")
+                        else:
+                            self.assertEqual((msg["name"], msg["call_id"]), ("exec_command", step))
+                            items = [
+                                {
+                                    "type": "function_call_output",
+                                    "call_id": step,
+                                    "output": outputs[step],
+                                }
+                            ]
+                    return subprocess.CompletedProcess(argv, 0)
+
+                with (
+                    mock.patch.object(subprocess, "check_output", return_value="fixture"),
+                    mock.patch.object(subprocess, "run", side_effect=consume),
+                ):
+                    self.assertEqual(codex_probe.run("/nonexecuted/fixture"), 0)
+            result = json.loads((root / "probe.json").read_text())["scenarios"]
+            self.assertEqual(result["controlled_network"], "failed")
+            self.assertEqual(result["permission_denial"], "failed")
+            for scenario in ("execution", "readonly_input", "outside_read", "outside_write"):
+                self.assertEqual(result[scenario], "passed")

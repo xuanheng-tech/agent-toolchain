@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "coding-agent-toolchain"
-version = "1.4.6"
+version = "1.4.7"
 description = "Standalone toolchain compatibility, skill synchronization, governed delivery, isolated research workspaces, and safe task temp-directory CLIs for coding agents"
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,6 +13,7 @@ requires-python = ">=3.12,<3.15"
 dependencies = []
 
 [project.scripts]
+agent-child = "agent_toolchain.agent_child:main"
 tool-skill-sync = "agent_toolchain.tool_skill_sync:main"
 tool-temp-dir = "agent_toolchain.tool_temp_dir:main"
 wc-deliver = "agent_toolchain.wc_deliver:main"
@@ -29,6 +30,7 @@ module-root = "src"
 source-include = [
     "toolchain_compatibility.json",
     "manifests/**",
+    "skills/**",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
@@ -39,6 +41,7 @@ source-include = [
     "wc-deliver",
     "research-workspace",
     "agent-session",
+    "agent-child",
     "tests/**",
 ]
 

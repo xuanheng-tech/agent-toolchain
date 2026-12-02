@@ -40,6 +40,10 @@ class HostTerminalGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        cgroup = Path(self._tmp.name) / "cgroup"
+        cgroup.write_text("0::/user.slice/terminal.scope\n")
+        self.cgroup = cgroup
+        self.enterContext(mock.patch.object(ad, "_CGROUP_PATH", cgroup))
         self.uid_map = Path(self._tmp.name) / "uid_map"
         patcher = mock.patch.object(ad, "_UID_MAP_PATH", self.uid_map)
         patcher.start()
@@ -60,6 +64,13 @@ class HostTerminalGateTests(unittest.TestCase):
                 violation = ad.host_terminal_violation(agent_request_bound=bound)
                 self.assertIsNotNone(violation)
                 self.assertIn("user namespace", str(violation))
+
+    def test_detached_child_is_not_a_host_terminal(self) -> None:
+        self.uid_map.write_text(_INITIAL_MAP)
+        self.cgroup.write_text("0::/user.slice/app.slice/agent-child-task.service/worker\n")
+        with self._lineage(_TERMINAL_LINEAGE):
+            self.assertIn("agent-child", ad.host_terminal_violation())
+            self.assertIsNone(ad.host_terminal_violation(agent_request_bound=True))
 
     def test_unreadable_uid_map_is_refused(self) -> None:
         with self._lineage(_TERMINAL_LINEAGE):

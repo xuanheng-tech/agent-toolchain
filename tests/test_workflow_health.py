@@ -566,6 +566,29 @@ class WorkflowHealthTests(unittest.TestCase):
             sync.upgrade(fixture.sources, "snapshot-runner", bin_dir=fixture.bin_dir)
         installer.assert_not_called()
 
+    def test_bwrap_owner_visibility_and_independent_mode_check(self) -> None:
+        binary = self.root / "bwrap"
+        binary.touch(mode=0o700)
+        mapping = self.root / "uid_map"
+
+        def check(text):
+            mapping.write_text(text)
+            return health.research_workspace_state(home_dir=self.root, bwrap_bin=binary, uid_map_path=mapping)
+
+        hidden = check("1000 1000 1\n")
+        self.assertEqual(hidden["status"], "PASS")
+        self.assertIsNone(hidden["bwrap"]["root_owned"])
+        self.assertEqual(hidden["bwrap"]["owner_check"], "unverifiable_in_namespace")
+        self.assertIn("在宿主直接运行 doctor", " ".join(hidden["warnings"]))
+        owner = binary.stat().st_uid
+        self.assertTrue(check(f"{owner} 0 1\n")["bwrap"]["root_owned"])
+        wrong = check(f"{owner + 1} 0 1\n")
+        self.assertEqual(wrong["status"], "FAIL")
+        self.assertFalse(wrong["bwrap"]["root_owned"])
+        self.assertEqual(check("invalid")["status"], "FAIL")
+        binary.chmod(0o777)
+        self.assertEqual(check("1000 1000 1\n")["status"], "FAIL")
+
     def test_research_workspace_health_diagnostics(self) -> None:
         # 1. No workspaces created yet + missing bwrap -> PASS with warning (never fails healthy install).
         no_ws = health.research_workspace_state(

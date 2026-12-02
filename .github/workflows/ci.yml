@@ -52,4 +52,5 @@ jobs:
             "$venv/bin/wc-deliver" --version
             "$venv/bin/research-workspace" --version
             "$venv/bin/agent-session" --version
+            "$venv/bin/agent-child" --version
           done

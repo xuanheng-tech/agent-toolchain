@@ -676,7 +676,7 @@ class ClientAdaptersAndClaudeGuardTests(unittest.TestCase):
         self.assertFalse(matrix["qoder-cn"]["adapter_implemented"])
         self.assertEqual(matrix["qoder-cn"]["verification_status"], "forbidden")
 
-        # 4. Real RWS launcher (`launch_workspace_client_session`) lifecycle for Claude, Codex, and Grok
+        # 4. RWS launcher lifecycle for the Claude and Grok settings adapters
         # with continuation brief propagation and 0400 cleanup on exit.
         brief_path = self.root / "brief.json"
         brief_path.write_text(
@@ -696,7 +696,6 @@ class ClientAdaptersAndClaudeGuardTests(unittest.TestCase):
 
         for client_id, stub_bin in (
             ("claude", self.stub_claude),
-            ("codex", self.stub_codex),
             ("grok", self.stub_grok),
         ):
             ws_id = f"rws-launch-{client_id}"
