@@ -396,3 +396,38 @@ class DriveFetchTests(unittest.TestCase):
             self.assertEqual(self.call("fetch", "list")["fetches"], [])
             provider["provider"] = "claude"
             self.request(error="CLIENT_NOT_ALLOWED_BY_GRANT")
+
+    def test_bare_provider_scope_survives_binary_replacement(self):
+        self.enterContext(mock.patch.object(ad.pwd, "getpwuid", return_value=mock.Mock(pw_dir=str(self.home))))
+        executable = self.home / ".local/bin/agy"
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        entry = {
+            "pid": 1234,
+            "start_ticks": 91,
+            "boot_id": "boot-test",
+            "state": "S",
+            "exe_realpath": str(executable),
+        }
+        original = ad._detect_provider_ancestor_from_lineage([entry])
+        self.assertEqual(original["provider"], "agy")
+        with executable.open("rb") as running:
+            executable.unlink()
+            executable.touch()
+            entry["exe_realpath"] += " (deleted)"
+            with mock.patch.object(os, "open", side_effect=lambda *_: os.dup(running.fileno())):
+                updated = ad._detect_provider_ancestor_from_lineage([entry])
+                self.assertEqual(updated, original)
+                entry["state"] = "Z"
+                self.assertIsNone(ad._detect_provider_ancestor_from_lineage([entry]))
+        entry["state"] = "S"
+        literal_name = Path(entry["exe_realpath"])
+        literal_name.touch()
+        with literal_name.open("rb") as literal, mock.patch.object(
+            os, "open", side_effect=lambda *_: os.dup(literal.fileno())
+        ):
+            with self.assertRaises(ad.GovernanceError) as caught:
+                ad._detect_provider_ancestor_from_lineage([entry])
+            self.assertEqual(caught.exception.code, "UNTRUSTED_CALLER_CONTEXT")
+        entry["exe_realpath"] = "/tmp/evil (deleted)"
+        self.assertIsNone(ad._detect_provider_ancestor_from_lineage([entry]))

@@ -29,6 +29,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import shutil
@@ -5053,14 +5054,46 @@ _GENERIC_NON_PROVIDER_EXES = frozenset(
 )
 
 
-def _classify_verified_provider_process(anc: dict[str, Any]) -> str | None:
+def _provider_exe_realpath(anc: dict[str, Any]) -> str:
+    """Recover the installed path only for a kernel-confirmed unlinked executable."""
+    observed = str(anc.get("exe_realpath") or "")
+    suffix = " (deleted)"
+    if not observed.endswith(suffix):
+        return observed
+    original = Path(observed.removesuffix(suffix))
+    user_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    if not (
+        original.is_relative_to("/usr")
+        or original.parent in (
+            user_home / "bin",
+            user_home / ".local/bin",
+            user_home / ".local/share/claude/versions",
+        )
+    ):
+        return observed
+    pid = anc.get("pid")
+    if type(pid) is not int or pid < 1:
+        return observed
+    # Check the same inode for both facts. A literal filename can end in the same suffix.
+    try:
+        fd = os.open(f"/proc/{pid}/exe", os.O_PATH | os.O_CLOEXEC)
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        return observed
+    try:
+        if os.fstat(fd).st_nlink == 0 and os.readlink(f"/proc/self/fd/{fd}") == observed:
+            return str(original)
+    finally:
+        os.close(fd)
+    return observed
+
+
+def _classify_verified_provider_process(anc: dict[str, Any], exe: str) -> str | None:
     """Classify a single live `/proc` lineage entry as a verified Provider process (never generic shell/init)."""
     if anc.get("state") == "Z":
         return None
-    exe = str(anc.get("exe_realpath") or "").strip()
     if not exe:
         return None
-    exe_path = Path(exe)
+    exe_path = Path(exe.strip())
     exe_base = exe_path.name.lower()
     exe_parts = tuple(p.lower() for p in exe_path.parts)
     cmdline = tuple(str(tok) for tok in (anc.get("cmdline") or ()))
@@ -5121,13 +5154,18 @@ def _classify_verified_provider_process(anc: dict[str, Any]) -> str | None:
 def _detect_provider_ancestor_from_lineage(lineage: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Return the innermost verified live Provider ancestor from kernel `/proc` lineage, or None."""
     for anc in lineage:
-        provider = _classify_verified_provider_process(anc)
+        exe_real = _provider_exe_realpath(anc)
+        if exe_real.endswith(" (deleted)") and _classify_verified_provider_process(
+            anc, exe_real.removesuffix(" (deleted)")
+        ) is not None:
+            # An ambiguous provider is neither an authenticated agent nor a host terminal.
+            raise GovernanceError("UNTRUSTED_CALLER_CONTEXT", "cannot verify the unlinked provider executable")
+        provider = _classify_verified_provider_process(anc, exe_real)
         if provider is None:
             continue
         pid = anc.get("pid")
         boot_id = anc.get("boot_id")
         start_ticks = anc.get("start_ticks")
-        exe_real = str(anc.get("exe_realpath") or "")
         if (
             type(pid) is int
             and pid >= 1
@@ -5230,7 +5268,7 @@ def _resolve_delivery_principal(
             "pid": anc["pid"],
             "boot_id": anc["boot_id"],
             "start_ticks": anc["start_ticks"],
-            "exe_realpath": str(anc.get("exe_realpath") or ""),
+            "exe_realpath": _provider_exe_realpath(anc),
         }
         for anc in lineage
     ]
