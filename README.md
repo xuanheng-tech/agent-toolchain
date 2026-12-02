@@ -102,7 +102,7 @@ The repository carries `toolchain_compatibility.json` (`toolchain_contract_versi
 | --- | --- | --- |
 | `context-loader` | `1.4.0` | `4` |
 | `snapshot-runner` | `2.7.2` | `5` |
-| `git-finalizer` | `2.0.2` | `10` |
+| `git-finalizer` | `2.1.0` | `11` |
 | `worktree-controller` | external runtime | CLI `37..62`, storage `4..5`, adapter `3` |
 
 ## Development

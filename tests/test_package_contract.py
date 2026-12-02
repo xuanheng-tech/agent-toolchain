@@ -130,7 +130,7 @@ class PackageAndCliContractTests(unittest.TestCase):
         self.assertEqual(compat["toolchain_contract_version"], 6)
         self.assertEqual(compat["context_loader_contract_version"], 4)
         self.assertEqual(compat["snapshot_runner_contract_version"], 5)
-        self.assertEqual(compat["git_finalizer_contract_version"], 10)
+        self.assertEqual(compat["git_finalizer_contract_version"], 11)
         self.assertEqual(compat["worktree_controller_adapter_version"], 3)
         self.assertEqual(compat["worktree_controller_status"], "available_external")
         sync.validate_controller_requirements(
@@ -140,7 +140,7 @@ class PackageAndCliContractTests(unittest.TestCase):
         expected_versions = {
             "context-loader": "1.4.0",
             "snapshot-runner": "2.7.2",
-            "git-finalizer": "2.0.2",
+            "git-finalizer": "2.1.0",
         }
         skill_hashes: set[str] = set()
         compat_skill_hashes: set[str] = set()
