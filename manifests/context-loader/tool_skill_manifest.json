@@ -3,7 +3,7 @@
     "owner": "git-finalizer",
     "path": "skills/git-change-delivery/SKILL.md"
   },
-  "canonical_skill_sha256": "f1210b7325e01c79f70f9660d277180770a9f19e078666e94cc2925d0956eb0a",
+  "canonical_skill_sha256": "d8a428b3073548876568298bfca45032be1090ce619effb2900a8691ae1363d1",
   "compatibility_skill": {
     "name": "three-tool-git-workflow",
     "path": "skills/three-tool-git-workflow/SKILL.md",
@@ -22,10 +22,10 @@
       "project-context"
     ]
   },
-  "public_cli_contract_sha256": "2c9c5ed2060c81c1f2d1db372c9205e89da4c43c373e2372ada1d1a4fc6a6449",
+  "public_cli_contract_sha256": "41c38062736176f8ee0e7e1b4ca4b55f44b9e01bba07a024d8fe64b36ad0d2b5",
   "schema_version": 2,
   "skill_contract_version": 2,
   "tool_commit": "@release",
   "tool_name": "context-loader",
-  "tool_version": "1.4.0"
+  "tool_version": "1.4.1"
 }

@@ -2,6 +2,11 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
+## 1.4.12 - 2026-12-03
+
+- Update the catalog to Context Loader 1.4.1 and Git Finalizer 2.1.2. All three
+  tool manifests now reference the delivery Skill shipped with Git Finalizer 2.1.2.
+
 ## 1.4.11 - 2026-12-03
 
 - Bind the shared Git delivery Skill and companion manifests to Git Finalizer 2.1.1,

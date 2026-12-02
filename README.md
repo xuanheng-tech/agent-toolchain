@@ -2,7 +2,7 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.4.11**.
+Current source version: **1.4.12**.
 
 ## Overview
 
@@ -200,9 +200,9 @@ The repository carries `toolchain_compatibility.json` (`toolchain_contract_versi
 
 | Tool | Pinned Version | Contract Version |
 | --- | --- | --- |
-| `context-loader` | `1.4.0` | `4` |
+| `context-loader` | `1.4.1` | `4` |
 | `snapshot-runner` | `2.7.2` | `5` |
-| `git-finalizer` | `2.1.1` | `11` |
+| `git-finalizer` | `2.1.2` | `11` |
 | `worktree-controller` | external runtime through `1.41.1` | CLI `37..64`, storage `4..5`, adapter `3` |
 
 ## Development
