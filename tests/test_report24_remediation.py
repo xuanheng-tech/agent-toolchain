@@ -534,7 +534,8 @@ class Report24RemediationTests(unittest.TestCase):
         self.assertEqual(cs["status"], "WARN")
         self.assertEqual(cs["drift_kind"], "core_consumer_commit_drift")
 
-        # Coherence check: ACTIVE canonical grant + consumer without deliver request -> WARN canonical_delivery_policy_only
+        # Coherence check: the installed stub consumer answers no probe -> FAIL guard_probe_failed;
+        # the ACTIVE policy without a Drive grant is still reported as legacy_unlinked.
         gdir = fake_home / ".local" / "state" / "agent-toolchain" / "governance" / "v1" / "grants"
         gdir.mkdir(parents=True)
         (gdir / "g1.json").write_text(
@@ -553,7 +554,8 @@ class Report24RemediationTests(unittest.TestCase):
             research_ws={"agy_hook": {"registered": True}},
             installed_at_version="1.4.2",
         )["guard_delivery_coherence"]
-        self.assertEqual(coh["status"], "WARN")
+        self.assertEqual(coh["status"], "FAIL")
+        self.assertTrue(any("guard_probe_failed" in e for e in coh["errors"]))
         self.assertIn("p1", coh["legacy_unlinked_policies"])
         self.assertFalse(coh["consumer_admits_deliver_request"])
 

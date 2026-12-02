@@ -678,24 +678,24 @@ class WorkflowHealthTests(unittest.TestCase):
         (fake_home / "bin").mkdir(parents=True)
         (fake_home / ".local" / "bin").mkdir(parents=True)
 
-        # Install the real WC consumer script if present on host, or a minimal faithful PreToolUse simulator
-        host_hook = Path("/home") / os.environ.get("USER", "") / "bin" / "agy-worktree-hook"
+        # A faithful floor-semantics PreToolUse simulator: plain agent-session calls pass,
+        # other shell calls are rewritten to floor-exec, canonical write_file is denied.
         installed_hook = fake_home / "bin" / "agy-worktree-hook"
-        if host_hook.is_file():
-            installed_hook.write_bytes(host_hook.read_bytes())
-        else:
-            installed_hook.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, sys\n"
-                "# is_safe_agent_session_call \"request\" \"status\" \"recover\" \"coordination\" \"probe\"\n"
-                "payload = json.load(sys.stdin)\n"
-                "cmd = payload.get('toolCall', {}).get('args', {}).get('CommandLine', '')\n"
-                "if any(x in cmd for x in ('deliver request', 'deliver status', 'deliver recover', 'coordination probe')):\n"
-                "    print(json.dumps({'decision': 'allow'}))\n"
-                "else:\n"
-                "    print(json.dumps({'decision': 'deny', 'reason': 'blocked'}))\n",
-                encoding="utf-8",
-            )
+        installed_hook.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "payload = json.load(sys.stdin)\n"
+            "call = payload.get('toolCall', {})\n"
+            "args = call.get('args', {})\n"
+            "if call.get('name') == 'write_file':\n"
+            "    print(json.dumps({'decision': 'deny', 'reason': 'canonical'}))\n"
+            "elif args.get('CommandLine', '').startswith('agent-session '):\n"
+            "    print(json.dumps({'decision': 'allow'}))\n"
+            "else:\n"
+            "    wrapped = 'worktree-controller writer-session floor-exec -- ' + args['CommandLine']\n"
+            "    print(json.dumps({'decision': 'allow', 'overwrite': {'CommandLine': wrapped}}))\n",
+            encoding="utf-8",
+        )
         installed_hook.chmod(0o755)
         fake_as = fake_home / "bin" / "agent-session"
         fake_as.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -709,22 +709,18 @@ class WorkflowHealthTests(unittest.TestCase):
             installed_at_version="1.4.2",
         )["guard_delivery_coherence"]
 
-        self.assertTrue(res1["config_observed"]["consumer_static_deliver_request_marker"])
-        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["request"])
-        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["status"])
-        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["recover"])
-        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["probe"])
-        self.assertTrue(res1["config_observed"]["wc_hook_admits_verbs"]["continue_excluded_from_canonical_guard"])
         self.assertTrue(res1["guard_probe_passed"], res1["guard_probe_details"])
+        self.assertTrue(res1["consumer_admits_deliver_request"])
         probes = res1["guard_probe_details"]["probes"]
-        self.assertEqual(probes["allow_deliver_request"]["observed"], "allow")
-        self.assertTrue(probes["allow_deliver_request"]["matched"])
-        self.assertEqual(probes["deny_deliver_execute"]["observed"], "deny")
-        self.assertTrue(probes["deny_deliver_execute"]["matched"])
-        self.assertEqual(probes["deny_deliver_reconcile_remote"]["observed"], "deny")
-        self.assertTrue(probes["deny_deliver_reconcile_remote"]["matched"])
-        self.assertEqual(probes["deny_rclone_copy"]["observed"], "deny")
-        self.assertTrue(probes["deny_rclone_copy"]["matched"])
+        for case_id, expected in (
+            ("pass_deliver_request", "pass"),
+            ("pass_coordination_probe", "pass"),
+            ("floor_rclone_copy", "floor"),
+            ("floor_shell_write", "floor"),
+            ("deny_canonical_write_file", "deny"),
+        ):
+            self.assertEqual(probes[case_id]["observed"], expected, case_id)
+            self.assertTrue(probes[case_id]["matched"], case_id)
         # Without receipt file, e2e_verified MUST be False and metadata None!
         self.assertFalse(res1["e2e_verified"])
         self.assertIsNone(res1["e2e_verified_at"])
@@ -760,11 +756,10 @@ class WorkflowHealthTests(unittest.TestCase):
         self.assertEqual(res2["e2e_client_versions"], {"agy": "1.5.20"})
         self.assertEqual(res2["e2e_verified_modes"], ["canonical-readonly", "managed-worktree"])
 
-        # 3. Hook with static keyword marker that actually DENIES deliver request at runtime -> guard_probe_passed False & FAIL!
+        # 3. A hook that denies every call at runtime -> guard_probe_passed False & FAIL!
         installed_hook.write_text(
             "#!/usr/bin/env python3\n"
             "import json\n"
-            "# has keyword is_safe_agent_session_call and \"request\" in comments only\n"
             "print(json.dumps({'decision': 'deny', 'reason': 'broken hook'}))\n",
             encoding="utf-8",
         )
@@ -775,7 +770,6 @@ class WorkflowHealthTests(unittest.TestCase):
             research_ws={"agy_hook": {"registered": True}},
             installed_at_version="1.4.2",
         )["guard_delivery_coherence"]
-        self.assertTrue(res3["config_observed"]["consumer_static_deliver_request_marker"])
         self.assertFalse(res3["guard_probe_passed"])
         self.assertFalse(res3["consumer_admits_deliver_request"])
         self.assertEqual(res3["status"], "FAIL")

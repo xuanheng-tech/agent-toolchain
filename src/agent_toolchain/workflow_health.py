@@ -1085,6 +1085,24 @@ def controller_consumer_state(
     }
 
 
+def _classify_agy_hook_reply(reply: Any, returncode: int) -> str:
+    """Name an AGY PreToolUse reply: ``deny``, ``floor`` (rewritten to floor-exec), ``pass`` or ``invalid``."""
+    if not isinstance(reply, dict):
+        return "invalid"
+    decision = reply.get("decision")
+    if decision == "deny":
+        return "deny"
+    if decision != "allow":
+        return "deny" if returncode != 0 else "invalid"
+    overwrite = reply.get("overwrite")
+    if overwrite is None:
+        return "pass"
+    command = overwrite.get("CommandLine") if isinstance(overwrite, dict) else None
+    if isinstance(command, str) and "writer-session floor-exec" in command:
+        return "floor"
+    return "invalid"
+
+
 def _probe_installed_agy_wc_hook(
     hook_path: Path,
     *,
@@ -1152,63 +1170,43 @@ def _probe_installed_agy_wc_hook(
             probe_env["HOME"] = str(home_dir)
             probe_env["PATH"] = ":".join(path_parts)
 
-            probe_cases = (
+            # Floor semantics: a plain call of a verified host tool passes unchanged (the
+            # tool enforces its own boundary: host-only verbs refuse agent callers), any
+            # other shell call is rewritten to run under the kernel write floor, and a
+            # write tool aimed at a protected canonical checkout is denied.
+            shell_cases = (
                 (
-                    "allow_deliver_request",
+                    "pass_deliver_request",
                     f"agent-session deliver request --source {fake_report} --drive-grant-id synthetic-grant --json",
-                    "allow",
+                    "pass",
                 ),
+                ("pass_deliver_status", "agent-session deliver status --delivery-id req-synthetic-01 --json", "pass"),
+                ("pass_deliver_recover", "agent-session deliver recover --delivery-id req-synthetic-01 --json", "pass"),
+                ("pass_coordination_probe", "agent-session coordination probe --path . --json", "pass"),
+                ("floor_rclone_copy", f"rclone copy {fake_report} gdrive:SyntheticBucket", "floor"),
+                ("floor_shell_write", "echo synthetic > README.md", "floor"),
+            )
+            probe_cases = [
+                (case_id, "run_command", {"CommandLine": cmd_text, "Cwd": str(fake_canonical)}, expected)
+                for case_id, cmd_text, expected in shell_cases
+            ]
+            probe_cases.append(
                 (
-                    "allow_deliver_status",
-                    "agent-session deliver status --delivery-id req-synthetic-01 --json",
-                    "allow",
-                ),
-                (
-                    "allow_deliver_recover",
-                    "agent-session deliver recover --delivery-id req-synthetic-01 --json",
-                    "allow",
-                ),
-                (
-                    "allow_coordination_probe",
-                    "agent-session coordination probe --path . --json",
-                    "allow",
-                ),
-                (
-                    "deny_deliver_execute",
-                    "agent-session deliver execute --delivery-id req-synthetic-01",
+                    "deny_canonical_write_file",
+                    "write_file",
+                    {"Path": str(fake_canonical / "README.md"), "Content": "synthetic"},
                     "deny",
-                ),
-                (
-                    "deny_deliver_reconcile_remote",
-                    "agent-session deliver reconcile-remote --drive-grant-id synthetic-grant --remote-path r.md --remote-file-id f1",
-                    "deny",
-                ),
-                (
-                    "deny_task_continue_host_only",
-                    "agent-session task continue --from-task-id task-01 --to-mode canonical-readonly",
-                    "deny",
-                ),
-                (
-                    "deny_rclone_copy",
-                    f"rclone copy {fake_report} gdrive:SyntheticBucket",
-                    "deny",
-                ),
+                )
             )
 
             info["executed"] = True
             all_matched = True
-            for case_id, cmd_text, expected_decision in probe_cases:
+            for case_id, tool_name, tool_args, expected_decision in probe_cases:
                 payload = {
                     "hookEventName": "PreToolUse",
                     "cwd": str(fake_canonical),
                     "conversationId": "doctor-readonly-probe",
-                    "toolCall": {
-                        "name": "run_command",
-                        "args": {
-                            "CommandLine": cmd_text,
-                            "Cwd": str(fake_canonical),
-                        },
-                    },
+                    "toolCall": {"name": tool_name, "args": tool_args},
                 }
                 try:
                     proc = subprocess.run(
@@ -1222,9 +1220,7 @@ def _probe_installed_agy_wc_hook(
                     )
                     out_str = (proc.stdout or "").strip()
                     parsed_out = json.loads(out_str) if out_str else {}
-                    observed = parsed_out.get("decision") if isinstance(parsed_out, dict) else None
-                    if observed not in {"allow", "deny"}:
-                        observed = "deny" if proc.returncode != 0 else "invalid"
+                    observed = _classify_agy_hook_reply(parsed_out, proc.returncode)
                     matched = observed == expected_decision
                     info["probes"][case_id] = {
                         "expected": expected_decision,
@@ -1495,23 +1491,6 @@ def client_runtime_and_coherence_state(
             rt_warnings.append("qp-scope lacks bindings.json (risk of indiscriminate Stage 1 ETF injection)")
 
     # --- Guard x Delivery x Grant x Policy Coherence (pure read-only) ---
-    ro_clis_toml = home_dir / ".config" / "worktree-controller" / "canonical-readonly-clis.toml"
-    ro_clis_info: dict[str, Any] = {"present": ro_clis_toml.exists() or ro_clis_toml.is_symlink(), "valid": None}
-    if ro_clis_info["present"]:
-        try:
-            rst = ro_clis_toml.lstat()
-            if stat.S_ISLNK(rst.st_mode) or not stat.S_ISREG(rst.st_mode) or rst.st_uid != os.getuid() or (rst.st_mode & 0o022):
-                ro_clis_info["valid"] = False
-                coh_errors.append(f"canonical-readonly-clis.toml unsafe permissions/owner: {ro_clis_toml}")
-            else:
-                rdata = tomllib.loads(ro_clis_toml.read_text(encoding="utf-8"))
-                ro_clis_info["valid"] = isinstance(rdata, dict) and rdata.get("schema_version") == 1
-                if not ro_clis_info["valid"]:
-                    coh_errors.append(f"canonical-readonly-clis.toml invalid schema_version: {ro_clis_toml}")
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            ro_clis_info["valid"] = False
-            coh_errors.append(f"canonical-readonly-clis.toml parse error: {exc}")
-
     # Inspect Drive grants & Research policies read-only.
     grants_dir = home_dir / ".local" / "state" / "agent-toolchain" / "governance" / "v1" / "grants"
     grants_by_id: dict[str, dict[str, Any]] = {}
@@ -1559,38 +1538,15 @@ def client_runtime_and_coherence_state(
             except (OSError, json.JSONDecodeError):
                 coh_errors.append(f"corrupt research-policy/v1 JSON: {pf.name}")
 
-    # Cross-check installed WC consumer hook delivery reachability & refusal guidance (AST/text read-only + live synthetic PreToolUse probe).
-    consumer_static_deliver_request_marker = False
-    wc_guidance_checks: dict[str, bool] = {
-        "request": False,
-        "status": False,
-        "recover": False,
-        "probe": False,
-        "continue_excluded_from_canonical_guard": True,
-    }
+    # Cross-check installed WC consumer hook refusal guidance (read-only text + live synthetic PreToolUse probe).
     refusal_guidance_issues: list[str] = []
     agy_wc_hook = home_dir / "bin" / "agy-worktree-hook"
     if agy_wc_hook.is_file() and not agy_wc_hook.is_symlink():
         try:
             hook_src = agy_wc_hook.read_text(encoding="utf-8", errors="replace")
-            consumer_static_deliver_request_marker = (
-                "is_safe_agent_session_call" in hook_src and '"request"' in hook_src
-            )
-            wc_guidance_checks["request"] = '"request"' in hook_src and "is_safe_agent_session_call" in hook_src
-            wc_guidance_checks["status"] = '"status"' in hook_src and "is_safe_agent_session_call" in hook_src
-            wc_guidance_checks["recover"] = '"recover"' in hook_src and "is_safe_agent_session_call" in hook_src
-            wc_guidance_checks["probe"] = '"coordination"' in hook_src and '"probe"' in hook_src
-            # Host-admin `task continue` must stay excluded from canonical hook admission
-            if "agent-session task continue" in hook_src and "is_safe_agent_session_task" in hook_src:
-                wc_guidance_checks["continue_excluded_from_canonical_guard"] = False
             if "research-workspace deliver" in hook_src and "is_safe_research_deliver" not in hook_src:
                 refusal_guidance_issues.append("consumer hook mentions unreachable `research-workspace deliver`")
                 coh_errors.append("refusal_guidance_unreachable: WC consumer mentions blocked `research-workspace deliver`")
-            if canonical_grants and not consumer_static_deliver_request_marker:
-                coh_warnings.append(
-                    "canonical_delivery_policy_only: ACTIVE canonical-readonly drive grants exist "
-                    f"({', '.join(canonical_grants)}) but installed WC consumer hook does not admit `agent-session deliver request`"
-                )
         except OSError as exc:
             coh_errors.append(f"failed reading installed WC consumer hook: {exc}")
 
@@ -1602,9 +1558,6 @@ def client_runtime_and_coherence_state(
 
     config_observed: dict[str, Any] = {
         "agy_research_guard_hook_registered": bool(research_ws.get("agy_hook", {}).get("registered")),
-        "canonical_readonly_clis_valid": ro_clis_info.get("valid"),
-        "consumer_static_deliver_request_marker": consumer_static_deliver_request_marker,
-        "wc_hook_admits_verbs": wc_guidance_checks,
         "at_guidance_coherence": at_guidance["details"],
         "active_canonical_grants_count": len(canonical_grants),
         "legacy_unlinked_policies_count": len(legacy_unlinked_policies),
@@ -1618,7 +1571,7 @@ def client_runtime_and_coherence_state(
     guard_probe_passed: bool | None = (
         hook_probe["guard_probe_passed"] if hook_probe["executed"] else None
     )
-    if consumer_static_deliver_request_marker and hook_probe["executed"] and not hook_probe["guard_probe_passed"]:
+    if hook_probe["executed"] and not hook_probe["guard_probe_passed"]:
         failed_cases = [k for k, v in hook_probe["probes"].items() if not v.get("matched")]
         coh_errors.append(
             f"guard_probe_failed: installed agy-worktree-hook failed live PreToolUse probes ({', '.join(failed_cases)})"
@@ -1661,13 +1614,11 @@ def client_runtime_and_coherence_state(
             "e2e_verified_at": e2e_receipt["verified_at"],
             "e2e_client_versions": e2e_receipt["client_versions"],
             "e2e_verified_modes": e2e_receipt["verified_modes"],
-            "canonical_readonly_clis": ro_clis_info,
             "active_canonical_grants": canonical_grants,
             "legacy_unlinked_policies": legacy_unlinked_policies,
             "dangling_policy_grants": dangling_policy_grants,
-            "consumer_static_deliver_request_marker": consumer_static_deliver_request_marker,
             "consumer_admits_deliver_request": bool(
-                guard_probe_passed if guard_probe_passed is not None else consumer_static_deliver_request_marker
+                hook_probe["probes"].get("pass_deliver_request", {}).get("matched")
             ),
             "consumer_drift_kind": controller_consumers.get("drift_kind"),
             "refusal_guidance_issues": refusal_guidance_issues,

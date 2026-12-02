@@ -4,6 +4,15 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.6 - 2026-12-02
+
+- Changed: the `guard_delivery_coherence` doctor probe now follows the Worktree Controller 1.39 floor semantics.
+  - A plain `agent-session deliver request/status/recover` or `coordination probe` call must pass unchanged.
+  - Other shell calls, including `rclone copy` and a shell write, must be rewritten to `writer-session floor-exec`.
+  - An AGY `write_file` into the canonical checkout must be denied.
+  - Any probe that does not match is `guard_probe_failed`.
+- Removed: the doctor's `canonical-readonly-clis.toml` inspection and the consumer static-marker checks (`consumer_static_deliver_request_marker`, `wc_hook_admits_verbs`, the `canonical_delivery_policy_only` warning). The classifier they described is gone. Host-only verbs enforce their own boundary since 1.4.5.
+
 ## 1.4.5 - 2026-12-02
 
 - Fixed (security): host-only verbs now enforce the host-terminal boundary themselves, instead of relying on the Worktree Controller hook's text classifier. These verbs are grant register/revoke, `task admit/handoff/continue`, `deliver submit/adopt/execute/dispatch/reconcile-remote`, and Research Job policy register/revoke, worker dispatch and unit installer. They return `UNTRUSTED_CALLER_CONTEXT` / `POLICY_ADMIN_FORBIDDEN` in either of two cases, both judged from kernel facts:
