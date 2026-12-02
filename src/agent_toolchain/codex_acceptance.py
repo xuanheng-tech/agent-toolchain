@@ -51,7 +51,7 @@ def run(config: delivery.GovernanceConfig, run_id: str, grant_id: str) -> dict[s
     executable = shutil.which("codex")
     if not executable or not Path(executable).resolve().is_relative_to("/usr"):
         raise rw.WorkspaceError("CLIENT_BIN_UNAVAILABLE", "install the native Codex CLI under /usr")
-    grant = delivery.load_and_verify_drive_grant(config, grant_id)["grant"]
+    grant = delivery.load_and_verify_drive_grant(config, grant_id, access="write")["grant"]
     destination = f"{grant['remote']}{grant['allowed_prefix']}/{wid}"
     source = config.storage.data_root / wid / "work" / "artifact.txt"
     challenge = ("Codex Research Workspace acceptance " + secrets.token_hex(16) + "\n").encode()

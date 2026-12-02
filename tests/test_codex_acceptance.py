@@ -82,6 +82,22 @@ class AcceptanceTests(unittest.TestCase):
             self.run_probe()
         self.assertEqual(replay.exception.code, "WORKSPACE_ALREADY_EXISTS")
 
+    def test_read_grant_is_rejected_before_creating_a_workspace(self):
+        delivery.register_drive_grant(
+            self.config,
+            grant_id="read-only",
+            access="read",
+            prefix="gdrive:research-out",
+            folder_id="folder_id_valid_001",
+        )
+        with (
+            mock.patch.object(codex_acceptance.shutil, "which", return_value="/usr/bin/true"),
+            self.assertRaises(delivery.GovernanceError) as refused,
+        ):
+            codex_acceptance.run(self.config, "fixture", "read-only")
+        self.assertEqual(refused.exception.code, "DRIVE_GRANT_ACCESS_DENIED")
+        self.assertFalse(self.storage.data_root.exists())
+
     def test_client_cannot_report_host_delivery(self):
         attempt = self.run_probe(extra={"artifact_delivery": "passed"})
         self.assertEqual(attempt["error"]["code"], "INVALID_ACCEPTANCE_REPORT")

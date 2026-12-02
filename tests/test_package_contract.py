@@ -264,7 +264,7 @@ class PackageAndCliContractTests(unittest.TestCase):
             if not file_path.is_file():
                 continue
             rel = file_path.relative_to(ROOT)
-            if rel.parts[0] in {".git", ".venv", ".ruff_cache", ".pytest_cache", "__pycache__"}:
+            if rel.parts[0] in {".git", ".venv", ".ruff_cache", ".pytest_cache", "dist", "__pycache__"}:
                 continue
             if "__pycache__" in rel.parts:
                 continue
