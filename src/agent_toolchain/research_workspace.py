@@ -1298,6 +1298,7 @@ def launch_workspace_client_session(
         and `settings_path` into the HMAC-signed session record BEFORE the client execs
       - Guaranteed `0400` settings file and session record cleanup on exit after PGID death.
     """
+    from agent_toolchain import drive_fetch
     from agent_toolchain.client_adapters import (
         ClientAdapterError,
         build_client_launch_plan,
@@ -1333,7 +1334,7 @@ def launch_workspace_client_session(
             guard_hook_bin=guard_hook_bin,
             client_bin=client_bin,
             network_profile=network_profile,
-            additional_read_dirs=(readonly_dir,),
+            additional_read_dirs=(readonly_dir, drive_fetch.prepare_inbox(sid)),
             client_args=client_args,
             continuation_brief_path=continuation_brief_path,
             allow_missing_client_bin=delegated_runner is not None and client_bin is None,
@@ -4215,7 +4216,7 @@ def _verify_drive_grant_authority_active(drive_grant: dict[str, Any], config: St
                 storage=config,
             )
             try:
-                grec = _ad.load_and_verify_drive_grant(gcfg, gid, require_active=True)
+                grec = _ad.load_and_verify_drive_grant(gcfg, gid, require_active=True, access="write")
             except _ad.GovernanceError as exc:
                 raise WorkspaceError(exc.code, exc.reason) from exc
             gbody = grec["grant"]
@@ -4261,7 +4262,7 @@ def _verify_drive_grant_authority_active(drive_grant: dict[str, Any], config: St
             gcfg = _ad.GovernanceConfig(governance_root=groot, storage=config)
             if dpg.get("drive_grant_id"):
                 try:
-                    grec = _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=True)
+                    grec = _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=True, access="write")
                 except _ad.GovernanceError as exc:
                     raise WorkspaceError(exc.code, exc.reason) from exc
                 gbody = grec["grant"]

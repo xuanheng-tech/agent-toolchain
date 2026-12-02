@@ -4,6 +4,11 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.8 - 2026-12-02
+
+- Added `agent-session fetch request/status/list` for session-scoped, host-dispatched Drive reads. Read-only grants authorize a pinned folder subtree and optional exact files. The worker verifies parent IDs, enforces byte limits and publishes content hashes and Google Docs export metadata with the inbox path.
+- Extended `research-workspace job install-dispatcher` with a fixed systemd user path/service pair for pending fetches. Existing delivery grants retain write-only access.
+
 ## 1.4.6 - 2026-12-02
 
 - Changed: the `guard_delivery_coherence` doctor probe now follows the Worktree Controller 1.39 floor semantics.

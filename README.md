@@ -2,7 +2,7 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.4.6**.
+Current source version: **1.4.8**.
 
 ## Overview
 
@@ -24,13 +24,13 @@ Current source version: **1.4.6**.
 Install from a built wheel or source checkout:
 
 ```bash
-uv tool install 'coding-agent-toolchain==1.4.1'
+uv tool install 'coding-agent-toolchain==1.4.8'
 ```
 
 Or using `pip`:
 
 ```bash
-pip install 'coding-agent-toolchain==1.4.1'
+pip install 'coding-agent-toolchain==1.4.8'
 ```
 
 From a local source checkout, thin executable wrappers are available directly at the repository root:
@@ -75,6 +75,33 @@ tool-temp-dir create my-task
 tool-temp-dir dry-run-cleanup /tmp/tool-task-my-task-0123456789abcdef
 tool-temp-dir cleanup /tmp/tool-task-my-task-0123456789abcdef
 ```
+
+### Reading Google Drive from a session
+
+AGY, Codex and Claude use `agent-session fetch` as their sole interactive Drive read entry point. The session queues a signed request. The host user service verifies the grant and downloads the file with its own rclone configuration. Research jobs continue to stage their declared `drive_inputs` under the job's signed policy.
+
+After installing 1.4.8, run the dispatcher installer and register the desired folder from the host terminal. Replace the quoted placeholders. The lookup must return exactly one real folder ID.
+
+```bash
+research-workspace job install-dispatcher
+remote='<remote>:'
+folder='<top-level-folder-name>'
+folder_id=$(rclone lsjson --dirs-only --drive-skip-shortcuts "$remote" |
+  jq -er --arg name "$folder" '[.[] | select(.IsDir and .Name == $name) | .ID] | select(length == 1) | .[0] | strings | select(length > 0)') &&
+agent-session grant register --access read --grant-id '<grant-id>' \
+  --prefix "${remote}${folder}" --folder-id "$folder_id" \
+  --allowed-client agy --allowed-client codex --allowed-client claude
+```
+
+```bash
+agent-session fetch request --grant-id '<grant-id>' --file-id '<drive-file-id>'
+agent-session fetch list
+agent-session fetch status --fetch-id '<fetch-id>'
+```
+
+On `READY`, open `receipt.inbox_path`. The receipt identifies the source file, parent IDs, remote modification time, source MIME type, downloaded size, MD5 and SHA-256. Native Google Docs export as DOCX. Use `--name <filename>` on the request to choose a local name. The inbox is outside the checkout, under the session's directory in `~/.local/share/agent-toolchain/inbox`. A failed request reports its error code through status.
+
+Existing and default grants authorize delivery only. Register a separate `--access read` grant for fetches. It uses the existing client, mode and task constraints. The worker walks real child IDs from the pinned folder, skips shortcuts and rechecks the chain before publishing. Add a repeatable `--read-file <parent-id>/<file-id>` at registration to authorize an individual file elsewhere. The parent locates metadata on rclone 1.60 and grants access only to that file. A moved explicit file needs an updated locator if it is outside the grant subtree. `--single-use` consumes a read grant on the first verified fetch. `agent-session grant revoke --grant-id <grant-id>` stops pending and future reads. A completed fetch remains a local snapshot. The default file limit is 50 MiB, capped at 128 MiB.
 
 ### Governed worktree delivery (`wc-deliver`)
 

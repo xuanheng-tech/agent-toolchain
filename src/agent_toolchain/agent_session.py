@@ -52,7 +52,7 @@ import sys
 import threading
 from typing import Any
 
-from agent_toolchain import __version__
+from agent_toolchain import __version__, drive_fetch
 from agent_toolchain import artifact_delivery as delivery
 from agent_toolchain import client_adapters as adapters
 from agent_toolchain.research_egress import (
@@ -990,6 +990,7 @@ def _launch_research_workspace(
             str(config.agy_bin),
             "--settings",
             str(settings_path),
+            "--add-dir", str(drive_fetch.prepare_inbox(sid)),
             *client_args,
         ]
 
@@ -1170,7 +1171,7 @@ def _launch_governed_canonical_readonly(
             state_root=config.storage.state_root,
             working_dir=launch_cwd,
             guard_hook_bin=config.expected_rw_bin,
-            additional_read_dirs=(resolved_outbox_pending,) if resolved_outbox_pending is not None else (),
+            additional_read_dirs=tuple(path for path in (resolved_outbox_pending, drive_fetch.prepare_inbox(sid_c)) if path is not None),
             client_args=client_args,
         )
         try:
@@ -1307,6 +1308,7 @@ def _launch_governed_canonical_readonly(
             "--settings",
             str(settings_path),
         ]
+        agy_argv.extend(["--add-dir", str(drive_fetch.prepare_inbox(sid))])
         if resolved_outbox is not None:
             agy_argv.extend(["--add-dir", str(resolved_outbox)])
         agy_argv.extend(client_args)
@@ -1599,7 +1601,7 @@ def run_session(
 
 
 _SUBCOMMAND_VERBS = frozenset(
-    {"readiness", "admit", "launch", "task", "grant", "deliver", "clients", "coordination"}
+    {"readiness", "admit", "launch", "task", "grant", "deliver", "fetch", "clients", "coordination"}
 )
 
 
@@ -1731,6 +1733,8 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     grant_sub = p_grant.add_subparsers(dest="grant_action", required=True)
     p_gr = grant_sub.add_parser("register")
     p_gr.add_argument("--grant-id", required=True)
+    p_gr.add_argument("--access", choices=("read", "write"), default="write")
+    p_gr.add_argument("--read-file", action="append", metavar="PARENT_ID/FILE_ID")
     p_gr.add_argument("--prefix", required=True)
     p_gr.add_argument("--folder-id", required=True)
     p_gr.add_argument("--allow-mode", action="append", choices=delivery.DELIVERY_SOURCE_MODES, default=None)
@@ -1753,6 +1757,8 @@ def build_subcommand_parser() -> argparse.ArgumentParser:
     p_gv = grant_sub.add_parser("revoke")
     p_gv.add_argument("--grant-id", required=True)
     p_gv.add_argument("--reason", default="")
+
+    drive_fetch.add_parser(sub)
 
     p_dlv = sub.add_parser("deliver", help="unified controlled artifact delivery, status, recovery, and reconciliation")
     dlv_sub = p_dlv.add_subparsers(dest="deliver_action", required=True)
@@ -2081,7 +2087,7 @@ def _dispatch_subcommand(
             if args.grant_action == "register":
                 pin_spec: dict[str, Any] | None = None
                 pin_args = (args.pin_source_file, args.pin_source_sha256, args.pin_source_size)
-                if any(x is not None for x in pin_args) or args.single_use:
+                if any(x is not None for x in pin_args) or (args.single_use and args.access == "write"):
                     if not (args.pin_source_file and args.pin_source_sha256 and args.pin_source_size is not None):
                         raise SessionError(
                             "INVALID_DRIVE_GRANT",
@@ -2104,6 +2110,9 @@ def _dispatch_subcommand(
                     allow_task_outbox=args.allow_task_outbox,
                     allowed_task_id_patterns=args.allowed_task_pattern,
                     pinned_source_file=pin_spec,
+                    access=args.access,
+                    read_files=args.read_file,
+                    single_use_read=args.single_use and args.access == "read",
                     max_file_bytes=args.max_file_bytes,
                     max_total_bytes=args.max_total_bytes,
                     note=args.note,
@@ -2122,6 +2131,11 @@ def _dispatch_subcommand(
                 res = delivery.revoke_drive_grant(gcfg, args.grant_id, reason=args.reason)
             else:
                 raise SessionError("UNKNOWN_SUBCOMMAND", f"unknown grant action: {args.grant_action!r}")
+            print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if args.verb == "fetch":
+            res = drive_fetch.run(gcfg, args)
             print(json.dumps(res, ensure_ascii=False, sort_keys=True))
             return 0
 

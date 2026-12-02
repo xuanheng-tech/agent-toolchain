@@ -453,7 +453,7 @@ def _resolve_policy_drive_grant_effective(
         )
         gcfg = _ad.GovernanceConfig(governance_root=groot, storage=config.ws_config)
         try:
-            grec = _ad.load_and_verify_drive_grant(gcfg, gid, require_active=require_active)
+            grec = _ad.load_and_verify_drive_grant(gcfg, gid, require_active=require_active, access="write")
         except _ad.GovernanceError as exc:
             raise JobError(exc.code, exc.reason) from exc
         expected_sha = str(dgr.get("grant_sha256") or "").strip()
@@ -515,7 +515,7 @@ def _resolve_policy_drive_grant_effective(
         gcfg = _ad.GovernanceConfig(governance_root=groot, storage=config.ws_config)
         if dpg.get("drive_grant_id"):
             try:
-                grec = _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=require_active)
+                grec = _ad.load_and_verify_drive_grant(gcfg, str(dpg["drive_grant_id"]), require_active=require_active, access="write")
             except _ad.GovernanceError as exc:
                 raise JobError(exc.code, exc.reason) from exc
             gbody = grec["grant"]
@@ -695,7 +695,7 @@ def register_policy(config: JobStorageConfig, raw_policy: dict[str, Any]) -> dic
         )
         gcfg = _ad.GovernanceConfig(governance_root=groot, storage=config.ws_config)
         try:
-            grec = _ad.load_and_verify_drive_grant(gcfg, ref_gid, require_active=True)
+            grec = _ad.load_and_verify_drive_grant(gcfg, ref_gid, require_active=True, access="write")
         except _ad.GovernanceError as exc:
             raise JobError(exc.code, exc.reason) from exc
         gbody = grec["grant"]
@@ -843,7 +843,7 @@ def register_policy(config: JobStorageConfig, raw_policy: dict[str, Any]) -> dic
         if linked_gid_raw is not None:
             linked_gid = str(linked_gid_raw).strip()
             try:
-                grec = _ad.load_and_verify_drive_grant(gcfg, linked_gid, require_active=True)
+                grec = _ad.load_and_verify_drive_grant(gcfg, linked_gid, require_active=True, access="write")
             except _ad.GovernanceError as exc:
                 raise JobError(exc.code, exc.reason) from exc
             gbody = grec["grant"]
@@ -1685,12 +1685,20 @@ def _fetch_drive_input_file(
     ws_config: rw.StorageConfig,
     *,
     max_file_bytes: int,
+    skip_shortcuts: bool = False,
 ) -> dict[str, Any]:
     dest_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cmd = ["backend", "copyid", item["remote"], item["file_id"], str(dest_file)]
+    cmd = ["backend", "copyid", item["remote"]]
     if item.get("export_formats"):
         cmd.extend(["--drive-export-formats", str(item["export_formats"])])
+    if skip_shortcuts:
+        cmd.append("--drive-skip-shortcuts")
+    cmd.extend(["--max-transfer", f"{max_file_bytes + 1}B", "--cutoff-mode", "hard",
+                "--", item["file_id"], str(dest_file)])
     rc, _out, err = _run_rclone_job(cmd, ws_config)
+    if rc == 8:  # rclone's max-transfer exit status, including unknown-size native exports.
+        dest_file.unlink(missing_ok=True)
+        raise JobError("READONLY_INPUT_TOO_LARGE", f"Drive file exceeds {max_file_bytes} bytes")
     if rc != 0 or not dest_file.is_file() or dest_file.is_symlink():
         with suppress(OSError):
             dest_file.unlink(missing_ok=True)
@@ -4077,7 +4085,20 @@ def install_job_dispatcher(
         f"ExecStart={exec_deliveries_argv}\n"
         "UMask=0077\n"
     )
+    fetch_path = "agent-toolchain-drive-fetch.path"
+    fetch_service = "agent-toolchain-drive-fetch.service"
+    pending = gov_root / "fetches" / "pending"
+    fetch_command = " ".join(_unit_quote_arg(tok) for tok in (str(as_exe), "fetch", "dispatch-pending", "--json"))
     units = {
+        fetch_path: (
+            f"{DISPATCHER_UNIT_MARKER}[Unit]\nDescription=Watch pending Drive reads\n\n"
+            f"[Path]\nPathExistsGlob={_unit_escape_path(pending)}/fetch-*.json\nUnit={fetch_service}\n\n"
+            "[Install]\nWantedBy=default.target\n"
+        ),
+        fetch_service: (
+            f"{DISPATCHER_UNIT_MARKER}[Unit]\nDescription=Fetch authorized Drive files\n\n"
+            f"[Service]\nType=oneshot\nExecStart={fetch_command}\nUMask=0077\n"
+        ),
         DISPATCHER_PATH_UNIT: path_unit,
         DISPATCHER_SERVICE_UNIT: service_unit,
     }
@@ -4118,7 +4139,7 @@ def install_job_dispatcher(
         if not systemctl:
             raise JobError("SYSTEMCTL_UNAVAILABLE", "systemctl executable not found for dispatcher activation")
         subprocess.run([systemctl, "--user", "daemon-reload"], check=True, timeout=30)
-        subprocess.run([systemctl, "--user", "enable", "--now", DISPATCHER_PATH_UNIT], check=True, timeout=30)
+        subprocess.run([systemctl, "--user", "enable", "--now", DISPATCHER_PATH_UNIT, fetch_path], check=True, timeout=30)
         systemd_activated = True
 
     return {

@@ -894,6 +894,9 @@ def register_drive_grant(
     grant_id: str,
     prefix: str,
     folder_id: str,
+    access: str = "write",
+    read_files: list[str] | None = None,
+    single_use_read: bool = False,
     allowed_modes: list[str] | None = None,
     allowed_clients: list[str] | None = None,
     allowed_source_roots: list[str] | None = None,
@@ -944,14 +947,28 @@ def register_drive_grant(
         extra_forbidden_roots=extra_forbidden,
     )
 
-    key = _ensure_gov_key(config.governance_root)
-    gpath = _grant_path(config.governance_root, gid)
-    now = rw._now_iso()
     grant_body: dict[str, Any] = {
         **built,
         "allowed_modes": sorted(set(modes)),
         "quota_scope": DRIVE_GRANT_QUOTA_SCOPE,
     }
+    if access not in {"read", "write"}:
+        raise GovernanceError("INVALID_DRIVE_GRANT", "access must be read or write")
+    if access == "read":
+        if norm_pin or norm_roots or not allow_task_outbox:
+            raise GovernanceError("INVALID_DRIVE_GRANT", "source constraints apply only to write grants")
+        grant_body["quota_scope"] = "per_fetch"
+        grant_body["access"] = "read"
+        grant_body["single_use"] = single_use_read
+        locations = {}
+        for location in read_files or []:
+            parent, _, file_id = location.partition("/")
+            if not all(rw._VALID_FOLDER_ID_RE.fullmatch(v) and v not in rw.HARD_DENIED_DRIVE_TOKENS for v in (parent, file_id)):
+                raise GovernanceError("INVALID_DRIVE_GRANT", "--read-file requires PARENT_ID/FILE_ID")
+            locations[file_id] = parent
+        grant_body["read_files"] = locations
+    elif read_files or single_use_read:
+        raise GovernanceError("INVALID_DRIVE_GRANT", "read file scopes require read access")
     if norm_clients is not None:
         grant_body["allowed_clients"] = norm_clients
     if norm_roots is not None:
@@ -965,6 +982,9 @@ def register_drive_grant(
         grant_body["pinned_source_file"] = norm_pin
     grant_sha = rw.compute_grant_sha256(grant_body)
 
+    key = _ensure_gov_key(config.governance_root)
+    gpath = _grant_path(config.governance_root, gid)
+    now = rw._now_iso()
     with rw._file_lock(_grant_lock_path(config.governance_root)):
         if gpath.exists() or gpath.is_symlink():
             raise GovernanceError(
@@ -1002,7 +1022,7 @@ def register_drive_grant(
                 "allow_task_outbox": bool(allow_task_outbox),
                 "allowed_task_id_patterns": norm_task_patterns,
                 "pinned_source_file": norm_pin,
-                "quota_scope": DRIVE_GRANT_QUOTA_SCOPE,
+                "quota_scope": grant_body["quota_scope"],
                 "grant_sha256": grant_sha,
             },
         )
@@ -1014,6 +1034,7 @@ def load_and_verify_drive_grant(
     grant_id: str,
     *,
     require_active: bool = True,
+    access: str | None = None,
 ) -> dict[str, Any]:
     """Load and cryptographically verify a persisted ``drive-grant/v1`` record."""
     gid = _validate_gov_id(grant_id, field_name="grant_id", code="INVALID_DRIVE_GRANT")
@@ -1055,6 +1076,8 @@ def load_and_verify_drive_grant(
             "DRIVE_GRANT_REVOKED",
             f"Drive grant {gid!r} is not ACTIVE (status={record.get('status')!r})",
         )
+    if access is not None and grant.get("access", "write") != access:
+        raise GovernanceError("DRIVE_GRANT_ACCESS_DENIED", f"Drive grant {gid!r} does not authorize {access}")
     # Validate optional machine-executable constraint schemas if present (never mutating legacy grants).
     if "allowed_clients" in grant and grant["allowed_clients"] is not None:
         _normalize_grant_allowed_clients(grant["allowed_clients"])
@@ -1266,6 +1289,8 @@ def find_matching_active_drive_grant(
         if rec.get("status") != "ACTIVE":
             continue
         g = rec["grant"]
+        if g.get("access", "write") != "write":
+            continue
         if g.get("remote") != remote or g.get("allowed_prefix") != norm_prefix:
             continue
         if folder_id is not None and g.get("target_folder_id") != folder_id.strip():
@@ -1302,7 +1327,7 @@ def _assert_no_revoked_drive_grant_for_target(
                 return True
         return False
 
-    matching = [g for g in listed if _matches_target(g.get("grant") or {})]
+    matching = [g for g in listed if g["grant"].get("access", "write") == "write" and _matches_target(g["grant"])]
     if matching and all(g.get("status") != "ACTIVE" for g in matching):
         raise GovernanceError(
             "DRIVE_GRANT_REVOKED",
@@ -1332,7 +1357,7 @@ def _resolve_drive_authorization(
     resolved_gid: str | None = None
 
     if drive_grant_id:
-        grant_rec = load_and_verify_drive_grant(config, drive_grant_id, require_active=True)
+        grant_rec = load_and_verify_drive_grant(config, drive_grant_id, require_active=True, access="write")
         grant_dict = dict(grant_rec["grant"])
         resolved_gid = str(grant_rec["grant_id"])
         if mode not in set(grant_dict.get("allowed_modes") or []):
@@ -4371,7 +4396,7 @@ def _execute_delivery(
 
         # Verify grant is still ACTIVE and matches delivery manifest fields when backed by grant registry.
         if record.get("drive_grant_id"):
-            grant_rec = load_and_verify_drive_grant(config, str(record["drive_grant_id"]), require_active=True)
+            grant_rec = load_and_verify_drive_grant(config, str(record["drive_grant_id"]), require_active=True, access="write")
             gbody = grant_rec["grant"]
             recorded_gsha = record.get("drive_grant_sha256")
             if (
@@ -5135,8 +5160,9 @@ def _resolve_delivery_principal(
     *,
     cwd: Path | None = None,
     host_admin: bool = False,
+    allow_research: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Unified principal resolver for request/status/list/recover across 4 explicit classes:
+    """Unified principal resolver for scoped agent operations. Fetch also admits signed research sessions:
 
       - ``strict_crs``: kernel ``/proc`` signed ``canonical-readonly`` session bound to
         ``(session_id, task_id, outbox_dir, client_id)``.
@@ -5156,7 +5182,11 @@ def _resolve_delivery_principal(
             f"caller session lineage check failed ({exc.code}): {exc.reason}",
         ) from exc
 
-    if active is not None and active.get("session_mode") != "canonical-readonly":
+    # Existing signed workspace records identify their mode by workspace_id.
+    active_mode = None
+    if active is not None:
+        active_mode = active.get("session_mode") or ("research-workspace" if active.get("workspace_id") else None)
+    if active is not None and active_mode != "canonical-readonly" and not (allow_research and active_mode == "research-workspace"):
         raise GovernanceError(
             "UNTRUSTED_CALLER_CONTEXT",
             f"controlled delivery operation is forbidden inside isolated Research Workspace session "
@@ -5199,14 +5229,15 @@ def _resolve_delivery_principal(
                 "CLIENT_FORBIDDEN",
                 f"unknown or forbidden client_id {raw_cid!r} in canonical-readonly session",
             )
+        canonical = active_mode == "canonical-readonly"
         binding = {
             **ident,
             "uid": os.getuid(),
             "exe_realpath": exe_real,
             "cwd": str(eff_cwd),
-            "principal_type": "strict_crs",
-            "detected_mode": "canonical-readonly",
-            "strict_crs": True,
+            "principal_type": "strict_crs" if canonical else "research_session",
+            "detected_mode": active_mode,
+            "strict_crs": canonical,
             "client_id": raw_cid,
             "provider_ancestor": provider_ancestor,
             "ancestor_session_id": active.get("session_id"),
@@ -5827,7 +5858,7 @@ def request_delivery_host_dispatch(
         gid = str(record.get("drive_grant_id") or "")
         if not gid:
             raise GovernanceError("DRIVE_GRANT_REQUIRED", f"delivery {did!r} missing drive_grant_id")
-        grec = load_and_verify_drive_grant(config, gid, require_active=True)
+        grec = load_and_verify_drive_grant(config, gid, require_active=True, access="write")
         if record.get("drive_grant_sha256") and grec.get("grant_sha256") != record.get("drive_grant_sha256"):
             raise GovernanceError("GRANT_INTEGRITY_VIOLATION", f"drive-grant/v1 {gid!r} digest drifted")
 
@@ -6007,7 +6038,7 @@ def dispatch_pending_deliveries(
             gid = str(rec_live.get("drive_grant_id") or "")
             if not gid:
                 raise GovernanceError("DRIVE_GRANT_REQUIRED", f"delivery {did!r} missing drive_grant_id")
-            grec = load_and_verify_drive_grant(config, gid, require_active=True)
+            grec = load_and_verify_drive_grant(config, gid, require_active=True, access="write")
             if rec_live.get("drive_grant_sha256") and grec.get("grant_sha256") != rec_live.get("drive_grant_sha256"):
                 raise GovernanceError(
                     "GRANT_INTEGRITY_VIOLATION",
@@ -6161,7 +6192,7 @@ def request_controlled_delivery(
             ],
         )
 
-    grant_rec = load_and_verify_drive_grant(config, str(eff_gid).strip(), require_active=True)
+    grant_rec = load_and_verify_drive_grant(config, str(eff_gid).strip(), require_active=True, access="write")
     grant_dict = dict(grant_rec["grant"])
     resolved_gid = str(grant_rec["grant_id"])
     grant_sha256 = str(grant_rec["grant_sha256"])
@@ -6688,7 +6719,7 @@ def reconcile_remote_delivery(
     if not norm_rpath:
         raise GovernanceError("DELIVER_INVALID_DESTINATION", "--remote-path must be a non-empty relative path")
 
-    grant_rec = load_and_verify_drive_grant(config, drive_grant_id.strip(), require_active=True)
+    grant_rec = load_and_verify_drive_grant(config, drive_grant_id.strip(), require_active=True, access="write")
     grant_dict = dict(grant_rec["grant"])
     resolved_gid = str(grant_rec["grant_id"])
     grant_sha256 = str(grant_rec["grant_sha256"])

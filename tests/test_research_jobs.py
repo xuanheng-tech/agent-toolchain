@@ -123,8 +123,8 @@ class FakeRcloneDrive:
             return 2, "", "empty args"
         cmd = args[0]
         if cmd == "backend" and len(args) >= 5 and args[1] == "copyid":
-            file_id = args[3]
-            dest = Path(args[4])
+            file_id, destination = args[args.index("--") + 1:]
+            dest = Path(destination)
             if file_id not in self.drive_files:
                 return 1, "", f"file_id not found: {file_id}"
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1909,7 +1909,7 @@ class HardeningAndContractConsistencyTests(unittest.TestCase):
             self.assertIn("dispatch-pending", svc_u.read_text(encoding="utf-8"))
 
             inst2 = rj.install_job_dispatcher(host_cfg, unit_dir=unit_dir, rw_bin=fake_rw, enable=False)
-            self.assertEqual(len(inst2["backups"]), 2)
+            self.assertEqual(len(inst2["backups"]), 4)
 
             unowned_dir = root / "unowned-units"
             unowned_dir.mkdir()

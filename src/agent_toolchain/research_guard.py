@@ -50,7 +50,7 @@ import stat
 import sys
 from typing import IO, Any
 
-from agent_toolchain import __version__
+from agent_toolchain import __version__, drive_fetch
 from agent_toolchain.artifact_delivery import is_protected_or_sensitive_path
 from agent_toolchain.research_workspace import (
     FORBIDDEN_WORKSPACE_DIRS,
@@ -363,7 +363,8 @@ def _evaluate_session_start_hook(
         additional_lines.append(
             f"[Agent Toolchain Guarded Session] mode={smode} client={protocol_client} session_id={sid}"
         )
-
+        additional_lines.append("Read Drive files through agent-session fetch request --grant-id ID --file-id ID; "
+                                "use fetch status --fetch-id ID for the verified inbox path.")
     if brief_path_raw:
         bp = Path(brief_path_raw)
         try:
@@ -641,8 +642,10 @@ def _extract_and_validate_read_paths(
     base_dir: Path,
     work_dir: Path,
     readonly_dir: Path,
+    inbox: Path | None = None,
 ) -> dict[str, Any]:
     _reject_unexpected_path_keys(tool_args, set(READ_PATH_KEYS), tool_name)
+    roots = (work_dir, readonly_dir, inbox) if inbox is not None and inbox.is_dir() else (work_dir, readonly_dir)
     found_any = False
     overwrites: dict[str, Any] = {}
     for key in READ_PATH_KEYS:
@@ -659,7 +662,7 @@ def _extract_and_validate_read_paths(
             norm = _normalize_target_lexical(mapped, base_dir)
             _validate_path_within_roots(
                 norm,
-                (work_dir, readonly_dir),
+                roots,
                 writable=False,
                 scan_dir_tree=True,
             )
@@ -680,7 +683,7 @@ def _extract_and_validate_read_paths(
                 norm = _normalize_target_lexical(mapped, base_dir)
                 _validate_path_within_roots(
                     norm,
-                    (work_dir, readonly_dir),
+                    roots,
                     writable=False,
                     scan_dir_tree=True,
                 )
@@ -697,7 +700,7 @@ def _extract_and_validate_read_paths(
         if tool_name in READ_DIR_TOOLS and default_cwd is not None:
             _validate_path_within_roots(
                 default_cwd,
-                (work_dir, readonly_dir),
+                roots,
                 writable=False,
                 scan_dir_tree=True,
             )
@@ -1293,7 +1296,7 @@ def _validate_canonical_agent_session(
 ) -> tuple[bool, str, str | None]:
     """Allow strictly structured `agent-session deliver {request,status,recover,list}`, `grant list`, & `readiness` in CRS."""
     if not args:
-        return False, "only `agent-session deliver {request,status,recover,list}`, `grant list`, or `readiness` is permitted in Canonical Read-only mode", None
+        return False, "only `agent-session fetch {request,status,list}`, `deliver {request,status,recover,list}`, `grant list`, or `readiness` is permitted in Canonical Read-only mode", None
     verb = args[0]
     if verb == "readiness":
         action: str | None = None
@@ -1318,7 +1321,7 @@ def _validate_canonical_agent_session(
         }
         flag_start_idx = 1
     elif len(args) < 2:
-        return False, "only `agent-session deliver {request,status,recover,list}`, `grant list`, or `readiness` is permitted in Canonical Read-only mode", None
+        return False, "only `agent-session fetch {request,status,list}`, `deliver {request,status,recover,list}`, `grant list`, or `readiness` is permitted in Canonical Read-only mode", None
     elif verb == "grant":
         action = args[1]
         if action != "list":
@@ -1329,6 +1332,15 @@ def _validate_canonical_agent_session(
             "required_flags": frozenset(),
             "xor_flags": None,
         }
+        flag_start_idx = 2
+    elif verb == "fetch":
+        action = args[1]
+        flags = {"request": {"--grant-id": "id", "--file-id": "drive_id", "--name": "utf8_name"},
+                 "status": {"--fetch-id": "id"}, "list": {}}.get(action)
+        if flags is None:
+            return False, f"disallowed agent-session fetch action {action!r}", None
+        spec = {"value_flags": flags, "bool_flags": {"--json"}, "required_flags": set(flags) - {"--name"},
+                "xor_flags": None}
         flag_start_idx = 2
     elif verb == "deliver":
         action = args[1]
@@ -1345,7 +1357,8 @@ def _validate_canonical_agent_session(
         return False, bin_err, None
 
     home = Path.home().resolve(strict=False)
-    outbox_only_roots = tuple(r for r in allowed_roots if r != canonical_root and not r.is_relative_to(canonical_root))
+    outbox_only_roots = tuple(r for r in allowed_roots if r != canonical_root and not r.is_relative_to(canonical_root)
+                              and not r.is_relative_to(drive_fetch.default_inbox_root()))
     value_flags: dict[str, str] = spec["value_flags"]
     bool_flags: frozenset[str] = spec["bool_flags"]
     seen: set[str] = set()
@@ -1407,6 +1420,9 @@ def _validate_canonical_agent_session(
                 or any(seg in {".", "..", ".git"} or seg.startswith("-") for seg in val.strip("/").split("/"))
             ):
                 return False, f"invalid --subpath {val!r}", None
+        elif kind == "drive_id":
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,128}", val):
+                return False, "invalid Drive file ID", None
         elif kind == "utf8_name":
             if (
                 not val
@@ -1434,7 +1450,10 @@ def _validate_canonical_agent_session(
             if not val or len(val) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in val):
                 return False, "invalid --note text", None
         seen.add(flag)
-        clean_args.extend([flag, val])
+        if kind == "drive_id":
+            clean_args.append(f"{flag}={val}")
+        else:
+            clean_args.extend([flag, val])
         i += step
 
     if not spec["required_flags"].issubset(seen):
@@ -2107,7 +2126,7 @@ def _evaluate_canonical_readonly_hook(
         return _format_client_decision(
             _deny(
                 f"tool {tool_name!r} is forbidden in Canonical Read-only mode "
-                "(use controlled `agent-session deliver request` rather than unmanaged remote MCP/web connectors)"
+                "(read via `agent-session fetch request` or upload via `agent-session deliver request`)"
             ),
             protocol_client,
             original_tool_input=tool_args,
@@ -2120,6 +2139,8 @@ def _evaluate_canonical_readonly_hook(
         )
 
     allowed_read_roots = (effective_read_root, outbox_dir) if outbox_dir is not None else (effective_read_root,)
+    if all(k in session for k in ("session_id", "boot_id", "pid", "start_ticks")):
+        allowed_read_roots += (drive_fetch.guarded_inbox(session),)
     default_repo_base = effective_read_root if effective_read_root.is_dir() else effective_read_root.parent
 
     raw_cwd = payload.get("cwd") if isinstance(payload, dict) else None
@@ -2437,7 +2458,7 @@ def evaluate_pretool_hook(
         return _format_client_decision(
             _deny(
                 f"tool {tool_name!r} is forbidden in Research Workspace mode "
-                "(use controlled `agent-session deliver request` or workspace egress proxy rather than unmanaged MCP/web tools)"
+                "(read Drive via `agent-session fetch request` or use the workspace egress proxy)"
             ),
             protocol_client,
             original_tool_input=tool_args,
@@ -2471,6 +2492,7 @@ def evaluate_pretool_hook(
                 tool_name,
                 tool_args,
                 default_cwd,
+                inbox=drive_fetch.guarded_inbox(session),
                 base_dir=base_dir,
                 work_dir=work_dir,
                 readonly_dir=readonly_dir,
@@ -2559,6 +2581,20 @@ def evaluate_pretool_hook(
             if rel and rel != ".":
                 rel_cwd = rel
 
+        if cmd_val.lstrip().startswith("agent-session "):
+            try:
+                tokens = shlex.split(cmd_val)
+            except ValueError as exc:
+                return _format_client_decision(_deny(str(exc)), protocol_client)
+            if tokens[:2] == ["agent-session", "fetch"]:
+                ok, reason, command = _validate_canonical_agent_session(
+                    tokens[1:], canonical_root=work_dir, base_dir=base_dir,
+                    allowed_roots=(work_dir,), forbidden_roots=(cfg.storage.state_root,),
+                )
+                if not ok:
+                    return _format_client_decision(_deny(reason), protocol_client)
+                overwrites[cmd_key] = command
+                return _format_client_decision(_allow(overwrite=overwrites), protocol_client, original_tool_input=tool_args)
         b64_cmd = base64.b64encode(cmd_val.encode("utf-8")).decode("ascii")
         exec_argv = [
             *_resolve_rw_exec_prefix(cfg),
