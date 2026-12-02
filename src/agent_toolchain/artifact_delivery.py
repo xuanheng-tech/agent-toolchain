@@ -318,6 +318,7 @@ def _compute_record_mac(key: bytes, record: dict[str, Any], mac_field: str) -> s
 
 
 _UID_MAP_PATH = Path("/proc/self/uid_map")
+_CGROUP_PATH = Path("/proc/self/cgroup")
 _INITIAL_USER_NS_UID_MAP = ("0", "0", "4294967295")
 
 
@@ -345,11 +346,12 @@ def host_terminal_violation(start_pid: int | None = None, *, agent_request_bound
     """Return why the caller is not the user's own host terminal, or ``None`` when it is.
 
     Host-only verbs (grant/policy administration, admission, delivery execute/dispatch, job
-    worker and unit installer) are reserved for the user's terminal. Two kernel facts identify
+    worker and unit installer) are reserved for the user's terminal. Kernel facts identify
     the contexts a same-UID agent runs in, whatever command text it uses:
 
     - a non-initial user namespace (the Worktree Controller write floor and every bwrap sandbox);
-    - a verified agent client process (claude/codex/grok/agy) in the ``/proc`` ancestry.
+    - a verified agent client process (claude/codex/grok/agy) in the ``/proc`` ancestry;
+    - an agent-child service cgroup after the user manager reparents a supervised command.
 
     ``agent_request_bound`` skips only the ancestry fact; it is used by the controlled
     ``deliver request/recover --execute`` path, whose caller is already bound to its grant.
@@ -360,6 +362,13 @@ def host_terminal_violation(start_pid: int | None = None, *, agent_request_bound
     """
     violation = _user_namespace_violation()
     if violation is None and not agent_request_bound:
+        # systemd, rather than the observer, is the parent of an agent-child service.
+        try:
+            groups = _CGROUP_PATH.read_bytes()
+        except OSError as exc:
+            return f"cannot read {_CGROUP_PATH}: {exc}"
+        if re.search(rb"/agent-child-[A-Za-z0-9_.-]+\.service(?:/|$)", groups, re.MULTILINE):
+            return "caller runs in an agent-child user service"
         violation = _agent_lineage_violation(start_pid)
     return violation
 
@@ -671,7 +680,7 @@ def client_compatibility_matrix() -> dict[str, dict[str, Any]]:
             "managed_worktree_launch": "supported",
             "nexus_coordination_write": "supported_via_managed_worktree",
             "artifact_delivery_bridge": "host_only_managed_worktree",
-            "required_hook": "~/.codex/hooks.json (codex-worktree-hook; research guard not yet accepted)",
+            "required_hook": "~/.codex/hooks.json (managed-worktree); isolated research guard unavailable",
             "notes": (
                 "Managed worktree and Nexus coordination supported via worktree-session; isolated "
                 "research-workspace and guarded canonical-readonly launches remain disabled until independent acceptance."

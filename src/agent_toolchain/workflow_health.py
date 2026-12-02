@@ -40,6 +40,7 @@ AT_CONSOLE_SCRIPTS: tuple[str, ...] = (
     "wc-deliver",
     "research-workspace",
     "agent-session",
+    "agent-child",
 )
 
 
@@ -486,6 +487,7 @@ def research_workspace_state(
     *,
     home_dir: Path,
     bwrap_bin: Path = Path("/usr/bin/bwrap"),
+    uid_map_path: Path = Path("/proc/self/uid_map"),
     state_root: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only Research Workspace runtime health check (never creates or mutates files)."""
@@ -572,7 +574,20 @@ def research_workspace_state(
     else:
         bwrap_info["present"] = True
         is_reg = not stat.S_ISLNK(bst.st_mode) and stat.S_ISREG(bst.st_mode)
-        root_owned = bst.st_uid == 0
+        root_owned = None
+        try:
+            mappings = [tuple(map(int, row.split())) for row in uid_map_path.read_text("ascii").splitlines()]
+            if not mappings or any(len(row) != 3 or min(row) < 0 or row[2] == 0 for row in mappings):
+                raise ValueError("invalid uid_map")
+            mapped_root = next((inside for inside, outside, _ in mappings if outside == 0), None)
+            if mapped_root is None:
+                bwrap_info["owner_check"] = "unverifiable_in_namespace"
+                warnings.append("bwrap host uid 0 is not mapped; 在宿主直接运行 doctor")
+            else:
+                root_owned = bst.st_uid == mapped_root
+                bwrap_info["owner_check"] = "passed" if root_owned else "failed"
+        except (OSError, ValueError) as exc:
+            errors.append(f"cannot establish bwrap ownership from {uid_map_path}: {exc}")
         safe_mode = (bst.st_mode & 0o022) == 0
         executable = is_reg and os.access(bwrap_bin, os.X_OK)
         bwrap_info.update(
@@ -580,7 +595,7 @@ def research_workspace_state(
             root_owned=root_owned,
             safe_mode=safe_mode,
         )
-        if not is_reg or not root_owned or not safe_mode or not executable:
+        if not is_reg or root_owned is False or not safe_mode or not executable:
             errors.append(
                 f"bwrap binary at {bwrap_bin} failed safety check "
                 f"(regular={is_reg}, root_owned={root_owned}, safe_mode={safe_mode}, executable={executable})"
@@ -1338,6 +1353,11 @@ def _read_e2e_acceptance_receipts(home_dir: Path) -> dict[str, Any]:
         data = json.loads(receipt_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("schema_version") != 1:
             out["errors"].append("acceptance-receipts.json invalid schema_version (expected 1)")
+            return out
+        if isinstance(data.get("clients"), dict) and not (
+            {"verified_at", "client_versions", "verified_modes", "e2e_verified"} & data.keys()
+        ):
+            # Per-client diagnostic receipts may predate the first verified legacy E2E run.
             return out
         verified_at = data.get("verified_at")
         client_versions = data.get("client_versions")

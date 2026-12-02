@@ -9,6 +9,21 @@ All notable changes to `agent-toolchain` are documented in this file.
 - Added `agent-session fetch request/status/list` for session-scoped, host-dispatched Drive reads. Read-only grants authorize a pinned folder subtree and optional exact files. The worker verifies parent IDs, enforces byte limits and publishes content hashes and Google Docs export metadata with the inbox path.
 - Extended `research-workspace job install-dispatcher` with a fixed systemd user path/service pair for pending fetches. Existing delivery grants retain write-only access.
 
+## 1.4.7 - 2026-12-02
+
+- Added `agent-child start/wait/status/logs/stop` for long-running commands in transient Linux
+  user services. Observers can reconnect, proxy variables travel by name, and ExecStopPost
+  records the actual exit status. AT recognizes these units when applying host-only restrictions.
+- Doctor uses the kernel UID map when reporting bwrap ownership. When host UID 0 is unmapped,
+  the owner check reports `unverifiable_in_namespace` and requests a host-terminal check.
+- Added `agent-session accept-codex-research --run-id ID --drive-grant-id GRANT`. A host terminal
+  runs the native client with scripted Responses in a fresh offline workspace. It records native
+  tool results and a verified Drive delivery for the generated fixture in the client receipt.
+- Codex 0.172.0 can reject individual tool calls. A callback failure can permit execution.
+  AT keeps production research pending and refuses the former Claude-style Codex launch plan.
+  Host administrators can sign scoped Codex job policies. A pending job stops before staging
+  inputs, creating a Drive folder or launching a worker.
+
 ## 1.4.6 - 2026-12-02
 
 - Changed: the `guard_delivery_coherence` doctor probe now follows the Worktree Controller 1.39 floor semantics.

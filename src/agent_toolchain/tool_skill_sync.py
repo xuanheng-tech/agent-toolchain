@@ -78,6 +78,8 @@ RELEASED_CANONICAL_SKILL_SHA256 = frozenset(
         "9e4790e58bd9677e06d9b5e95ff2d071874e744baf243d245fbabbc88b5ba9eb",
         # Published canonical payload at git-finalizer 2.0.2 (44147aa+).
         "846e9fc974b14ccddf6ee8f91913237fd18dcb5804ebfd69ef350b01c9710e75",
+        # Published canonical payload at git-finalizer 2.1.0 (73dc10f).
+        "349eee8999ceff130b345855337fb0d483c70704af157edd0fe6862c3c7c4432",
     }
 )
 

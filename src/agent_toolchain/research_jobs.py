@@ -40,7 +40,7 @@ import sys
 import time
 from typing import Any
 
-from agent_toolchain import __version__
+from agent_toolchain import __version__, client_adapters
 from agent_toolchain import agent_session as ag_sess
 from agent_toolchain import research_guard as rguard
 from agent_toolchain import research_workspace as rw
@@ -56,7 +56,7 @@ TERMINAL_DISPATCH_STATES = frozenset(
     {"VERIFIED_DELIVERED", "COMPLETE", "FAILED", "DELIVERY_FAILED", "CANCELLED"}
 )
 
-ALLOWED_JOB_CLIENTS = frozenset({"agy"})
+ALLOWED_JOB_CLIENTS = frozenset({"agy", "codex"})
 FORBIDDEN_JOB_CLIENTS = frozenset({"qoder-cn"})
 
 JOB_STATES = (
@@ -2855,6 +2855,11 @@ def _deliver_job_artifacts(
 # ---------------------------------------------------------------------------
 
 
+def _require_job_executor(record: dict[str, Any]) -> None:
+    if record["request"]["client_id"] == "codex":
+        raise JobError("CODEX_RESEARCH_GUARD_UNAVAILABLE", client_adapters.CODEX_GUARD_LIMIT)
+
+
 def run_job(
     config: JobStorageConfig,
     job_id: str,
@@ -2878,6 +2883,7 @@ def run_job(
         _assert_caller_authorized_for_job(caller, policy=policy, task_id=record["task_id"], action="run")
         if record["state"] == "VERIFIED_DELIVERED":
             return {"ok": True, "command": "job run", "already_delivered": True, "job": record}
+        _require_job_executor(record)
         active_orch = record.get("active_orchestrator")
         if active_orch is not None:
             if rw.is_process_identity_alive(active_orch):
@@ -3779,6 +3785,7 @@ def request_host_dispatch(
                 "dispatched_to_host_worker": False,
                 "job": record,
             }
+        _require_job_executor(record)
         active_orch = record.get("active_orchestrator")
         if active_orch is not None:
             if rw.is_process_identity_alive(active_orch):

@@ -21,9 +21,10 @@ Architecture & Trust Boundary:
       * Enforces a full-tool `PreToolUse` matcher covering `Read|Glob|Grep|LS|NotebookRead|Edit|`
         `MultiEdit|Write|NotebookEdit|Bash|WebFetch|WebSearch|Agent|Task|mcp__.*` invoking
         `<resolved_research_workspace_bin> guard-hook --client claude`.
-  - Codex CLI (`codex`) & Grok CLI (`grok`):
+  - Codex CLI (`codex`): native hook diagnostics in a disposable offline RWS; production guard unavailable.
+  - Grok CLI (`grok`):
       * Provides launch routing, session-scoped `0400` settings/config lifecycle, hook/env/workdir
-        contract wiring, `/proc` lineage detection (`codex`, `grok`), and continuation brief
+        contract wiring, `/proc` lineage detection (`grok`), and continuation brief
         propagation (`AGENT_SESSION_CONTINUATION_BRIEF` + `SessionStart` hook compatibility).
   - QoderCN (`qoder-cn`):
       * Strictly `untrusted_isolated_forbidden` across all governed modes, Nexus writes, and
@@ -52,6 +53,13 @@ CLIENT_ADAPTER_CONTRACT = "client-adapters/v1"
 CLIENT_ADAPTER_SCHEMA_VERSION = 1
 
 SUPPORTED_MODES = ("canonical-readonly", "managed-worktree", "research-workspace")
+# Codex 0.172.0 records a failed PreToolUse handler without blocking the call.
+CODEX_GUARD_LIMIT = (
+    "Codex PreToolUse cannot enforce mandatory isolation on handler failure; "
+    "bind a kernel-confined tool executor and authenticated model-only transport "
+    "to the production session before accepting this mode"
+)
+
 TRUSTED_CLIENTS = ("agy", "claude", "codex", "grok")
 FORBIDDEN_CLIENTS = frozenset({"qoder-cn"})
 ALL_KNOWN_CLIENTS = (*TRUSTED_CLIENTS, "qoder-cn")
@@ -93,11 +101,6 @@ CLAUDE_DEFAULT_EFFORT = "medium"
 CLAUDE_FULL_PRETOOL_MATCHER = (
     "Read|Glob|Grep|LS|NotebookRead|Edit|MultiEdit|Write|NotebookEdit|"
     "Bash|WebFetch|WebSearch|Agent|Task|mcp__.*"
-)
-
-CODEX_FULL_PRETOOL_MATCHER = (
-    "^(Read|Glob|Grep|LS|NotebookRead|Edit|MultiEdit|Write|NotebookEdit|"
-    "Bash|exec_command|apply_patch|WebFetch|WebSearch|Agent|Task|mcp__.*)$"
 )
 
 GROK_FULL_PRETOOL_MATCHER = (
@@ -422,38 +425,6 @@ def build_claude_session_settings_payload(
     return payload
 
 
-def build_codex_session_settings_payload(
-    guard_hook_bin: Path,
-    *,
-    session_mode: str = "research-workspace",
-    network_profile: str = "offline",
-    additional_read_dirs: Sequence[Path] = (),
-) -> dict[str, Any]:
-    """Build session-scoped Codex CLI hook/settings JSON payload."""
-    guard_cmd = shlex.join([str(guard_hook_bin), "guard-hook", "--client", "codex"])
-    return {
-        "client": "codex",
-        "session_mode": session_mode,
-        "network_profile": network_profile,
-        "additionalDirectories": [str(Path(d).resolve(strict=False)) for d in additional_read_dirs],
-        "sandbox": {"enabled": False},
-        "hooks": {
-            "PreToolUse": [
-                {
-                    "matcher": CODEX_FULL_PRETOOL_MATCHER,
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": guard_cmd,
-                            "timeout": 30,
-                        }
-                    ],
-                }
-            ]
-        },
-    }
-
-
 def build_grok_session_settings_payload(
     guard_hook_bin: Path,
     *,
@@ -653,7 +624,7 @@ def build_client_launch_plan(
 ) -> SessionLaunchPlan:
     """Create a complete session-scoped `0400` settings file and launch plan for `client_id`.
 
-    Supports `claude` (`2.1.332`), `codex`, `grok`, and `agy` across `research-workspace`
+    Supports `claude` (`2.1.332`), `grok`, and `agy` across `research-workspace`
     and `canonical-readonly`. Refuses `qoder-cn` fail-closed.
     """
     if client_id in FORBIDDEN_CLIENTS or client_id not in TRUSTED_CLIENTS:
@@ -667,6 +638,8 @@ def build_client_launch_plan(
             f"build_client_launch_plan requires research-workspace or canonical-readonly (got {session_mode!r})",
         )
 
+    if client_id == "codex":
+        raise ClientAdapterError("CODEX_RESEARCH_GUARD_UNAVAILABLE", CODEX_GUARD_LIMIT)
     validated_args = validate_client_extra_args(client_id, client_args)
     resolved_guard_bin = resolve_research_workspace_guard_bin(guard_hook_bin)
     resolved_client_bin, client_exe_real = resolve_client_binary(
@@ -683,13 +656,6 @@ def build_client_launch_plan(
 
     if client_id == "claude":
         settings_payload = build_claude_session_settings_payload(
-            resolved_guard_bin,
-            session_mode=session_mode,
-            network_profile=network_profile,
-            additional_read_dirs=additional_read_dirs,
-        )
-    elif client_id == "codex":
-        settings_payload = build_codex_session_settings_payload(
             resolved_guard_bin,
             session_mode=session_mode,
             network_profile=network_profile,
@@ -1085,14 +1051,14 @@ def build_seven_capability_client_matrix(
             "display_name": "Codex CLI",
             "trust_tier": "trusted_pending_acceptance",
             "adapter_implemented": True,
-            "verification_status": _mode_verification("codex", "research-workspace", "pending_acceptance"),
+            "verification_status": "pending_acceptance",
             "outer_client_kernel_isolated": False,
             "inner_compute_boundary": "bwrap_unshare_all_net",
             "capabilities": {
                 "canonical_readonly": {
-                    "adapter_implemented": True,
-                    "verification_status": _mode_verification("codex", "canonical-readonly", "pending_acceptance"),
-                    "enforcement": "session-scoped 0400 crs-codex-<sid>.json + PreToolUse guard-hook + inner _canonical-exec bwrap",
+                    "adapter_implemented": False,
+                    "verification_status": "pending_acceptance",
+                    "enforcement": CODEX_GUARD_LIMIT,
                 },
                 "managed_worktree": {
                     "adapter_implemented": True,
@@ -1100,14 +1066,14 @@ def build_seven_capability_client_matrix(
                     "enforcement": "worktree-session + codex-worktree-hook + Controller writer lease",
                 },
                 "research_workspace": {
-                    "adapter_implemented": True,
-                    "verification_status": _mode_verification("codex", "research-workspace", "pending_acceptance"),
-                    "enforcement": "session-scoped 0400 rws-codex-<sid>.json + PreToolUse guard-hook + inner _session-exec bwrap",
+                    "adapter_implemented": False,
+                    "verification_status": "pending_acceptance",
+                    "enforcement": CODEX_GUARD_LIMIT,
                 },
                 "research_jobs": {
                     "adapter_implemented": True,
-                    "verification_status": _mode_verification("codex", "research-jobs", "pending_acceptance"),
-                    "enforcement": "allowlisted research-workspace job CLI in PreToolUse",
+                    "verification_status": "pending_acceptance",
+                    "enforcement": "scoped policy signing and submission; execution requires a mandatory guard",
                 },
                 "artifact_delivery": {
                     "adapter_implemented": True,
@@ -1202,7 +1168,6 @@ __all__ = [
     "CLAUDE_PUBLIC_DATA_DENIED_TOOLS",
     "CLIENT_ADAPTER_CONTRACT",
     "CLIENT_ADAPTER_SCHEMA_VERSION",
-    "CODEX_FULL_PRETOOL_MATCHER",
     "CRS_AGY_SETTINGS_PREFIX",
     "CRS_CLAUDE_SETTINGS_PREFIX",
     "CRS_CODEX_SETTINGS_PREFIX",
@@ -1224,7 +1189,6 @@ __all__ = [
     "build_agy_session_settings_payload",
     "build_claude_session_settings_payload",
     "build_client_launch_plan",
-    "build_codex_session_settings_payload",
     "build_grok_session_settings_payload",
     "build_seven_capability_client_matrix",
     "classify_client_from_proc_entry",

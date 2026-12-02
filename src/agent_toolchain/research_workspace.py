@@ -3493,6 +3493,7 @@ def register_workspace(
     workspace_id: str | None = None,
     name: str = "research",
     workspace_root: str | None = None,
+    require_new_root: bool = False,
     client_id: str = "agy",
     readonly_files: list[str] | None = None,
     readonly_git_exports: list[str] | None = None,
@@ -3576,7 +3577,10 @@ def register_workspace(
     try:
         old_umask = os.umask(0o077)
         try:
-            ws_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                ws_root.mkdir(mode=0o700, parents=True, exist_ok=not require_new_root)
+            except FileExistsError as exc:
+                raise WorkspaceError("WORKSPACE_ALREADY_EXISTS", f"workspace root already exists: {ws_root}") from exc
             _assert_no_symlink_components(ws_root)
             resolved_root = ws_root.resolve(strict=True)
             if resolved_root != ws_root:
