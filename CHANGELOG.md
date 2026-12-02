@@ -2,6 +2,11 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
+## 1.4.11 - 2026-12-03
+
+- Bind the shared Git delivery Skill and companion manifests to Git Finalizer 2.1.1,
+  whose integration receipt includes the Controller command to complete the publication lease.
+
 ## 1.4.10 - 2026-12-03
 
 - Keep the same Drive fetch and delivery identity when a running provider's installed
