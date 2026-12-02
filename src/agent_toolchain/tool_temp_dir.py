@@ -814,8 +814,6 @@ def _delete_contents(
                 os.rmdir(name, dir_fd=descriptor)
             else:
                 os.unlink(name, dir_fd=descriptor)
-        except TempDirError:
-            raise
         except OSError as exc:
             raise TempDirError("cleanup_failed", f"删除失败：{relative}: {exc}") from exc
 
@@ -885,8 +883,6 @@ def cleanup_directory(
         ) != (validation.uid, validation.device, validation.inode):
             raise TempDirError("identity_mismatch", "删除根目录前目标 identity 发生变化")
         validation.path.rmdir()
-    except TempDirError:
-        raise
     except OSError as exc:
         raise TempDirError("cleanup_failed", f"无法删除根目录：{exc}") from exc
 

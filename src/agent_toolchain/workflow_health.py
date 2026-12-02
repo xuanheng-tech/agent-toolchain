@@ -936,26 +936,22 @@ def toolchain_self_state(
         pyproject = catalog_repo / "pyproject.toml"
         if pyproject.is_file():
             try:
-                py_data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-                proj = py_data.get("project") if isinstance(py_data, dict) else None
+                proj = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project")
                 if isinstance(proj, dict) and proj.get("name") == "coding-agent-toolchain":
                     src_ver = str(proj.get("version") or "")
-                    head_oid = readonly_git(catalog_repo, "rev-parse", "HEAD")
+                    source_candidate.update(present=True, repo=str(catalog_repo), version=src_ver)
+                    source_candidate["head"] = readonly_git(catalog_repo, "rev-parse", "HEAD")
                     dirty = bool(readonly_git(catalog_repo, "status", "--porcelain"))
-                    source_candidate = {
-                        "present": True,
-                        "repo": str(catalog_repo),
-                        "version": src_ver,
-                        "head": head_oid,
-                        "dirty": dirty,
-                    }
+                    source_candidate["dirty"] = dirty
                     if dirty or (src_ver and installed_ver and src_ver != installed_ver):
                         warnings.append(
                             f"candidate_unactivated: source repo {catalog_repo} (version={src_ver}, dirty={dirty}) "
                             f"differs from installed coding-agent-toolchain {installed_ver}"
                         )
-            except (OSError, tomllib.TOMLDecodeError, sync.SyncError):
-                pass
+            except (OSError, UnicodeError, tomllib.TOMLDecodeError, sync.SyncError) as exc:
+                if not source_candidate["present"]:
+                    source_candidate.update(present=None, repo=str(catalog_repo))
+                warnings.append(f"source_candidate_unavailable: {catalog_repo} ({type(exc).__name__})")
 
     return {
         "status": _section_status(errors, warnings),

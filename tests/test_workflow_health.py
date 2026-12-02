@@ -61,6 +61,20 @@ class WorkflowHealthTests(unittest.TestCase):
             env=env,
         ).stdout
 
+    def test_source_candidate_observation_failure_is_visible(self) -> None:
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        project = candidate / "pyproject.toml"
+        for content, present in (("[project", None), ('[project]\nname="coding-agent-toolchain"\nversion="1.0"\n', True)):
+            with self.subTest(present=present):
+                project.write_text(content, encoding="utf-8")
+                state = health.toolchain_self_state(candidate, home_dir=self.root / "empty-home")
+                self.assertEqual(state["status"], "WARN")
+                self.assertIs(state["source_candidate"]["present"], present)
+                self.assertEqual(state["source_candidate"]["repo"], str(candidate))
+                self.assertIsNone(state["source_candidate"]["head"])
+                self.assertTrue(any("source_candidate_unavailable:" in item for item in state["warnings"]))
+
     def test_instruction_refresh_changes_with_content_without_writing(self) -> None:
         before = (self.repo / ".git/index").read_bytes()
         first = health.instruction_state(self.repo, self.agents, self.codex)

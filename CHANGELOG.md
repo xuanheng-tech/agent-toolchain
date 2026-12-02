@@ -2,6 +2,12 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
+## 1.4.13 - 2026-12-03
+
+- Report an unavailable source checkout observation in toolchain diagnostics. Preserve known project identity when Git cannot be read.
+- Let temporary-directory identity errors propagate directly during cleanup.
+- Record the reviewed external Worktree Controller 1.41.4 patch.
+
 ## 1.4.12 - 2026-12-03
 
 - Update the catalog to Context Loader 1.4.1 and Git Finalizer 2.1.2. All three
