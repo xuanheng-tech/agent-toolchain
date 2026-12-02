@@ -2,7 +2,7 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.4.9**.
+Current source version: **1.4.10**.
 
 ## Overview
 
@@ -90,16 +90,16 @@ also checks the signed policy and uses the same confined launcher for every segm
 
 ## Installation
 
-Install from a built wheel or source checkout:
+From the source checkout, install with uv:
 
 ```bash
-uv tool install 'coding-agent-toolchain==1.4.9'
+uv tool install .
 ```
 
 Or using `pip`:
 
 ```bash
-pip install 'coding-agent-toolchain==1.4.9'
+python -m pip install .
 ```
 
 From a local source checkout, thin executable wrappers are available directly at the repository root:

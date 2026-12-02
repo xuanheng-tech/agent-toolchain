@@ -2,6 +2,12 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
+## 1.4.10 - 2026-12-03
+
+- Keep the same Drive fetch and delivery identity when a running provider's installed
+  executable is replaced. Linux must confirm the original executable is unlinked.
+  Process ID, boot ID and start time continue to distinguish sessions.
+
 ## 1.4.9 - 2026-12-03
 
 - Run the Codex research client and all its tool processes inside the registered bwrap
