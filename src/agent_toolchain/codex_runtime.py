@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 import select
 import socket
 import socketserver
@@ -13,14 +15,15 @@ import threading
 MODEL = "gpt-6.2-astra"
 EFFORT = "xhigh"
 BROKER = "/run/codex-responses.sock"
+CONNECT_BROKER = "/run/codex-connect.sock"
 
 
 class ModelRelay(socketserver.BaseRequestHandler):
-    """Connect namespace-local HTTP to the host's dedicated inference-only Unix socket."""
+    """Forward namespace-local HTTP to the model socket mounted by the host."""
 
     def handle(self) -> None:
         with socket.socket(socket.AF_UNIX) as upstream:
-            upstream.connect(BROKER)
+            upstream.connect(self.server.unix_socket)
             peers = {self.request: upstream, upstream: self.request}
             while peers:
                 ready, _, _ = select.select(list(peers), [], [])
@@ -42,10 +45,12 @@ def hook() -> int:
 
 def run(client: str, model: str, effort: str, prompt: list[str]) -> int:
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), ModelRelay) as relay:
+        use_connect = Path(CONNECT_BROKER).is_socket()
+        relay.unix_socket = CONNECT_BROKER if use_connect else BROKER
         relay.daemon_threads = True
         thread = threading.Thread(target=relay.serve_forever, daemon=True)
         thread.start()
-        url = f"http://127.0.0.1:{relay.server_address[1]}/v1"
+        url = f"http://127.0.0.1:{relay.server_address[1]}"
         args = [
             client,
             "--no-daemon",
@@ -63,16 +68,22 @@ def run(client: str, model: str, effort: str, prompt: list[str]) -> int:
             "features.image_generation=false",
             "-c",
             "features.multi_agent=false",
-            "-c",
-            'model_provider="research"',
-            "-c",
-            f'model_providers.research={{name="research",base_url="{url}",'
-            'wire_api="responses",requires_openai_auth=false,supports_websockets=false}',
         ]
+        env = None
+        if use_connect:
+            # The native provider authenticates inside TLS. The relay sees only CONNECT.
+            env = os.environ | {"HTTPS_PROXY": url, "https_proxy": url}
+            args.extend(["-c", 'cli_auth_credentials_store="file"'])
+        else:
+            args.extend([
+                "-c", 'model_provider="research"',
+                "-c", f'model_providers.research={{name="research",base_url="{url}/v1",'
+                'wire_api="responses",requires_openai_auth=false,supports_websockets=false}',
+            ])
         if prompt:
             args.extend(["exec", "--skip-git-repo-check", "--ephemeral", "--", *prompt])
         try:
-            return subprocess.run(args, check=False).returncode
+            return subprocess.run(args, env=env, check=False).returncode
         finally:
             relay.shutdown()
             thread.join()

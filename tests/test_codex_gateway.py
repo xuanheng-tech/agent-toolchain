@@ -6,18 +6,56 @@ import json
 from pathlib import Path
 import socket
 import ssl
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
-from test_research_egress import _generate_self_signed_cert
+from test_research_egress import _DummyUpstreamConnectProxy, _generate_self_signed_cert
 
-from agent_toolchain import codex_gateway
+from agent_toolchain import codex_gateway, codex_runtime
+from agent_toolchain import research_egress as egress
 from agent_toolchain import research_workspace as rw
 
 
 class GatewayTests(unittest.TestCase):
+    def test_runtime_uses_native_provider_only_with_the_mounted_connect_socket(self):
+        def check_responses(args, *, env, check):
+            self.assertIsNone(env)
+            self.assertIn('model_provider="research"', args)
+            return subprocess.CompletedProcess(args, 0)
+
+        def check_connect(args, *, env, check):
+            self.assertFalse(any(arg.startswith("model_provider") for arg in args))
+            self.assertIn('cli_auth_credentials_store="file"', args)
+            conn = http.client.HTTPConnection(env["HTTPS_PROXY"].removeprefix("http://"), timeout=3)
+            conn.set_tunnel("chatgpt.com", port=443)
+            try:
+                conn.connect()
+                conn.sock.sendall(b"ping")
+                self.assertEqual(conn.sock.recv(1024), b"ECHO:ping")
+            finally:
+                conn.close()
+            return subprocess.CompletedProcess(args, 0)
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (
+            mock.patch.object(codex_runtime, "CONNECT_BROKER", str(root / "absent.sock")),
+            mock.patch.object(codex_runtime.subprocess, "run", side_effect=check_responses),
+        ):
+            self.assertEqual(codex_runtime.run("fixture", "model", "high", []), 0)
+        upstream = _DummyUpstreamConnectProxy()
+        upstream.start()
+        self.addCleanup(upstream.stop)
+        with (
+            egress.codex_model_connect_socket(upstream_proxy=("127.0.0.1", upstream.port)) as path,
+            mock.patch.object(codex_runtime, "CONNECT_BROKER", str(path)),
+            mock.patch.object(codex_runtime.subprocess, "run", side_effect=check_connect),
+        ):
+            self.assertEqual(codex_runtime.run("fixture", "model", "high", ["fixture prompt"]), 0)
+        self.assertEqual(upstream.received_targets, ["chatgpt.com:443"])
+
     def test_host_selects_a_private_profile_or_the_existing_socket(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with mock.patch.object(rw, "Path", side_effect=lambda path: root / Path(path).relative_to("/")) as paths:

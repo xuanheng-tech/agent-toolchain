@@ -12,17 +12,16 @@ Provides two strictly separated ephemeral host-side proxies (zero resident daemo
        - Manually follows at most 3 redirects, re-validating every hop from scratch.
        - Transfers exact lossless binary payloads via base64 + SHA-256 and fails closed
          on oversized or incomplete responses (`complete=False, truncated=True`).
-  2. `EphemeralModelConnectProxy` (ephemeral loopback HTTP CONNECT): task-scoped outer-agent
-     proxy that allows ONLY `CONNECT <host>:443` for the hardcoded AGY model API host
-     allowlist, forwarding exclusively to the host AGY proxy (`127.0.0.1:7894`), and
-     hard-refusing all other domains, raw IPs, non-443 ports, and non-CONNECT HTTP methods.
+  2. A per-session HTTP CONNECT proxy forwards requests for the client's model hosts
+     on port 443 to the host proxy at `127.0.0.1:7894`. AGY connects over loopback.
+     The Codex listener uses a Unix socket for mounting into its network namespace.
 """
 
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 import hashlib
 import http.client
@@ -35,6 +34,7 @@ import socket
 import socketserver
 import ssl
 import struct
+import tempfile
 import threading
 from typing import Any
 import urllib.parse
@@ -82,6 +82,7 @@ AGY_MODEL_API_HOSTS = frozenset(
 )
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
              "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+CODEX_MODEL_API_HOSTS = frozenset({"chatgpt.com", "auth.openai.com"})
 DEFAULT_UPSTREAM_MODEL_PROXY: tuple[str, int] = ("127.0.0.1", 7894)
 MAX_CONNECT_HEADER_BYTES = 16 * 1024
 
@@ -1143,7 +1144,7 @@ class EphemeralEgressProxy:
 
 
 # ---------------------------------------------------------------------------
-# Separate Model-Only Loopback HTTP CONNECT Proxy (outer AGY session only)
+# Model HTTP CONNECT proxies
 # ---------------------------------------------------------------------------
 
 
@@ -1152,7 +1153,7 @@ def validate_connect_target(
     *,
     allowed_hosts: frozenset[str] = AGY_MODEL_API_HOSTS,
 ) -> tuple[str, int]:
-    """Validate a CONNECT authority against the strict AGY model API host allowlist (port 443)."""
+    """Validate a CONNECT authority against the client's model host allowlist (port 443)."""
     cleaned = target.strip()
     if (
         not cleaned
@@ -1202,7 +1203,7 @@ def validate_connect_target(
     if host not in allowed_hosts:
         raise EgressPolicyError(
             "MODEL_PROXY_HOST_FORBIDDEN",
-            f"host {host!r} is not in the AGY model API allowlist",
+            f"host {host!r} is not in the model API allowlist",
             403,
         )
     return host, port
@@ -1245,6 +1246,7 @@ class _ModelConnectServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     def __init__(
         self,
         *,
+        unix_socket: Path | None = None,
         upstream_proxy: tuple[str, int] = DEFAULT_UPSTREAM_MODEL_PROXY,
         allowed_hosts: frozenset[str] = AGY_MODEL_API_HOSTS,
         connect_timeout: float = 10.0,
@@ -1255,7 +1257,9 @@ class _ModelConnectServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.connect_timeout = connect_timeout
         self.audit_callback = audit_callback
         self.stop_event = threading.Event()
-        super().__init__(("127.0.0.1", 0), _ModelConnectHandler)
+        if unix_socket is not None:
+            self.address_family = socket.AF_UNIX
+        super().__init__(str(unix_socket) if unix_socket is not None else ("127.0.0.1", 0), _ModelConnectHandler)
 
 
 class _ModelConnectHandler(socketserver.BaseRequestHandler):
@@ -1410,8 +1414,9 @@ class EphemeralModelConnectProxy:
     def proxy_url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
-    def start(self) -> EphemeralModelConnectProxy:
+    def start(self, *, unix_socket: Path | None = None) -> EphemeralModelConnectProxy:
         self._server = _ModelConnectServer(
+            unix_socket=unix_socket,
             upstream_proxy=self.upstream_proxy,
             allowed_hosts=self.allowed_hosts,
             connect_timeout=self.connect_timeout,
@@ -1438,8 +1443,24 @@ class EphemeralModelConnectProxy:
         self.stop()
 
 
+@contextmanager
+def codex_model_connect_socket(
+    *, upstream_proxy: tuple[str, int] = DEFAULT_UPSTREAM_MODEL_PROXY,
+) -> Iterator[Path]:
+    """Serve Codex model and refresh CONNECT requests on a private session socket."""
+    with tempfile.TemporaryDirectory(prefix="at-codex-connect-") as directory:
+        path = Path(directory) / "model.sock"
+        proxy = EphemeralModelConnectProxy(upstream_proxy=upstream_proxy, allowed_hosts=CODEX_MODEL_API_HOSTS)
+        proxy.start(unix_socket=path)
+        try:
+            yield path
+        finally:
+            proxy.stop()
+
+
 __all__ = [
     "AGY_MODEL_API_HOSTS",
+    "CODEX_MODEL_API_HOSTS",
     "ALLOWED_METHODS",
     "ALLOWED_POST_CONTENT_TYPES",
     "DEFAULT_TIMEOUT_SECONDS",
@@ -1452,6 +1473,7 @@ __all__ = [
     "EgressPolicyError",
     "EphemeralEgressProxy",
     "EphemeralModelConnectProxy",
+    "codex_model_connect_socket",
     "perform_controlled_fetch",
     "validate_connect_target",
     "validate_egress_referer",

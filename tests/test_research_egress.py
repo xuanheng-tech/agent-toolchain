@@ -730,6 +730,34 @@ class ResearchEgressTests(unittest.TestCase):
             # Upstream received ZERO forbidden requests.
             self.assertEqual(len(upstream.received_targets), 2)
 
+    def test_codex_connect_socket_reaches_only_model_and_refresh_hosts(self) -> None:
+        upstream = _DummyUpstreamConnectProxy()
+        upstream.start()
+        self.addCleanup(upstream.stop)
+        with egress.codex_model_connect_socket(upstream_proxy=("127.0.0.1", upstream.port)) as path:
+            self.assertEqual(path.parent.stat().st_mode & 0o077, 0)
+            for target, allowed in (
+                ("chatgpt.com:443", True),
+                ("auth.openai.com:443", True),
+                ("api.openai.com:443", False),
+                ("sub.chatgpt.com:443", False),
+                ("oauth2.googleapis.com:443", False),
+                ("chatgpt.com:80", False),
+            ):
+                with self.subTest(target=target), socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(3)
+                    client.connect(str(path))
+                    client.sendall(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode("ascii"))
+                    response = client.recv(4096)
+                    if allowed:
+                        self.assertIn(b"200 Connection Established", response)
+                        client.sendall(b"ping")
+                        self.assertEqual(client.recv(4096), b"ECHO:ping")
+                    else:
+                        self.assertIn(b"403 Forbidden", response)
+        self.assertFalse(path.parent.exists())
+        self.assertEqual(upstream.received_targets, ["chatgpt.com:443", "auth.openai.com:443"])
+
     def test_egress_50mib_limit_controlled_referer_and_public_query_post(self) -> None:
         # 1. Verify 50 MiB response cap & 72 MiB client frame cap cover full 50 MiB base64 JSON envelope.
         self.assertEqual(egress.MAX_RESPONSE_BYTES, 50 * 1024 * 1024)
