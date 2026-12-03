@@ -25,10 +25,11 @@ jobs:
           version: "0.12.19"
           enable-cache: false
           github-token: ""
-      - name: Install bubblewrap for kernel isolation tests
+      - name: Install bubblewrap and its Ubuntu AppArmor profile
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap apparmor-profiles
+          sudo apparmor_parser --add /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
       - name: Install Python ${{ matrix.python }}
         run: uv python install "${{ matrix.python }}"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
