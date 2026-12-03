@@ -41,6 +41,10 @@ jobs:
           version: "0.12.19"
           enable-cache: false
           github-token: ""
+      - name: Install bubblewrap for kernel isolation tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
       - name: Install Python 3.12
         run: uv python install 3.12
       - name: Lint and run test suite

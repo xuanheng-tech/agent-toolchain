@@ -589,9 +589,15 @@ class ClientAdaptersAndClaudeGuardTests(unittest.TestCase):
         self.assertIn(f"--canonical-root {canonical_repo}", b_compute["hookSpecificOutput"]["updatedInput"]["command"])
         self.assertIn(f"--outbox-dir {outbox_dir}", b_compute["hookSpecificOutput"]["updatedInput"]["command"])
 
-        # 5. Bash allowlisted structured `agent-session deliver request` -> ALLOW (direct host CLI path!)
+        # Provide the trusted CLI entrypoint the subprocess resolves from HOME.
+        home = self.root / "host-home"
+        cli = home / "bin" / "agent-session"
+        cli.parent.mkdir(parents=True)
+        cli.touch(mode=0o700)
+        # 5. Bash allowlisted structured `agent-session deliver request` -> ALLOW
         b_deliver = self._run_real_guard_hook_subprocess(
             client="claude",
+            env_extra={"HOME": str(home)},
             payload={
                 "hook_event_name": "PreToolUse",
                 "session_id": sid,
