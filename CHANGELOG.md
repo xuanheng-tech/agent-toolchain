@@ -2,6 +2,10 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
+## Unreleased
+
+- Record the reviewed external Worktree Controller 1.41.6 patch.
+
 ## 1.4.15 - 2026-12-03
 
 - Record the reviewed external Worktree Controller 1.41.5 patch.
