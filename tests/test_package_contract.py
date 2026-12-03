@@ -213,6 +213,27 @@ class PackageAndCliContractTests(unittest.TestCase):
             self.assertEqual(git_io.inspect_file_stream(sample), (True, 11))
             self.assertEqual(json_io.sha256_file(sample), json_io.sha256_bytes(b"hello\x00world"))
 
+    def test_remote_git_timeout_fails_closed_on_invalid_values(self) -> None:
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AT_REMOTE_GIT_TIMEOUT", None)
+            os.environ.pop("GF_REMOTE_GIT_TIMEOUT", None)
+            self.assertEqual(git_io.remote_git_timeout(), git_io.DEFAULT_REMOTE_GIT_TIMEOUT)
+
+        with mock.patch.dict(os.environ, {"AT_REMOTE_GIT_TIMEOUT": "45.5"}, clear=False):
+            self.assertEqual(git_io.remote_git_timeout(), 45.5)
+
+        for bad in ("not-a-number", "0", "-5", "301", "nan", "inf"):
+            with (
+                self.subTest(bad=bad),
+                mock.patch.dict(os.environ, {"AT_REMOTE_GIT_TIMEOUT": bad}, clear=False),
+                self.assertRaises(ToolchainError) as ctx,
+            ):
+                git_io.remote_git_timeout()
+            self.assertEqual(ctx.exception.code, ErrorCode.CLI_INVALID_ARGS)
+            self.assertEqual(ctx.exception.exit_code, 2)
+
     def test_governance_files_and_workflows_and_no_private_markers(self) -> None:
         required = (
             "README.md",

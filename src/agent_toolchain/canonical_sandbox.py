@@ -623,13 +623,13 @@ def run_canonical_readonly_compute(
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
-            with suppress(ProcessLookupError, PermissionError, OSError):
+            with suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
             stdout_text, stderr_text = proc.communicate(timeout=5.0)
             exit_code = 124
     finally:
         if proc is not None and proc.poll() is None:
-            with suppress(ProcessLookupError, PermissionError, OSError):
+            with suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
             with suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)

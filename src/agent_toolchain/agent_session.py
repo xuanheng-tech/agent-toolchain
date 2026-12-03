@@ -838,7 +838,7 @@ def _write_locked_settings_file(settings_path: Path) -> None:
     try:
         fd = os.open(
             settings_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
             0o400,
         )
     finally:

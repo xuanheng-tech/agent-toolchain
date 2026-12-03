@@ -23,18 +23,30 @@ BINARY_CHUNK_SIZE = 1024 * 1024
 
 def remote_git_timeout() -> float:
     """Resolve remote git timeout, allowing bounded positive AT_REMOTE_GIT_TIMEOUT/GF_REMOTE_GIT_TIMEOUT override."""
-    raw = (
-        os.environ.get("AT_REMOTE_GIT_TIMEOUT", "").strip()
-        or os.environ.get("GF_REMOTE_GIT_TIMEOUT", "").strip()
-    )
-    if raw:
-        try:
-            val = float(raw)
-        except ValueError:
-            return DEFAULT_REMOTE_GIT_TIMEOUT
-        if 0.0 < val <= 300.0:
-            return val
-    return DEFAULT_REMOTE_GIT_TIMEOUT
+    env_name = "AT_REMOTE_GIT_TIMEOUT"
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        env_name = "GF_REMOTE_GIT_TIMEOUT"
+        raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return DEFAULT_REMOTE_GIT_TIMEOUT
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ToolchainError(
+            ErrorCode.CLI_INVALID_ARGS,
+            f"无效的 {env_name}={raw!r}（需要 (0, 300] 秒内的有限数值）",
+            final_phase="cli",
+            exit_code=2,
+        ) from exc
+    if not (0.0 < val <= 300.0):
+        raise ToolchainError(
+            ErrorCode.CLI_INVALID_ARGS,
+            f"超出范围的 {env_name}={raw!r}（需要在 (0, 300] 秒内）",
+            final_phase="cli",
+            exit_code=2,
+        )
+    return val
 
 
 def find_git(path_env: str | None = None) -> str:

@@ -812,6 +812,33 @@ class WorkflowHealthTests(unittest.TestCase):
         self.assertEqual(res3["status"], "FAIL")
         self.assertTrue(any("guard_probe_failed" in e for e in res3["errors"]))
 
+    def test_guidance_coherence_fails_closed_on_missing_or_unreadable_source(self) -> None:
+        fake_repo = self.root / "fake_at_repo"
+        pkg = fake_repo / "src" / "agent_toolchain"
+        pkg.mkdir(parents=True)
+
+        missing = health._inspect_at_guidance_coherence(fake_repo)
+        self.assertFalse(missing["details"]["strict_crs_next_steps_clean"])
+        self.assertFalse(missing["details"]["task_continue_requires_explicit_path"])
+        self.assertFalse(missing["details"]["coordination_probe_canonical_guidance_clean"])
+        self.assertEqual(len(missing["issues"]), 2)
+
+        ad = pkg / "artifact_delivery.py"
+        as_mod = pkg / "agent_session.py"
+        ad.write_text("managed-worktree continuation requires an existing linked worktree --path\n", encoding="utf-8")
+        as_mod.write_text("def probe_coordination_live(): pass\n", encoding="utf-8")
+        ad.chmod(0o000)
+        as_mod.chmod(0o000)
+        try:
+            unreadable = health._inspect_at_guidance_coherence(fake_repo)
+            self.assertFalse(unreadable["details"]["strict_crs_next_steps_clean"])
+            self.assertFalse(unreadable["details"]["task_continue_requires_explicit_path"])
+            self.assertFalse(unreadable["details"]["coordination_probe_canonical_guidance_clean"])
+            self.assertTrue(any("at_guidance_source_unreadable" in i for i in unreadable["issues"]))
+        finally:
+            ad.chmod(0o600)
+            as_mod.chmod(0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

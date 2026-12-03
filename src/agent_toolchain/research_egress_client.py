@@ -239,7 +239,7 @@ def _download_file_streamed(
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.parent / f".{dest_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     fd = os.open(tmp_path, flags, 0o600)
     hasher = hashlib.sha256()
     written = 0
@@ -391,7 +391,7 @@ def download_file(
     )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.parent / f".{dest_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     fd = os.open(tmp_path, flags, 0o600)
     try:
         view = memoryview(raw)

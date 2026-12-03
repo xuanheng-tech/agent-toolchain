@@ -90,8 +90,8 @@ _VALID_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _CONTROLLED_FORBIDDEN_SHELL_CHARS = re.compile(r"[;&|<>$`(){}\n\r\x00*?\[\]#~\\]")
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW = os.O_NOFOLLOW
+_O_CLOEXEC = os.O_CLOEXEC
 
 # Generic protected path segments (Holdout, broker/account credentials, private key stores).
 FORBIDDEN_PROTECTED_PATH_SEGMENTS = frozenset(

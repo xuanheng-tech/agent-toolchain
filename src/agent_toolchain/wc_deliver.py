@@ -428,7 +428,7 @@ def _ensure_reproducible_venv_registered(
     untracked, or non-`.venv` ignored entry exists, or if `.venv` fails local shape checks.
     All authoritative resource/CAS/ownership gates remain enforced by Worktree Controller.
     """
-    if not getattr(a, "register_reproducible_venv", False):
+    if not a.register_reproducible_venv:
         return row, {"requested": False, "status": "not_requested"}
 
     path = str(row["path"])

@@ -200,8 +200,8 @@ _PATCH_TARGET_RE = re.compile(
     r"^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$",
     re.MULTILINE,
 )
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW = os.O_NOFOLLOW
+_O_CLOEXEC = os.O_CLOEXEC
 
 
 @dataclass(frozen=True)

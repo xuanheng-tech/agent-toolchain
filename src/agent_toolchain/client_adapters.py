@@ -508,8 +508,8 @@ def write_locked_0400_settings_file(
         os.O_WRONLY
         | os.O_CREAT
         | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
     )
     old_umask = os.umask(0o077)
     try:

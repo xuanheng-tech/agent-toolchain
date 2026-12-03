@@ -32,8 +32,8 @@ MAX_RECORD_BYTES = 16_384
 FIXTURE_PREFIX_TOKENS = frozenset(
     {"fixture", "profile", "profiling", "pytest", "test", "tests"}
 )
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW = os.O_NOFOLLOW
+_O_CLOEXEC = os.O_CLOEXEC
 
 
 class TempDirError(Exception):

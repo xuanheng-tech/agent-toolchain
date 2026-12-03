@@ -1278,8 +1278,13 @@ def _inspect_at_guidance_coherence(catalog_repo: Path | None) -> dict[str, Any]:
     }
 
     if ad_path.is_file():
-        with suppress(OSError):
+        try:
             ad_text = ad_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            details["strict_crs_next_steps_clean"] = False
+            details["task_continue_requires_explicit_path"] = False
+            issues.append(f"at_guidance_source_unreadable: cannot read {ad_path}: {exc}")
+        else:
             # Check if strict_crs branch in request_controlled_delivery or recover_delivery still recommends `deliver execute`
             for marker in ('if caller_binding["strict_crs"]:', "if caller_binding.get(\"strict_crs\"):"):
                 idx = 0
@@ -1297,10 +1302,18 @@ def _inspect_at_guidance_coherence(catalog_repo: Path | None) -> dict[str, Any]:
                         break
                     idx = pos + len(marker)
             details["task_continue_requires_explicit_path"] = "managed-worktree continuation requires an existing linked worktree --path" in ad_text
+    else:
+        details["strict_crs_next_steps_clean"] = False
+        details["task_continue_requires_explicit_path"] = False
+        issues.append(f"at_guidance_source_missing: missing {ad_path}")
 
     if as_path.is_file():
-        with suppress(OSError):
+        try:
             as_text = as_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            details["coordination_probe_canonical_guidance_clean"] = False
+            issues.append(f"at_guidance_source_unreadable: cannot read {as_path}: {exc}")
+        else:
             probe_pos = as_text.find("def probe_coordination_live")
             if probe_pos != -1:
                 probe_Window = as_text[probe_pos : probe_pos + 3200]
@@ -1313,6 +1326,9 @@ def _inspect_at_guidance_coherence(catalog_repo: Path | None) -> dict[str, Any]:
                         "at_coordination_probe_canonical_misguidance: agent_session.py probe_coordination_live "
                         "unconditionally recommends `--mode managed-worktree --path <target>` even when target is protected canonical"
                     )
+    else:
+        details["coordination_probe_canonical_guidance_clean"] = False
+        issues.append(f"at_guidance_source_missing: missing {as_path}")
 
     return {"details": details, "issues": issues}
 
