@@ -16,6 +16,7 @@ if str(SRC) not in sys.path:
 from test_research_workspace import _FakeRclone
 
 from agent_toolchain import artifact_delivery as ad  # noqa: E402
+from agent_toolchain import codex_acceptance  # noqa: E402
 from agent_toolchain import research_jobs as rj  # noqa: E402
 from agent_toolchain import research_workspace as rw  # noqa: E402
 
@@ -115,6 +116,56 @@ class HostTerminalGateTests(unittest.TestCase):
             with self.assertRaises(rj.JobError) as installer:
                 rj.install_job_dispatcher(jobs, enable=False)
             self.assertIn("user namespace", installer.exception.reason)
+
+    def test_ordinary_host_agent_can_register_and_revoke_research_policy(self) -> None:
+        home = Path(self._tmp.name)
+        jobs = rj.JobStorageConfig(
+            state_root=home / "jobs",
+            staging_root=home / "staging",
+            ws_config=rw.StorageConfig(state_root=home / "sessions"),
+        )
+        self.uid_map.write_text(_INITIAL_MAP)
+        policy = {"policy_id": "host-agent-test", "allowed_clients": ["agy"]}
+        with self._lineage(_AGENT_LINEAGE):
+            created = rj.register_policy(jobs, policy)
+            self.assertEqual(created["policy"]["status"], "ACTIVE")
+            revoked = rj.revoke_policy(jobs, "host-agent-test", reason="test complete")
+            self.assertEqual(revoked["policy"]["status"], "REVOKED")
+
+    def test_host_agent_permission_preserves_forbidden_provider_denial(self) -> None:
+        self.uid_map.write_text(_INITIAL_MAP)
+        ancestors = [*_AGENT_LINEAGE[:-1], _ancestor(100, "/opt/agents/qoder-cn"), _AGENT_LINEAGE[-1]]
+        with self._lineage(ancestors):
+            self.assertIn("forbidden client", ad.host_terminal_violation(allow_agent_ancestor=True))
+
+    def test_research_admin_verbs_keep_guarded_caller_checks(self) -> None:
+        home = Path(self._tmp.name)
+        storage = rw.StorageConfig(state_root=home / "sessions")
+        jobs = rj.JobStorageConfig(state_root=home / "jobs", staging_root=home / "staging", ws_config=storage)
+        governance = ad.GovernanceConfig(governance_root=home / "gov", storage=storage)
+        for uid_map, group, mode in (
+            (_FLOOR_MAP, "terminal.scope", None),
+            (_INITIAL_MAP, "agent-child-probe.service", None),
+            (_INITIAL_MAP, "terminal.scope", "canonical-readonly"),
+            (_INITIAL_MAP, "terminal.scope", "research-workspace"),
+        ):
+            with self.subTest(uid_map=uid_map, group=group, mode=mode):
+                self.uid_map.write_text(uid_map)
+                self.cgroup.write_text(f"0::/user.slice/{group}\n")
+                session = {"session_id": "probe", "session_mode": mode} if mode else None
+                with self._lineage(_AGENT_LINEAGE), mock.patch.object(rw, "find_matching_ancestor_session", return_value=session):
+                    for operation in (
+                        lambda: rj.register_policy(jobs, {"policy_id": "probe"}),
+                        lambda: rj.revoke_policy(jobs, "probe"),
+                    ):
+                        with self.assertRaises(rj.JobError) as refused:
+                            operation()
+                        self.assertIn(refused.exception.code, ("POLICY_ADMIN_FORBIDDEN", "NESTED_JOB_FORBIDDEN"))
+                    with self.assertRaises(ad.GovernanceError) as blocked:
+                        codex_acceptance.run(governance, "probe", "fixture")
+                    self.assertEqual(blocked.exception.code, "UNTRUSTED_CALLER_CONTEXT")
+        self.assertFalse(jobs.state_root.exists())
+        self.assertFalse(governance.governance_root.exists())
 
     def test_trusted_host_caller_raises_structured_refusal(self) -> None:
         self.uid_map.write_text(_INITIAL_MAP, encoding="ascii")

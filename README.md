@@ -8,7 +8,7 @@ jobs and launch isolated research sessions.
 The repository is `agent-toolchain`. Its [PyPI package](https://pypi.org/project/coding-agent-toolchain/)
 is `coding-agent-toolchain`.
 
-Current source version: **1.4.14**.
+Current source version: **1.4.15**.
 
 ## Included CLIs
 
@@ -224,8 +224,10 @@ delivery (`artifact-delivery/v1`), including recovery of artifacts from legacy s
 ## Codex research acceptance on a configured host
 
 This experimental workflow records acceptance for a specific host, client version and network profile.
-From a host terminal, supply a unique run ID and a registered test delivery grant permitting
-Codex research and host adoption of the generated file.
+From a host terminal or an unguarded host agent, supply a unique run ID and a registered test delivery grant permitting
+Codex research and host adoption of the generated file. The same host callers can register and
+revoke signed research policies. Guarded sessions, agent-child services and sandbox processes
+are refused for all three operations.
 
 ```sh
 agent-session accept-codex-research --run-id native-01 --drive-grant-id research-test
@@ -248,10 +250,12 @@ provide a dedicated authenticated inference gateway at
 inference only, with upstream credentials held by the gateway and remote tools disabled.
 The sandbox connects to this socket through namespace-local loopback. General proxies,
 shell services and Codex app-server control sockets have a different protocol and authority.
-An unavailable gateway or a changed Codex version requires host attention. An offline
+A missing socket requires a configured host inference gateway. Proxy environment variables in the
+research-job service configure upstream connectivity and supply no Responses authentication.
+A changed Codex version requires a new host acceptance run. An offline
 fixture cannot authorize production. [Codex gateway configuration](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway)
 
-For `public-data`, pass `--network-profile public-data` to acceptance. The broker binds a reserved test domain. The native client must receive its denied-domain response through the workspace data socket. Codex 0.173.0 on Linux denied this socket in the native tool sandbox in testing. An offline receipt only enables offline workspaces.
+For `public-data`, pass `--network-profile public-data` to acceptance. The broker binds a reserved test domain. The native client must receive its denied-domain response through the workspace data socket. With Codex 0.173.0 on Linux, the restricted seccomp policy denies `connect()` with `EPERM`. The native Linux managed-proxy test also verifies that a grant for an individual Unix socket stays restricted. This profile therefore remains pending on that client. An offline receipt only enables offline workspaces.
 
 After a successful host acceptance for the requested profile, launch a workspace registered to Codex:
 

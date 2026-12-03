@@ -48,7 +48,7 @@ def _record_attempt(root: Path, attempt: dict[str, Any]) -> None:
 
 
 def run(config: delivery.GovernanceConfig, run_id: str, grant_id: str, network_profile: str = "offline") -> dict[str, Any]:
-    delivery._ensure_trusted_host_caller(config)
+    caller = delivery._ensure_trusted_host_caller(config, allow_agent_ancestor=True)
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", run_id):
         raise rw.WorkspaceError(
             "INVALID_ACCEPTANCE_ID", "use 1-32 lowercase letters, digits or hyphens"
@@ -167,8 +167,9 @@ def run(config: delivery.GovernanceConfig, run_id: str, grant_id: str, network_p
                     "CODEX_MODEL_ACCEPTANCE_FAILED", "live Codex did not produce its challenge"
                 )
             # Host adoption verifies the challenge digest and byte count before delivery.
-            item = delivery.adopt_legacy_artifact(
+            item = delivery._adopt_artifact(
                 config,
+                caller=caller,
                 source_file=source,
                 expected_sha256=digest,
                 expected_bytes=len(challenge),
@@ -182,7 +183,9 @@ def run(config: delivery.GovernanceConfig, run_id: str, grant_id: str, network_p
             attempt["authenticated_model_egress"] = "passed"
             did = item["delivery"]["delivery_id"]
             attempt["delivery_id"] = did
-            uploaded = delivery.execute_delivery(config, delivery_id=did, dry_run=False)
+            uploaded = delivery._execute_delivery(
+                config, caller=caller, delivery_id=did, dry_run=False, allow_missing_source=False
+            )
             attempt["scenarios"]["artifact_delivery"] = (
                 "passed" if uploaded.get("status") == "VERIFIED_DELIVERED" else "failed"
             )

@@ -2,9 +2,12 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
-## Unreleased
+## 1.4.15 - 2026-12-03
 
 - Record the reviewed external Worktree Controller 1.41.5 patch.
+
+- Allow ordinary host agents to register and revoke signed research policies and run the fixed Codex research acceptance check. Guarded sessions, non-initial user namespaces and supervised agent-child services remain excluded.
+- Keep the acceptance challenge bound to its existing Drive grant and verified host caller through adoption and delivery. Standalone adoption, delivery execution and job dispatch retain their existing caller requirements.
 
 ## 1.4.14 - 2026-12-03
 

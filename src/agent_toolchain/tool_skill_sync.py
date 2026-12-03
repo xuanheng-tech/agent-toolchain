@@ -25,7 +25,7 @@ import time
 import tomllib
 from typing import Any
 
-VERSION = "1.4.14"
+VERSION = "1.4.15"
 SCHEMA_VERSION = 1
 TOOL_SKILL_MANIFEST_SCHEMA_VERSION = 2
 SKILL_NAME = "git-change-delivery"

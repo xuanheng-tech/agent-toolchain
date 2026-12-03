@@ -76,7 +76,14 @@ class AcceptanceTests(unittest.TestCase):
             "scenarios": ["existing"],
         }
         rw._atomic_write_json(self.receipt, old)
-        attempt = self.run_probe()
+        # Standalone adoption and execution refuse agent ancestors. Only this fixed
+        # challenge may use the identity authenticated at acceptance entry.
+        def host_gate(start_pid=None, *, agent_request_bound=False, allow_agent_ancestor=False):
+            return None if allow_agent_ancestor else "ordinary host agent"
+
+        with mock.patch.object(delivery, "host_terminal_violation", side_effect=host_gate) as gate:
+            attempt = self.run_probe()
+        gate.assert_called_once_with(None, agent_request_bound=False, allow_agent_ancestor=True)
         self.assertTrue(attempt["ok"], attempt)
         self.assertEqual(attempt["scenarios"]["artifact_delivery"], "passed", attempt)
         receipt = json.loads(self.receipt.read_text())

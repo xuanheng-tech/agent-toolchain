@@ -596,7 +596,7 @@ def _assert_job_policy_active(config: JobStorageConfig, record: dict[str, Any]) 
 
 def register_policy(config: JobStorageConfig, raw_policy: dict[str, Any]) -> dict[str, Any]:
     """Validate, verify live Drive parent & TLS CAs, HMAC-sign, and persist a host policy."""
-    _assert_trusted_policy_admin_caller(config)
+    _assert_trusted_policy_admin_caller(config, allow_agent_ancestor=True)
     if not isinstance(raw_policy, dict):
         raise JobError("INVALID_POLICY", "policy payload must be a JSON object")
     policy_id = str(raw_policy.get("policy_id") or "").strip()
@@ -1043,7 +1043,7 @@ def list_policies(config: JobStorageConfig) -> dict[str, Any]:
 
 
 def revoke_policy(config: JobStorageConfig, policy_id: str, *, reason: str = "") -> dict[str, Any]:
-    _assert_trusted_policy_admin_caller(config)
+    _assert_trusted_policy_admin_caller(config, allow_agent_ancestor=True)
     lock_path = config.state_root / "policies" / "registry.lock"
     audit_path = config.state_root / "policies" / "audit.jsonl"
     with rw._file_lock(lock_path):

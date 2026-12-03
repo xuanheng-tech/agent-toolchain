@@ -333,13 +333,14 @@ def _user_namespace_violation() -> str | None:
     return None
 
 
-def _agent_lineage_violation(start_pid: int | None) -> str | None:
+def _agent_lineage_violation(start_pid: int | None, *, allow_agent_ancestor: bool) -> str | None:
     try:
-        provider = _detect_provider_ancestor_from_lineage(rw.collect_ancestor_lineage(start_pid))
+        for ancestor in rw.collect_ancestor_lineage(start_pid):
+            provider = _detect_provider_ancestor_from_lineage([ancestor])
+            if provider is not None and not allow_agent_ancestor:
+                return f"agent client {provider['provider']!r} (pid {provider['pid']}) is in the caller's process ancestry"
     except GovernanceError as exc:
         return exc.reason
-    if provider is not None:
-        return f"agent client {provider['provider']!r} (pid {provider['pid']}) is in the caller's process ancestry"
     return None
 
 
@@ -356,9 +357,10 @@ def host_terminal_violation(
     - a verified agent client process (claude/codex/grok/agy) in the ``/proc`` ancestry;
     - an agent-child service cgroup after the user manager reparents a supervised command.
 
-    ``allow_agent_ancestor`` admits ordinary host agents for read-grant registration and
-    the fixed dispatcher installer. ``agent_request_bound`` also admits supervised agents on the controlled
-    ``deliver request/recover --execute`` path, whose caller is already bound to its grant.
+    ``allow_agent_ancestor`` admits ordinary host agents for read grants, research policy
+    administration, fixed research acceptance and the fixed dispatcher installer. Forbidden
+    clients still fail lineage validation. ``agent_request_bound`` also admits supervised agents
+    on the controlled ``deliver request/recover --execute`` path after grant binding.
 
     Residual risk (outside the declared threat model): an agent that deliberately detaches a
     process from its own ancestry through a same-UID service manager (``systemd-run --user``,
@@ -373,8 +375,7 @@ def host_terminal_violation(
             return f"cannot read {_CGROUP_PATH}: {exc}"
         if re.search(rb"/agent-child-[A-Za-z0-9_.-]+\.service(?:/|$)", groups, re.MULTILINE):
             return "caller runs in an agent-child user service"
-        if not allow_agent_ancestor:
-            violation = _agent_lineage_violation(start_pid)
+        violation = _agent_lineage_violation(start_pid, allow_agent_ancestor=allow_agent_ancestor)
     return violation
 
 
@@ -4150,7 +4151,47 @@ def adopt_legacy_artifact(
     note: str = "",
 ) -> dict[str, Any]:
     """Explicitly adopt ONE existing deliverable from a legacy/wrong-mode session without modifying it."""
-    caller = _ensure_trusted_host_caller(config)
+    return _adopt_artifact(
+        config,
+        caller=_ensure_trusted_host_caller(config),
+        source_file=source_file,
+        expected_bytes=expected_bytes,
+        expected_sha256=expected_sha256,
+        expected_md5=expected_md5,
+        origin_task_id=origin_task_id,
+        origin_session_id=origin_session_id,
+        origin_client_id=origin_client_id,
+        origin_mode=origin_mode,
+        origin_source=origin_source,
+        drive_grant_id=drive_grant_id,
+        drive_grant_prefix=drive_grant_prefix,
+        drive_folder_id=drive_folder_id,
+        destination=destination,
+        delivery_id=delivery_id,
+        note=note,
+    )
+
+
+def _adopt_artifact(
+    config: GovernanceConfig,
+    *,
+    caller: dict[str, Any],
+    source_file: Path,
+    expected_bytes: int,
+    expected_sha256: str,
+    expected_md5: str | None = None,
+    origin_task_id: str,
+    origin_session_id: str,
+    origin_client_id: str = "agy",
+    origin_mode: str = "legacy-canonical-readonly",
+    origin_source: str = "",
+    drive_grant_id: str | None = None,
+    drive_grant_prefix: str | None = None,
+    drive_folder_id: str | None = None,
+    destination: str | None = None,
+    delivery_id: str | None = None,
+    note: str = "",
+) -> dict[str, Any]:
     if expected_bytes < 1:
         raise GovernanceError("INVALID_ARTIFACT_IDENTITY", "--expected-bytes must be positive")
     norm_sha = expected_sha256.strip().lower()
