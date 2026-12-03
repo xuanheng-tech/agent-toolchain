@@ -22,10 +22,10 @@
       "snapshot-runner"
     ]
   },
-  "public_cli_contract_sha256": "42ffc90449e8b99f23406d245857d0f3596666f639ede47d080f76ebc1bfc0c5",
+  "public_cli_contract_sha256": "545fd634813e34c2022e4fecd59f2d3a8cd0a42f50e2855e087a71f6632c6f9c",
   "schema_version": 2,
   "skill_contract_version": 2,
   "tool_commit": "@release",
   "tool_name": "snapshot-runner",
-  "tool_version": "2.7.2"
+  "tool_version": "2.7.3"
 }

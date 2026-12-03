@@ -8,7 +8,7 @@ jobs and launch isolated research sessions.
 The repository is `agent-toolchain`. Its [PyPI package](https://pypi.org/project/coding-agent-toolchain/)
 is `coding-agent-toolchain`.
 
-Current source version: **1.4.16**.
+Current source version: **1.4.17**.
 
 ## Included CLIs
 
@@ -285,9 +285,9 @@ The repository carries `toolchain_compatibility.json` (`toolchain_contract_versi
 | Tool | Pinned Version | Contract Version |
 | --- | --- | --- |
 | `context-loader` | `1.4.1` | `4` |
-| `snapshot-runner` | `2.7.2` | `5` |
-| `git-finalizer` | `2.1.2` | `11` |
-| `worktree-controller` | external runtime through `1.41.6` | CLI `37..64`, storage `4..5`, adapter `3` |
+| `snapshot-runner` | `2.7.3` | `5` |
+| `git-finalizer` | `2.1.3` | `11` |
+| `worktree-controller` | external runtime through `1.41.7` | CLI `37..64`, storage `4..5`, adapter `3` |
 
 ## Development
 

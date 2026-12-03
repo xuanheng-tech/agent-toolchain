@@ -4,6 +4,13 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.17 - 2026-12-04
+
+- Fail closed with `CLI_INVALID_ARGS` when `AT_REMOTE_GIT_TIMEOUT` or `GF_REMOTE_GIT_TIMEOUT` is invalid or outside `(0, 300]` seconds instead of silently falling back to the default timeout.
+- Fail closed in `_inspect_at_guidance_coherence` when source guidance modules are missing or unreadable instead of reporting clean booleans.
+- Require POSIX `os.O_NOFOLLOW` and `os.O_CLOEXEC` directly across file-creation boundaries instead of silent `0` fallbacks, and simplify redundant exception/attribute wrappers in `canonical_sandbox` and `wc_deliver`.
+- Update pinned catalog compatibility to `snapshot-runner` `2.7.3`, `git-finalizer` `2.1.3`, and reviewed external `worktree-controller` `1.41.7`.
+
 ## 1.4.16 - 2026-12-03
 
 - Enable the workspace data socket for Codex public-data commands inside the isolated network namespace. The native probe and production client use the same read-only system configuration.
