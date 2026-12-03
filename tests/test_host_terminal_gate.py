@@ -13,6 +13,8 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from test_research_workspace import _FakeRclone
+
 from agent_toolchain import artifact_delivery as ad  # noqa: E402
 from agent_toolchain import research_jobs as rj  # noqa: E402
 from agent_toolchain import research_workspace as rw  # noqa: E402
@@ -82,6 +84,37 @@ class HostTerminalGateTests(unittest.TestCase):
             violation = ad.host_terminal_violation()
             self.assertIn("'codex'", str(violation))
             self.assertIsNone(ad.host_terminal_violation(agent_request_bound=True))
+
+    def test_host_agent_can_register_read_grant_and_install_fixed_dispatcher(self) -> None:
+        home = Path(self._tmp.name)
+        storage = rw.StorageConfig(state_root=home / "sessions", rclone_runner=_FakeRclone())
+        gov = ad.GovernanceConfig(governance_root=home / "gov", storage=storage)
+        jobs = rj.JobStorageConfig(state_root=home / "jobs", staging_root=home / "staging", ws_config=storage)
+        bin_dir = home / ".local" / "bin"
+        bin_dir.mkdir(parents=True)
+        for name in ("research-workspace", "agent-session"):
+            (bin_dir / name).touch(mode=0o700)
+        self.uid_map.write_text(_INITIAL_MAP)
+        with self._lineage(_AGENT_LINEAGE), mock.patch.object(Path, "home", return_value=home):
+            options = {"grant_id": "read-probe", "prefix": "gdrive:team", "folder_id": "folder_id_team_parent"}
+            ad.register_drive_grant(gov, access="read", **options)
+            grant = ad.load_and_verify_drive_grant(gov, "read-probe", access="read")
+            self.assertEqual(grant["grant"]["access"], "read")
+            rj.install_job_dispatcher(jobs, enable=False)
+            self.assertTrue((home / ".config/systemd/user/agent-toolchain-drive-fetch.service").is_file())
+            with self.assertRaises(ad.GovernanceError) as write:
+                ad.register_drive_grant(gov, access="write", **options)
+            self.assertEqual(write.exception.code, "UNTRUSTED_CALLER_CONTEXT")
+            with self.assertRaises(rj.JobError) as override:
+                rj.install_job_dispatcher(jobs, rw_bin=bin_dir / "custom", enable=False)
+            self.assertEqual(override.exception.code, "POLICY_ADMIN_FORBIDDEN")
+            self.uid_map.write_text(_FLOOR_MAP)
+            with self.assertRaises(ad.GovernanceError) as floor:
+                ad.register_drive_grant(gov, access="read", **options)
+            self.assertIn("user namespace", floor.exception.reason)
+            with self.assertRaises(rj.JobError) as installer:
+                rj.install_job_dispatcher(jobs, enable=False)
+            self.assertIn("user namespace", installer.exception.reason)
 
     def test_trusted_host_caller_raises_structured_refusal(self) -> None:
         self.uid_map.write_text(_INITIAL_MAP, encoding="ascii")

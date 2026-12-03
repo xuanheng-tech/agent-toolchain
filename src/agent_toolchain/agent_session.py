@@ -57,6 +57,7 @@ from agent_toolchain import artifact_delivery as delivery
 from agent_toolchain import client_adapters as adapters
 from agent_toolchain.research_egress import (
     DEFAULT_UPSTREAM_MODEL_PROXY,
+    PROXY_ENV,
     EphemeralModelConnectProxy,
 )
 from agent_toolchain.research_guard import (
@@ -1263,6 +1264,8 @@ def _launch_governed_canonical_readonly(
             "RESEARCH_WS_BWRAP_BIN",
         ):
             child_env.pop(drop_key, None)
+        for name in PROXY_ENV:
+            child_env[f"AT_RCLONE_{name}"] = os.environ.get(name, "")
         child_env.update(
             {
                 "HOME": str(Path.home()),

@@ -2,7 +2,7 @@
 
 Standalone, zero-dependency pure-Python CLI suite for coding-agent toolchain compatibility verification, Skill synchronization, governed worktree delivery, deployment diagnostics, and safe `/tmp` task directory management.
 
-Current source version: **1.4.13**.
+Current source version: **1.4.14**.
 
 ## Overview
 
@@ -148,9 +148,19 @@ tool-temp-dir cleanup /tmp/tool-task-my-task-0123456789abcdef
 
 ### Reading Google Drive from a session
 
-AGY, Codex and Claude use `agent-session fetch` as their sole interactive Drive read entry point. The session queues a signed request. The host user service verifies the grant and downloads the file with its own rclone configuration. Research jobs continue to stage their declared `drive_inputs` under the job's signed policy.
+In a guarded canonical-readonly session, run a direct data command such as
+`rclone lsjson --max-depth 1 'drive:folder'` or `rclone copyto 'drive:folder/report.pdf' <outbox>/report.pdf`.
+The hook executes the system rclone in bwrap with the admitted checkout mounted read-only,
+any admitted outbox writable, and the user's configured remotes available. This process shares the host
+network, uses the launching user's proxy settings and can refresh its configuration in
+`~/.config/rclone`. Other compute commands retain their private network namespace. Use a
+configured remote and local paths under the admitted roots. This entry point supports file
+operations and their data options. Client setup, server commands and external helper options
+are outside its scope.
 
-After installing 1.4.8, run the dispatcher installer and register the desired folder from the host terminal. Replace the quoted placeholders. The lookup must return exactly one real folder ID.
+For a session-scoped, grant-verified read, use `agent-session fetch`. The session queues a signed request. The host user service verifies the grant and downloads the file with its own rclone configuration. Research jobs continue to stage their declared `drive_inputs` under the job's signed policy.
+
+An ordinary host agent or terminal can install the fixed dispatcher units and register a read grant. These operations require the initial user namespace outside guarded sessions. Replace the quoted placeholders. The lookup must return exactly one real folder ID.
 
 ```bash
 research-workspace job install-dispatcher

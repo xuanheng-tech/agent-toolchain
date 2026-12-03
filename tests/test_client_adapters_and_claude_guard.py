@@ -609,9 +609,9 @@ class ClientAdaptersAndClaudeGuardTests(unittest.TestCase):
         self.assertNotIn("_canonical-exec", b_deliver["hookSpecificOutput"]["updatedInput"]["command"])
         self.assertIn("deliver request", b_deliver["hookSpecificOutput"]["updatedInput"]["command"])
 
-        # 6. Bash raw `rclone copy` or `agent-session deliver execute` -> DENY fail-closed
+        # 6. Client administration and host execution remain outside the data path.
         for bad_cmd in (
-            f"rclone copy {outbox_dir} gdrive:bucket",
+            "rclone config dump",
             "agent-session deliver execute --delivery-id dlv-123",
             "rm -rf src",
         ):

@@ -1610,9 +1610,8 @@ def _has_git_checkout_marker(path: Path) -> bool:
                 return True
             if head.startswith(b"gitdir: "):
                 return True
-        elif git_entry.is_dir():
-            if (git_entry / "HEAD").is_file() or (git_entry / "worktree-controller").is_dir():
-                return True
+        elif git_entry.is_dir() and ((git_entry / "HEAD").is_file() or (git_entry / "worktree-controller").is_dir()):
+            return True
     return False
 
 

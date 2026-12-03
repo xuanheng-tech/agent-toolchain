@@ -2,6 +2,12 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
+## 1.4.14 - 2026-12-03
+
+- Route direct rclone data commands in guarded canonical-readonly sessions through the system client in bwrap. Mount its configuration read-write for refresh and share the host network for these commands. General computation stays offline.
+- Allow host agents to register fetch read grants and install the fixed dispatcher units.
+- Fix five Ruff SIM102 findings in the public release checks.
+
 ## 1.4.13 - 2026-12-03
 
 - Report an unavailable source checkout observation in toolchain diagnostics. Preserve known project identity when Git cannot be read.

@@ -80,6 +80,8 @@ AGY_MODEL_API_HOSTS = frozenset(
         "lh3.googleusercontent.com",
     }
 )
+PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+             "http_proxy", "https_proxy", "all_proxy", "no_proxy")
 DEFAULT_UPSTREAM_MODEL_PROXY: tuple[str, int] = ("127.0.0.1", 7894)
 MAX_CONNECT_HEADER_BYTES = 16 * 1024
 
@@ -393,9 +395,8 @@ def _validate_post_body(body: bytes | None, media_type: str) -> bytes:
             json.loads(decoded)
         except json.JSONDecodeError as exc:
             raise EgressPolicyError("EGRESS_INVALID_POST_BODY", f"invalid JSON POST body: {exc}", 400) from exc
-    elif media_type == "application/x-www-form-urlencoded":
-        if "\r" in decoded or "\n" in decoded:
-            raise EgressPolicyError("EGRESS_INVALID_POST_BODY", "form POST body must not contain CR/LF", 400)
+    elif media_type == "application/x-www-form-urlencoded" and ("\r" in decoded or "\n" in decoded):
+        raise EgressPolicyError("EGRESS_INVALID_POST_BODY", "form POST body must not contain CR/LF", 400)
     return raw
 
 

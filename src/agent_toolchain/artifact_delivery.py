@@ -343,18 +343,21 @@ def _agent_lineage_violation(start_pid: int | None) -> str | None:
     return None
 
 
-def host_terminal_violation(start_pid: int | None = None, *, agent_request_bound: bool = False) -> str | None:
+def host_terminal_violation(
+    start_pid: int | None = None, *, agent_request_bound: bool = False, allow_agent_ancestor: bool = False
+) -> str | None:
     """Return why the caller is not the user's own host terminal, or ``None`` when it is.
 
     Host-only verbs (grant/policy administration, admission, delivery execute/dispatch, job
-    worker and unit installer) are reserved for the user's terminal. Kernel facts identify
+    worker) use this check. Kernel facts identify
     the contexts a same-UID agent runs in, whatever command text it uses:
 
     - a non-initial user namespace (the Worktree Controller write floor and every bwrap sandbox);
     - a verified agent client process (claude/codex/grok/agy) in the ``/proc`` ancestry;
     - an agent-child service cgroup after the user manager reparents a supervised command.
 
-    ``agent_request_bound`` skips only the ancestry fact; it is used by the controlled
+    ``allow_agent_ancestor`` admits ordinary host agents for read-grant registration and
+    the fixed dispatcher installer. ``agent_request_bound`` also admits supervised agents on the controlled
     ``deliver request/recover --execute`` path, whose caller is already bound to its grant.
 
     Residual risk (outside the declared threat model): an agent that deliberately detaches a
@@ -370,15 +373,18 @@ def host_terminal_violation(start_pid: int | None = None, *, agent_request_bound
             return f"cannot read {_CGROUP_PATH}: {exc}"
         if re.search(rb"/agent-child-[A-Za-z0-9_.-]+\.service(?:/|$)", groups, re.MULTILINE):
             return "caller runs in an agent-child user service"
-        violation = _agent_lineage_violation(start_pid)
+        if not allow_agent_ancestor:
+            violation = _agent_lineage_violation(start_pid)
     return violation
 
 
 def _ensure_trusted_host_caller(
-    config: GovernanceConfig, *, agent_request_bound: bool = False
+    config: GovernanceConfig, *, agent_request_bound: bool = False, allow_agent_ancestor: bool = False
 ) -> dict[str, Any]:
     """Verify the caller is the user's host terminal, not a guarded session or an agent."""
-    violation = host_terminal_violation(config.start_pid, agent_request_bound=agent_request_bound)
+    violation = host_terminal_violation(
+        config.start_pid, agent_request_bound=agent_request_bound, allow_agent_ancestor=allow_agent_ancestor
+    )
     if violation is not None:
         raise GovernanceError(
             "UNTRUSTED_CALLER_CONTEXT",
@@ -921,7 +927,7 @@ def register_drive_grant(
     note: str = "",
 ) -> dict[str, Any]:
     """Register an HMAC-signed reusable scoped Drive target grant pinned to exact Folder ID."""
-    caller = _ensure_trusted_host_caller(config)
+    caller = _ensure_trusted_host_caller(config, allow_agent_ancestor=(access == "read"))
     gid = _validate_gov_id(grant_id, field_name="grant_id", code="INVALID_DRIVE_GRANT")
     modes = list(allowed_modes) if allowed_modes else list(DELIVERY_SOURCE_MODES)
     invalid_modes = [m for m in modes if m not in DELIVERY_SOURCE_MODES]
@@ -1545,13 +1551,12 @@ def _select_task_mode(
                     "MODE_CAPABILITY_MISMATCH",
                     "canonical-readonly does not grant compute or public-data execution; select research-workspace",
                 )
-        elif explicit_mode == "research-workspace":
-            if needs_repo_write:
-                return (
-                    None,
-                    "MODE_CAPABILITY_MISMATCH",
-                    "research-workspace cannot modify Git repositories; select managed-worktree",
-                )
+        elif explicit_mode == "research-workspace" and needs_repo_write:
+            return (
+                None,
+                "MODE_CAPABILITY_MISMATCH",
+                "research-workspace cannot modify Git repositories; select managed-worktree",
+            )
         return explicit_mode, None, None
 
     # Automatic deterministic selection strictly from explicit structured capabilities.

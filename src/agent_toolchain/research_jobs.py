@@ -44,6 +44,7 @@ from agent_toolchain import __version__, client_adapters
 from agent_toolchain import agent_session as ag_sess
 from agent_toolchain import research_guard as rguard
 from agent_toolchain import research_workspace as rw
+from agent_toolchain.research_egress import PROXY_ENV
 
 TOOL_VERSION = __version__
 JOB_SCHEMA_VERSION = 1
@@ -54,14 +55,13 @@ DISPATCHER_PATH_UNIT = "agent-toolchain-research-jobs.path"
 DISPATCHER_SERVICE_UNIT = "agent-toolchain-research-jobs.service"
 # Host services reach Drive through the installing user's proxy; systemd user units do not
 # inherit the terminal environment, so the installer records it explicitly.
-DISPATCHER_PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-                        "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
 
 
 def _dispatcher_proxy_environment() -> str:
     return "".join(
         f"Environment={_unit_quote_arg(f'{name}={os.environ[name]}')}\n"
-        for name in DISPATCHER_PROXY_ENV
+        for name in PROXY_ENV
         if os.environ.get(name)
     )
 TERMINAL_DISPATCH_STATES = frozenset(
@@ -259,7 +259,7 @@ def _assert_caller_authorized_for_job(
                 )
 
 
-def _assert_trusted_policy_admin_caller(config: JobStorageConfig) -> None:
+def _assert_trusted_policy_admin_caller(config: JobStorageConfig, *, allow_agent_ancestor: bool = False) -> None:
     caller = _get_caller_context(config)
     if caller["mode"] != "host":
         raise JobError(
@@ -270,7 +270,7 @@ def _assert_trusted_policy_admin_caller(config: JobStorageConfig) -> None:
         return
     from agent_toolchain import artifact_delivery as _ad
 
-    violation = _ad.host_terminal_violation()
+    violation = _ad.host_terminal_violation(allow_agent_ancestor=allow_agent_ancestor)
     if violation is not None:
         raise JobError(
             "POLICY_ADMIN_FORBIDDEN",
@@ -4060,7 +4060,9 @@ def install_job_dispatcher(
     enable: bool = True,
 ) -> dict[str, Any]:
     """Host-trusted installer for unified least-privilege systemd user units watching Research Jobs & Deliveries."""
-    _assert_trusted_policy_admin_caller(config)
+    _assert_trusted_policy_admin_caller(
+        config, allow_agent_ancestor=(rw_bin is None and agent_session_bin is None and unit_dir is None)
+    )
     _ensure_jobs_dirs(config)
     exe = (
         rw_bin.expanduser().resolve(strict=True)

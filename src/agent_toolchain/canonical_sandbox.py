@@ -2,13 +2,14 @@
 
 Boundary declaration:
 - This module enforces the INNER kernel compute boundary (mount, network, PID, IPC, UTS
-  namespace isolation via /usr/bin/bwrap --unshare-all --unshare-net --die-with-parent
+  namespace isolation via /usr/bin/bwrap --unshare-all --die-with-parent
   --new-session --cap-drop ALL --clearenv) for commands executed inside canonical-readonly
   compute steps.
 - It proves only that compute subprocesses routed through ``run_canonical_readonly_compute``
   cannot mutate the canonical checkout, cannot read masked secrets/holdout/sibling worktrees/
-  host credential directories, cannot reach network/loopback ports, and can persist output
-  solely into the explicitly validated ``outbox_dir``.
+  host credential directories, and can persist output in the admitted outbox. Direct rclone
+  data commands additionally use the host network and writable rclone configuration. Other
+  commands run offline with no host loopback access.
 - It NEVER claims that the outer interactive client process itself is kernel-isolated; outer
   native Read/Write/Edit tools, MCP/connectors, and session identity remain governed by outer
   PreToolUse hooks and session-scoped client configuration.
@@ -23,6 +24,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -30,9 +32,57 @@ import sys
 from typing import Any
 
 from . import research_workspace as rw
+from .research_egress import PROXY_ENV
 
 CANONICAL_SANDBOX_BOUNDARY_CLAIM = "INNER_BWRAP_COMPUTE_BOUNDARY_ONLY"
 OUTER_CLIENT_KERNEL_ISOLATED = False
+
+SYSTEM_RCLONE = "/usr/bin/rclone"
+
+# A networked rclone invocation accepts data operations on configured remotes. Client
+# configuration, external helpers, inline backend definitions and RC servers use other APIs.
+_RCLONE_OPERATIONS = frozenset({
+    "about", "cat", "check", "copy", "copyto", "dedupe", "delete", "deletefile", "listremotes",
+    "ls", "lsd", "lsf", "lsjson", "lsl", "md5sum", "mkdir", "move", "moveto", "purge",
+    "rmdir", "rmdirs", "sha1sum", "size", "sync", "touch", "tree", "version",
+})
+_RCLONE_SWITCHES = frozenset({
+    "--dirs-only", "--files-only", "--recursive", "-R", "--hash", "--stat", "--metadata",
+    "--no-modtime", "--no-mimetype", "--fast-list", "--human-readable", "--json", "--dry-run", "-n",
+    "--ignore-existing", "--immutable", "--checksum", "--size-only", "--drive-skip-shortcuts",
+    "--drive-shared-with-me", "--progress", "-P",
+})
+_RCLONE_VALUE_FLAGS = frozenset({
+    "--max-depth", "--min-depth", "--include", "--exclude", "--filter", "--max-size", "--min-size",
+    "--max-age", "--min-age", "--bwlimit", "--transfers", "--checkers", "--drive-root-folder-id",
+    "--drive-export-formats", "--format", "--separator",
+})
+
+
+def validate_rclone_args(args: Sequence[str], *, cwd: Path, data_roots: Sequence[Path]) -> None:
+    if not args or args[0] not in _RCLONE_OPERATIONS:
+        raise CanonicalSandboxError("INVALID_RCLONE_COMMAND", "expected an rclone data operation")
+    options = True
+    it = iter(args[1:])
+    for token in it:
+        if options and token == "--":
+            options = False
+        elif options and token.startswith("-"):
+            flag, equals, value = token.partition("=")
+            if flag in _RCLONE_SWITCHES and (not equals or value in {"true", "false"}):
+                continue
+            if flag in _RCLONE_VALUE_FLAGS and (value if equals else next(it, None)):
+                continue
+            raise CanonicalSandboxError("INVALID_RCLONE_COMMAND", f"unsupported rclone option {flag!r}")
+        elif re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]*:.*", token):
+            continue
+        else:
+            if ":" in token:
+                raise CanonicalSandboxError("INVALID_RCLONE_COMMAND", "use a configured remote name")
+            target = (cwd / token).resolve(strict=False)
+            if not any(target.is_relative_to(root) for root in data_roots):
+                raise CanonicalSandboxError("INVALID_RCLONE_COMMAND", "local operand outside admitted data roots")
+
 
 DEFAULT_MASKED_REPO_NAMES: tuple[str, ...] = (
     ".env",
@@ -166,7 +216,7 @@ def validate_outbox_dir(
 def validate_readonly_data_dirs(
     readonly_data_dirs: Sequence[Path],
     canonical_root: Path,
-    outbox_dir: Path,
+    outbox_dir: Path | None,
     *,
     home_dir: Path | None = None,
     extra_forbidden_roots: Sequence[Path] = (),
@@ -184,7 +234,7 @@ def validate_readonly_data_dirs(
             raise CanonicalSandboxError("INVALID_READONLY_DATA_DIR", f"readonly data dir is not a real directory: {resolved}")
         if resolved in {Path("/"), eff_home}:
             raise CanonicalSandboxError("INVALID_READONLY_DATA_DIR", f"readonly data dir cannot be {resolved}")
-        if resolved == outbox_dir or resolved.is_relative_to(outbox_dir) or outbox_dir.is_relative_to(resolved):
+        if outbox_dir is not None and (resolved.is_relative_to(outbox_dir) or outbox_dir.is_relative_to(resolved)):
             raise CanonicalSandboxError(
                 "INVALID_READONLY_DATA_DIR",
                 f"readonly data dir ({resolved}) cannot overlap outbox_dir ({outbox_dir})",
@@ -299,7 +349,7 @@ def build_canonical_readonly_bwrap_argv(
     bwrap_bin: str,
     *,
     canonical_root: Path,
-    outbox_dir: Path,
+    outbox_dir: Path | None,
     command: Sequence[str],
     readonly_data_dirs: Sequence[Path] = (),
     extra_masked_paths: Sequence[Path] = (),
@@ -309,17 +359,17 @@ def build_canonical_readonly_bwrap_argv(
     """Build deterministic ``/usr/bin/bwrap`` argv for inner canonical-readonly compute.
 
     Mount topology:
-    - ``--tmpfs /`` empty root (sibling worktrees, host $HOME, ~/.ssh, ~/.config/rclone,
-      ~/.local/state/agent-toolchain, ~/.local/state/worktree-controller are never mounted
-      and therefore physically do not exist inside the sandbox).
+    - ``--tmpfs /`` empty root (sibling worktrees, host $HOME, ~/.ssh,
+      ~/.local/state/agent-toolchain and ~/.local/state/worktree-controller are unmounted).
     - ``--unshare-all --unshare-net --die-with-parent --new-session --cap-drop ALL --clearenv``
-      (no network or 127.0.0.1 host loopback ports reachable).
+      for offline computation. The system rclone data path uses ``--share-net``, the host DNS
+      resolver, proxy environment and a writable config bind for OAuth refresh.
     - ``--ro-bind`` for system runtime (/usr, /bin, /sbin, /lib, /lib64, minimal /etc, conda/python).
     - ``--ro-bind <canonical_root> <canonical_root>`` with overlays:
       * ``--tmpfs`` over every ``.runtime``, ``.aws``, ``holdout`` directory inside canonical_root;
       * ``--ro-bind /dev/null`` over every ``.env*`` file inside canonical_root;
     - ``--ro-bind`` for each validated ``readonly_data_dirs`` (with same secret/holdout masking).
-    - ``--bind <outbox_dir> <outbox_dir>`` as the ONLY persistent writable exit directory.
+    - ``--bind <outbox_dir> <outbox_dir>`` as the persistent data output directory.
     - ``--tmpfs /tmp`` with isolated ``HOME=/tmp/crs-home``, ``TMPDIR=/tmp``,
       ``XDG_CACHE_HOME=/tmp/xdg-cache``, ``UV_CACHE_DIR=/tmp/uv-cache``,
       ``PYTEST_CACHE_DIR=/tmp/pytest-cache``, ``RUFF_CACHE_DIR=/tmp/ruff-cache``,
@@ -329,7 +379,10 @@ def build_canonical_readonly_bwrap_argv(
         raise CanonicalSandboxError("INVALID_COMMAND", "command must be a non-empty list of strings")
 
     can_res = validate_canonical_root(canonical_root)
-    out_res = validate_outbox_dir(outbox_dir, can_res)
+    rclone = command[0] in {"rclone", SYSTEM_RCLONE}
+    if outbox_dir is None and not rclone:
+        raise CanonicalSandboxError("OUTBOX_REQUIRED", "compute commands require an admitted outbox")
+    out_res = validate_outbox_dir(outbox_dir, can_res) if outbox_dir is not None else None
     ro_dirs = validate_readonly_data_dirs(
         readonly_data_dirs,
         can_res,
@@ -341,9 +394,14 @@ def build_canonical_readonly_bwrap_argv(
     except rw.WorkspaceError as exc:
         raise CanonicalSandboxError(exc.code, exc.reason, exit_code=exc.exit_code) from exc
 
-    conda_root = rw._detect_conda_root()
+    if rclone:
+        data_roots = (can_res, *ro_dirs) if out_res is None else (can_res, *ro_dirs, out_res)
+        validate_rclone_args(command[1:], cwd=can_res / (norm_rel_cwd or ""), data_roots=data_roots)
+        command = [SYSTEM_RCLONE, *command[1:]]
+
+    conda_root = None if rclone else rw._detect_conda_root()
     path_entries: list[str] = []
-    if (can_res / ".venv" / "bin").is_dir():
+    if not rclone and (can_res / ".venv" / "bin").is_dir():
         path_entries.append(str(can_res / ".venv" / "bin"))
     if conda_root is not None:
         path_entries.append(str(conda_root / "bin"))
@@ -354,10 +412,10 @@ def build_canonical_readonly_bwrap_argv(
         "--die-with-parent",
         "--new-session",
         "--unshare-all",
-        "--unshare-net",
+        "--share-net" if rclone else "--unshare-net",
         "--cap-drop",
         "ALL",
-        "--clearenv",
+        *([] if rclone else ["--clearenv"]),
         "--setenv",
         "PATH",
         ":".join(path_entries),
@@ -394,9 +452,6 @@ def build_canonical_readonly_bwrap_argv(
         "--setenv",
         "CANONICAL_READONLY_SANDBOX",
         "bwrap-v2",
-        "--setenv",
-        "CANONICAL_SANDBOX_OUTBOX_DIR",
-        str(out_res),
         "--tmpfs",
         "/",
         "--ro-bind",
@@ -422,6 +477,7 @@ def build_canonical_readonly_bwrap_argv(
         "alternatives",
         "mime.types",
         "nsswitch.conf",
+        *(("hosts", "resolv.conf") if rclone else ()),
     ):
         host_etc = Path("/etc") / etc_rel
         if host_etc.exists():
@@ -451,6 +507,11 @@ def build_canonical_readonly_bwrap_argv(
             "/tmp/ruff-cache",
         ]
     )
+
+    if rclone:
+        config_dir = Path.home() / ".config" / "rclone"
+        _assert_no_symlink_components(config_dir)
+        argv.extend(["--bind", str(config_dir), "/tmp/crs-home/.config/rclone"])
 
     # Read-only bind canonical_root at its real host path so internal relative/absolute project paths work
     argv.extend(["--ro-bind", str(can_res), str(can_res)])
@@ -484,11 +545,10 @@ def build_canonical_readonly_bwrap_argv(
             all_masked_files.append(mfile)
 
     sandbox_chdir = f"{can_res}/{norm_rel_cwd}" if norm_rel_cwd else str(can_res)
+    if out_res is not None:
+        argv.extend(["--setenv", "CANONICAL_SANDBOX_OUTBOX_DIR", str(out_res), "--bind", str(out_res), str(out_res)])
     argv.extend(
         [
-            "--bind",
-            str(out_res),
-            str(out_res),
             "--remount-ro",
             "/",
             "--chdir",
@@ -502,11 +562,11 @@ def build_canonical_readonly_bwrap_argv(
         "boundary_claim": CANONICAL_SANDBOX_BOUNDARY_CLAIM,
         "outer_client_kernel_isolated": OUTER_CLIENT_KERNEL_ISOLATED,
         "canonical_root": str(can_res),
-        "outbox_dir": str(out_res),
+        "outbox_dir": str(out_res) if out_res is not None else None,
         "readonly_data_dirs": [str(p) for p in ro_dirs],
         "masked_dirs": [str(p) for p in all_masked_dirs],
         "masked_files": [str(p) for p in all_masked_files],
-        "network_isolated": True,
+        "network_isolated": not rclone,
         "chdir": sandbox_chdir,
     }
     return argv, metadata
@@ -515,7 +575,7 @@ def build_canonical_readonly_bwrap_argv(
 def run_canonical_readonly_compute(
     *,
     canonical_root: Path,
-    outbox_dir: Path,
+    outbox_dir: Path | None,
     command: Sequence[str],
     readonly_data_dirs: Sequence[Path] = (),
     extra_masked_paths: Sequence[Path] = (),
@@ -547,6 +607,12 @@ def run_canonical_readonly_compute(
     try:
         proc = subprocess.Popen(
             bwrap_argv,
+            # The launcher saves the original proxy settings before replacing the outer
+            # client's proxies. Keep values out of bwrap argv and sandbox metadata.
+            env={
+                name: value for name in PROXY_ENV
+                if (value := os.environ.get(f"AT_RCLONE_{name}", os.environ.get(name)))
+            } if not meta["network_isolated"] else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -592,7 +658,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
         description="Inner bwrap read-only compute sandbox for canonical-readonly v2 (_canonical-exec).",
     )
     parser.add_argument("--canonical-root", type=Path, required=True, help="Protected canonical repository root (RO).")
-    parser.add_argument("--outbox-dir", type=Path, required=True, help="Admitted external outbox directory (RW).")
+    parser.add_argument("--outbox-dir", type=Path, help="Admitted external outbox directory (RW); optional for rclone.")
     parser.add_argument(
         "--readonly-data-dir",
         dest="readonly_data_dirs",

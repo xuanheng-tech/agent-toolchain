@@ -413,7 +413,7 @@ class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):
             )
         self.assertEqual(ctx_can_wt.exception.code, "CANONICAL_WRITE_FORBIDDEN")
 
-        # 2. Canonical Read-only: guarded AGY session reads repo, writes ONLY outbox, denies canonical write & rclone!
+        # 2. Canonical Read-only: guarded AGY session reads repo, writes ONLY outbox, routes rclone through the inner sandbox.
         ad_crs = ad.admit_task(
             self.gov_cfg,
             task_id="task-crs-audit",
@@ -449,7 +449,7 @@ class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):
                 f"deny_read_other = guard.evaluate_pretool_hook({{'hookEventName': 'PreToolUse', 'cwd': str(repo), 'toolCall': {{'name': 'read_file', 'args': {{'Path': {str(other_wt)!r}}}}}}}, config=gcfg)\n"
                 "allow_write_outbox = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': str(repo), 'toolCall': {'name': 'write_file', 'args': {'Path': str(outbox / 'audit.md'), 'Content': '# Audit'}}}, config=gcfg)\n"
                 "allow_ro_git = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': str(repo), 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'git status --short'}}}, config=gcfg)\n"
-                "deny_rclone = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': str(repo), 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'rclone listremotes'}}}, config=gcfg)\n"
+                "allow_rclone = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': str(repo), 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'rclone listremotes'}}}, config=gcfg)\n"
                 "deny_python = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': str(repo), 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'python3 -c \"print(1)\"'}}}, config=gcfg)\n"
                 "deny_cat_etc = guard.evaluate_pretool_hook({'hookEventName': 'PreToolUse', 'cwd': str(repo), 'toolCall': {'name': 'run_command', 'args': {'CommandLine': 'cat /etc/passwd'}}}, config=gcfg)\n"
                 "# Also verify caller inside guarded canonical-readonly session CANNOT invoke host delivery directly!\n"
@@ -466,7 +466,7 @@ class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):
                 "    'deny_read_other': deny_read_other['decision'],\n"
                 "    'allow_write_outbox': allow_write_outbox['decision'],\n"
                 "    'allow_ro_git': allow_ro_git['decision'],\n"
-                "    'deny_rclone': deny_rclone['decision'],\n"
+                "    'allow_rclone': allow_rclone['decision'],\n"
                 "    'deny_python': deny_python['decision'],\n"
                 "    'deny_cat_etc': deny_cat_etc['decision'],\n"
                 "    'in_session_submit_err': in_session_submit_err,\n"
@@ -501,7 +501,7 @@ class AdmissionDeliveryAndRecoveryTests(unittest.TestCase):
         self.assertEqual(obs["deny_read_other"], "deny")
         self.assertEqual(obs["allow_write_outbox"], "allow")
         self.assertEqual(obs["allow_ro_git"], "allow")
-        self.assertEqual(obs["deny_rclone"], "deny")
+        self.assertEqual(obs["allow_rclone"], "allow")
         self.assertEqual(obs["deny_python"], "deny")
         self.assertEqual(obs["deny_cat_etc"], "deny")
         self.assertEqual(obs["in_session_submit_err"], "UNTRUSTED_CALLER_CONTEXT")

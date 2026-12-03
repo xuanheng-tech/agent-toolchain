@@ -1192,9 +1192,8 @@ def _validate_canonical_research_job(
         elif kind == "posint":
             if not _CANONICAL_RESEARCH_JOB_POSINT_RE.fullmatch(val):
                 return False, f"invalid positive integer for {flag!r}", None
-        elif kind == "reason":
-            if not _CANONICAL_RESEARCH_JOB_REASON_RE.fullmatch(val):
-                return False, "invalid --reason text", None
+        elif kind == "reason" and not _CANONICAL_RESEARCH_JOB_REASON_RE.fullmatch(val):
+            return False, "invalid --reason text", None
         seen.add(flag)
         clean_args.extend([flag, val])
         i += step
@@ -1446,9 +1445,8 @@ def _validate_canonical_agent_session(
         elif kind == "posint":
             if not _CANONICAL_RESEARCH_JOB_POSINT_RE.fullmatch(val):
                 return False, f"invalid positive integer for {flag!r}", None
-        elif kind == "reason":
-            if not val or len(val) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in val):
-                return False, "invalid --note text", None
+        elif kind == "reason" and (not val or len(val) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in val)):
+            return False, "invalid --note text", None
         seen.add(flag)
         if kind == "drive_id":
             clean_args.append(f"{flag}={val}")
@@ -1921,7 +1919,7 @@ def _validate_and_rewrite_canonical_command(
 
         return (
             False,
-            f"command {raw_prog!r} is forbidden in Canonical Read-only mode (no arbitrary host commands or rclone)",
+            f"command {raw_prog!r} is forbidden in Canonical Read-only mode (no arbitrary host commands)",
             None,
         )
     except ValueError as exc:
@@ -1930,7 +1928,6 @@ def _validate_and_rewrite_canonical_command(
 
 _CANONICAL_BWRAP_COMPUTE_PROGS = frozenset({"python3", "python", "pytest", "sqlite3", "ruff", "uv"})
 _CANONICAL_BWRAP_FORBIDDEN_PROGS = frozenset({
-    "rclone",
     "agent-session",
     "research-workspace",
     "worktree-controller",
@@ -1947,9 +1944,10 @@ def _maybe_rewrite_canonical_bwrap_compute(
     cmd: str,
     *,
     effective_read_root: Path,
-    outbox_dir: Path,
+    outbox_dir: Path | None,
     eff_base: Path,
     cfg: GuardConfig,
+    allow_compute: bool,
 ) -> tuple[bool, str | None]:
     """Route recognized compute commands inside canonical-readonly v2 into inner `/usr/bin/bwrap` (`_canonical-exec`).
 
@@ -1964,32 +1962,34 @@ def _maybe_rewrite_canonical_bwrap_compute(
         return False, None
     if not tokens:
         return False, None
-    lead = tokens[0]
-    if "/" in lead or "\\" in lead or lead not in _CANONICAL_BWRAP_COMPUTE_PROGS:
-        return False, None
-    for tok in tokens:
-        base_tok = Path(tok).name if ("/" in tok or "\\" in tok) else tok
-        if base_tok in _CANONICAL_BWRAP_FORBIDDEN_PROGS:
+    if tokens[0] == "rclone":
+        from agent_toolchain import canonical_sandbox as cs
+
+        try:
+            roots = (effective_read_root,) if outbox_dir is None else (effective_read_root, outbox_dir)
+            cs.validate_rclone_args(tokens[1:], cwd=eff_base, data_roots=roots)
+        except cs.CanonicalSandboxError:
             return False, None
-        for bad in _CANONICAL_BWRAP_FORBIDDEN_PROGS:
-            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])", tok):
-                return False, None
+        inner_command = [cs.SYSTEM_RCLONE, *tokens[1:]]
+    else:
+        if not allow_compute or tokens[0] not in _CANONICAL_BWRAP_COMPUTE_PROGS:
+            return False, None
+        for tok in tokens:
+            for bad in _CANONICAL_BWRAP_FORBIDDEN_PROGS:
+                if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(bad)}(?![A-Za-z0-9_-])", tok):
+                    return False, None
+        inner_command = ["/bin/bash", "-c", cmd]
     rw_prefix = _resolve_rw_exec_prefix(cfg)
     if not rw_prefix:
         return False, None
-    argv = [
-        *rw_prefix,
-        "_canonical-exec",
-        "--canonical-root",
-        str(effective_read_root),
-        "--outbox-dir",
-        str(outbox_dir),
-    ]
+    argv = [*rw_prefix, "_canonical-exec", "--canonical-root", str(effective_read_root)]
+    if outbox_dir is not None:
+        argv.extend(["--outbox-dir", str(outbox_dir)])
     if eff_base != effective_read_root and eff_base.is_relative_to(effective_read_root):
         rel = eff_base.relative_to(effective_read_root).as_posix()
         if rel and rel != ".":
             argv.extend(["--rel-cwd", rel])
-    argv.extend(["--", "/bin/bash", "-c", cmd])
+    argv.extend(["--", *inner_command])
     return True, shlex.join(argv)
 
 
@@ -2309,13 +2309,14 @@ def _evaluate_canonical_readonly_hook(
             repo_subpath=repo_subpath,
             effective_read_root=effective_read_root,
         )
-        if (not ok_cmd or rewritten_cmd is None) and session.get("compute_boundary") == "inner-bwrap-v2" and outbox_dir is not None:
+        if not ok_cmd or rewritten_cmd is None:
             bwrap_ok, bwrap_rewritten = _maybe_rewrite_canonical_bwrap_compute(
                 cmd_val,
                 effective_read_root=effective_read_root,
                 outbox_dir=outbox_dir,
                 eff_base=eff_base,
                 cfg=cfg,
+                allow_compute=(session.get("compute_boundary") == "inner-bwrap-v2" and outbox_dir is not None),
             )
             if bwrap_ok and bwrap_rewritten is not None:
                 ok_cmd = True

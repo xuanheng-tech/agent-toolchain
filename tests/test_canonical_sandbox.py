@@ -6,10 +6,12 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import shlex
 import socket
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from agent_toolchain import canonical_sandbox as cs
 
@@ -82,6 +84,54 @@ class CanonicalSandboxTests(unittest.TestCase):
         with self.assertRaises(cs.CanonicalSandboxError) as c4:
             cs.validate_readonly_data_dirs((bad_ro,), self.canonical, self.outbox, home_dir=fake_home)
         self.assertEqual(c4.exception.code, "FORBIDDEN_READONLY_DATA_DIR")
+
+    def test_only_direct_rclone_gets_network_and_writable_client_config(self) -> None:
+        home = self.root / "home"
+        config_dir = home / ".config" / "rclone"
+        config_dir.mkdir(parents=True)
+        args = ["lsjson", "--max-depth", "1", "drive:folder with spaces"]
+        with mock.patch.object(Path, "home", return_value=home):
+            for command in (["rclone", *args], ["python3", "-c", "print('rclone')"],
+                            ["/bin/bash", "-c", "rclone ls remote:"]):
+                with self.subTest(command=command):
+                    argv, metadata = cs.build_canonical_readonly_bwrap_argv(
+                        "/usr/bin/bwrap", canonical_root=self.canonical, outbox_dir=self.outbox,
+                        command=command,
+                    )
+                    mounts = list(zip(argv, argv[1:], argv[2:], strict=False))
+                    direct = command[0] == "rclone"
+                    self.assertEqual(metadata["network_isolated"], not direct)
+                    self.assertEqual("--share-net" in argv, direct)
+                    self.assertEqual("--unshare-net" in argv, not direct)
+                    self.assertEqual(("--bind", str(config_dir), "/tmp/crs-home/.config/rclone") in mounts, direct)
+                    self.assertEqual(("--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf") in mounts, direct)
+                    self.assertIn(("--ro-bind", str(self.canonical), str(self.canonical)), mounts)
+                    self.assertIn(("--bind", str(self.outbox), str(self.outbox)), mounts)
+                    if direct:
+                        self.assertEqual(argv[argv.index("--") + 1:], ["/usr/bin/rclone", *args])
+
+    def test_rclone_without_outbox_uses_only_the_proxy_environment(self) -> None:
+        home = self.root / "home"
+        (home / ".config/rclone").mkdir(parents=True)
+        outer = {"HTTPS_PROXY": "http://model.test", "AT_RCLONE_HTTPS_PROXY": "http://data.test",
+                 "UNRELATED_SETTING": "unrelated"}
+        with (
+            mock.patch.object(Path, "home", return_value=home),
+            mock.patch.dict("os.environ", outer, clear=True),
+            mock.patch.object(cs, "verify_canonical_bwrap", return_value="/usr/bin/bwrap"),
+            mock.patch.object(cs.subprocess, "Popen") as popen,
+        ):
+            popen.return_value.communicate.return_value = ("[]", "")
+            popen.return_value.returncode = 0
+            result = cs.run_canonical_readonly_compute(
+                canonical_root=self.canonical, outbox_dir=None, command=["rclone", "lsjson", "drive:folder"],
+            )
+        argv = popen.call_args.args[0]
+        self.assertTrue(result["ok"])
+        self.assertEqual(argv.count("--bind"), 1)
+        self.assertNotIn("CANONICAL_SANDBOX_OUTBOX_DIR", argv)
+        self.assertEqual(popen.call_args.kwargs["env"], {"HTTPS_PROXY": "http://data.test"})
+        self.assertNotIn("http://data.test", argv)
 
     @unittest.skipUnless(Path("/usr/bin/bwrap").is_file(), "/usr/bin/bwrap required")
     def test_positive_python_sqlite_analysis_writes_report_to_outbox(self) -> None:
@@ -314,7 +364,9 @@ class CanonicalSandboxTests(unittest.TestCase):
             "rm -rf /tmp/x",
             "agent-session deliver execute --delivery-id req-1",
             "agent-session deliver list --all --json",
-            "python3 -c \"import subprocess; subprocess.run(['rclone'])\"",
+            "rclone config show",
+            "rclone ls --rc drive:folder",
+            "rclone copy :sftp:path drive:folder",
         ):
             deny_res = rg._evaluate_canonical_readonly_hook(
                 session,
@@ -326,6 +378,20 @@ class CanonicalSandboxTests(unittest.TestCase):
                 cfg,
             )
             self.assertEqual(deny_res["decision"], "deny", f"should deny: {denied}")
+
+        for boundary in ("inner-bwrap-v2", "strict-command-allowlist"):
+            with self.subTest(boundary=boundary):
+                args = ["copy", str(self.outbox), "drive:folder with spaces"]
+                allowed = rg._evaluate_canonical_readonly_hook(
+                    {**session, "compute_boundary": boundary},
+                    {"hookEventName": "PreToolUse", "cwd": str(sub_dir),
+                     "toolCall": {"name": "run_command", "args": {"CommandLine": shlex.join(["rclone", *args])}}},
+                    cfg,
+                )
+                self.assertEqual(allowed["decision"], "allow")
+                routed = shlex.split(allowed["overwrite"]["CommandLine"])
+                self.assertEqual(routed[routed.index("--") + 1:], ["/usr/bin/rclone", *args])
+                self.assertEqual(routed[routed.index("--canonical-root") + 1], str(sub_dir))
 
         # Legacy CRS session without compute_boundary="inner-bwrap-v2" keeps denying python3.
         legacy_session = dict(session)
