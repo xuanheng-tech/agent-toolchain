@@ -2,6 +2,10 @@
 
 All notable changes to `agent-toolchain` are documented in this file.
 
+## Unreleased
+
+- Record the reviewed external Worktree Controller 1.41.5 patch.
+
 ## 1.4.14 - 2026-12-03
 
 - Route direct rclone data commands in guarded canonical-readonly sessions through the system client in bwrap. Mount its configuration read-write for refresh and share the host network for these commands. General computation stays offline.
