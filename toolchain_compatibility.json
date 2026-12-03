@@ -93,6 +93,6 @@
     "name": "git-change-delivery"
   },
   "worktree_controller_adapter_version": 3,
-  "worktree_controller_reviewed_version": "1.41.7",
+  "worktree_controller_reviewed_version": "1.41.8",
   "worktree_controller_status": "available_external"
 }

@@ -4,6 +4,12 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.18 - 2026-12-04
+
+- Codex Research Workspace uses the host ChatGPT login through a read-only single-file mount. Research processes can read the host tokens. Model CONNECT traffic is limited to `chatgpt.com:443`, and login refresh is reserved for the host.
+- Replaced the Responses gateway and curl profile with a per-session Unix CONNECT socket. Each network profile needs a new host acceptance receipt covering a live model turn and verified artifact delivery.
+- Record the reviewed external Worktree Controller 1.41.8 patch (governance marker no longer set by a bare `.git/worktree-controller` directory).
+
 ## 1.4.17 - 2026-12-04
 
 - Fail closed with `CLI_INVALID_ARGS` when `AT_REMOTE_GIT_TIMEOUT` or `GF_REMOTE_GIT_TIMEOUT` is invalid or outside `(0, 300]` seconds instead of silently falling back to the default timeout.

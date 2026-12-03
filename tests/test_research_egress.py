@@ -730,6 +730,39 @@ class ResearchEgressTests(unittest.TestCase):
             # Upstream received ZERO forbidden requests.
             self.assertEqual(len(upstream.received_targets), 2)
 
+    def test_codex_unix_model_proxy_allowlist_and_cleanup(self):
+        upstream = _DummyUpstreamConnectProxy()
+        upstream.start()
+        self.addCleanup(upstream.stop)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "model.sock"
+        self.assertEqual(egress.CODEX_MODEL_API_HOSTS, {"chatgpt.com"})
+        with egress.EphemeralModelConnectProxy(
+            socket_path=path, upstream_proxy=("127.0.0.1", upstream.port),
+            allowed_hosts=egress.CODEX_MODEL_API_HOSTS,
+        ):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            cases = [
+                ("CONNECT chatgpt.com:443", b"200 Connection Established"),
+                ("CONNECT auth.openai.com:443", b"403 Forbidden"),
+                ("CONNECT ab.chatgpt.com:443", b"403 Forbidden"),
+                ("CONNECT example.org:443", b"403 Forbidden"),
+                ("CONNECT 8.8.8.8:443", b"403 Forbidden"),
+                ("CONNECT chatgpt.com:80", b"403 Forbidden"),
+                ("GET /", b"403 Forbidden"),
+            ]
+            for request, expected in cases:
+                with self.subTest(request=request), socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(3)
+                    client.connect(str(path))
+                    client.sendall(f"{request} HTTP/1.1\r\n\r\n".encode("ascii"))
+                    self.assertIn(expected, client.recv(4096))
+                    if expected.startswith(b"200"):
+                        client.sendall(b"fixture")
+                        self.assertEqual(client.recv(4096), b"ECHO:fixture")
+        self.assertEqual(upstream.received_targets, ["chatgpt.com:443"])
+        self.assertFalse(path.exists())
+
     def test_egress_50mib_limit_controlled_referer_and_public_query_post(self) -> None:
         # 1. Verify 50 MiB response cap & 72 MiB client frame cap cover full 50 MiB base64 JSON envelope.
         self.assertEqual(egress.MAX_RESPONSE_BYTES, 50 * 1024 * 1024)

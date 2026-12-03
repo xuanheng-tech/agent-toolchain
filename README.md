@@ -8,7 +8,7 @@ jobs and launch isolated research sessions.
 The repository is `agent-toolchain`. Its [PyPI package](https://pypi.org/project/coding-agent-toolchain/)
 is `coding-agent-toolchain`.
 
-Current source version: **1.4.17**.
+Current source version: **1.4.18**.
 
 ## Included CLIs
 
@@ -244,22 +244,17 @@ before recording the accepted client version and network profile. Check the resu
 The production launcher runs Codex CLI 0.173.0 or later and its children in the workspace
 bwrap namespace. The work directory is writable, staged inputs are read-only, the client
 gets a temporary CODEX_HOME, and network access follows the registered workspace profile.
-The research hook uses synchronous `onFailure = "block"`. Model requests use namespace-local
-loopback and a dedicated Unix socket. The host chooses one of two authenticated transports.
+The research hook uses synchronous `onFailure = "block"`. For a live model turn, bwrap
+mounts only the host login file (`$CODEX_HOME/auth.json`, default `~/.codex/auth.json`)
+read-only at `/codex-home/auth.json`. The scripted acceptance probe uses an empty Codex home.
 
-- An installed inference-only Responses gateway at `/run/user/<uid>/agent-toolchain/codex-responses.sock`
-  takes precedence. Its operator authenticates upstream and disables provider-hosted tools.
-- On a host with an approved HTTPS Responses endpoint, install a private, user-owned curl profile at
-  `~/.config/agent-toolchain/codex-responses.curl` (mode `0600`). Configure a single complete
-  Responses URL and the endpoint's approved host-side authentication. For example, an mTLS endpoint
-  uses curl's `url`, `cert`, `key` and, when required, `cacert` options. AT starts a per-session
-  Unix listener and invokes `/usr/bin/curl` with this profile. The gateway accepts streamed text
-  inference and local tool calls, forces `store=false`, and filters inbound and outbound headers.
-  Only the socket is mounted in the workspace. The host removes it at session exit.
-
-The Codex 0.173.0 ChatGPT login belongs to the host client. A CONNECT allowlist or a proxy environment
-variable supplies connectivity alone. A host that has only this login still requires an authenticated
-inference transport. [Codex gateway authentication](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway)
+The native client sends HTTPS Responses requests to `https://chatgpt.com/backend-api/codex`
+through a loopback relay and a per-session Unix socket. The host model proxy permits only
+`CONNECT chatgpt.com:443`. This restricts destinations at the hostname level. Code running
+in the research session can read and reuse the host login tokens. Use this profile for
+workloads trusted with that login. A refresh request to `auth.openai.com` fails the session
+with `CODEX_HOST_REFRESH_REQUIRED`. Refresh the login on the host, then start a new session.
+A public-data grant covering the refresh host conflicts with this profile.
 
 For `public-data`, pass `--network-profile public-data` to acceptance. Both native runs use
 `workspace-write` with `sandbox_workspace_write.network_access=true` inside the outer bwrap
@@ -287,7 +282,7 @@ The repository carries `toolchain_compatibility.json` (`toolchain_contract_versi
 | `context-loader` | `1.4.1` | `4` |
 | `snapshot-runner` | `2.7.3` | `5` |
 | `git-finalizer` | `2.1.3` | `11` |
-| `worktree-controller` | external runtime through `1.41.7` | CLI `37..64`, storage `4..5`, adapter `3` |
+| `worktree-controller` | external runtime through `1.41.8` | CLI `37..64`, storage `4..5`, adapter `3` |
 
 ## Development
 

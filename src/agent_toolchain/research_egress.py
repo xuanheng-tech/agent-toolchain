@@ -12,9 +12,9 @@ Provides two strictly separated ephemeral host-side proxies (zero resident daemo
        - Manually follows at most 3 redirects, re-validating every hop from scratch.
        - Transfers exact lossless binary payloads via base64 + SHA-256 and fails closed
          on oversized or incomplete responses (`complete=False, truncated=True`).
-  2. `EphemeralModelConnectProxy` (ephemeral loopback HTTP CONNECT): task-scoped outer-agent
-     proxy that allows ONLY `CONNECT <host>:443` for the hardcoded AGY model API host
-     allowlist, forwarding exclusively to the host AGY proxy (`127.0.0.1:7894`), and
+  2. `EphemeralModelConnectProxy` serves AGY over loopback or Codex over a Unix socket.
+     It allows only `CONNECT <host>:443` for the selected model API allowlist,
+     forwarding to the host upstream proxy (`127.0.0.1:7894`) and
      hard-refusing all other domains, raw IPs, non-443 ports, and non-CONNECT HTTP methods.
 """
 
@@ -80,6 +80,8 @@ AGY_MODEL_API_HOSTS = frozenset(
         "lh3.googleusercontent.com",
     }
 )
+CODEX_MODEL_API_HOSTS = frozenset({"chatgpt.com"})
+CODEX_REFRESH_HOST = "auth.openai.com"
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
              "http_proxy", "https_proxy", "all_proxy", "no_proxy")
 DEFAULT_UPSTREAM_MODEL_PROXY: tuple[str, int] = ("127.0.0.1", 7894)
@@ -146,7 +148,7 @@ def _is_forbidden_ip(ip_str: str) -> tuple[bool, str]:
     return False, ""
 
 
-def _domain_allowed(hostname: str, allowed_domains: tuple[str, ...]) -> bool:
+def domain_allowed(hostname: str, allowed_domains: tuple[str, ...]) -> bool:
     host = hostname.rstrip(".").lower()
     if not host:
         return False
@@ -214,7 +216,7 @@ def validate_egress_url(
             403,
         )
 
-    if not _domain_allowed(hostname, allowed_domains):
+    if not domain_allowed(hostname, allowed_domains):
         raise EgressPolicyError(
             "EGRESS_DOMAIN_NOT_ALLOWED",
             f"hostname {hostname!r} is not in allowed_domains",
@@ -313,7 +315,7 @@ def validate_egress_referer(
     ):
         raise EgressPolicyError("EGRESS_REFERER_NOT_ALLOWED", f"internal Referer blocked: {hostname}", 403)
 
-    if not _domain_allowed(hostname, allowed_domains):
+    if not domain_allowed(hostname, allowed_domains):
         raise EgressPolicyError(
             "EGRESS_REFERER_NOT_ALLOWED",
             f"Referer host {hostname!r} is not in allowed_domains",
@@ -1143,7 +1145,7 @@ class EphemeralEgressProxy:
 
 
 # ---------------------------------------------------------------------------
-# Separate Model-Only Loopback HTTP CONNECT Proxy (outer AGY session only)
+# Model HTTP CONNECT proxy (AGY loopback or Codex Unix socket)
 # ---------------------------------------------------------------------------
 
 
@@ -1152,7 +1154,7 @@ def validate_connect_target(
     *,
     allowed_hosts: frozenset[str] = AGY_MODEL_API_HOSTS,
 ) -> tuple[str, int]:
-    """Validate a CONNECT authority against the strict AGY model API host allowlist (port 443)."""
+    """Validate a CONNECT authority against the selected model API host allowlist (port 443)."""
     cleaned = target.strip()
     if (
         not cleaned
@@ -1202,7 +1204,7 @@ def validate_connect_target(
     if host not in allowed_hosts:
         raise EgressPolicyError(
             "MODEL_PROXY_HOST_FORBIDDEN",
-            f"host {host!r} is not in the AGY model API allowlist",
+            f"host {host!r} is not in the model API allowlist",
             403,
         )
     return host, port
@@ -1245,6 +1247,7 @@ class _ModelConnectServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     def __init__(
         self,
         *,
+        socket_path: Path | None = None,
         upstream_proxy: tuple[str, int] = DEFAULT_UPSTREAM_MODEL_PROXY,
         allowed_hosts: frozenset[str] = AGY_MODEL_API_HOSTS,
         connect_timeout: float = 10.0,
@@ -1255,7 +1258,11 @@ class _ModelConnectServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.connect_timeout = connect_timeout
         self.audit_callback = audit_callback
         self.stop_event = threading.Event()
-        super().__init__(("127.0.0.1", 0), _ModelConnectHandler)
+        address: tuple[str, int] | str = ("127.0.0.1", 0)
+        if socket_path is not None:
+            self.address_family = socket.AF_UNIX
+            address = str(socket_path)
+        super().__init__(address, _ModelConnectHandler)
 
 
 class _ModelConnectHandler(socketserver.BaseRequestHandler):
@@ -1334,7 +1341,6 @@ class _ModelConnectHandler(socketserver.BaseRequestHandler):
             self._relay(client_sock, upstream_sock, server.stop_event)
         except EgressPolicyError as exc:
             audit_entry.update(allowed=False, status=exc.status, code=exc.code, reason=exc.reason)
-            _send_proxy_error(client_sock, exc.status, exc.code, exc.reason)
         except OSError:
             pass
         finally:
@@ -1344,6 +1350,10 @@ class _ModelConnectHandler(socketserver.BaseRequestHandler):
             if server.audit_callback is not None:
                 with suppress(Exception):
                     server.audit_callback(audit_entry)
+
+        # Publish a denial to the session observer before the client can act on the response.
+        if audit_entry.get("allowed") is False:
+            _send_proxy_error(client_sock, audit_entry["status"], audit_entry["code"], audit_entry["reason"])
 
     @staticmethod
     def _relay(sock_a: socket.socket, sock_b: socket.socket, stop_event: threading.Event) -> None:
@@ -1377,16 +1387,18 @@ class _ModelConnectHandler(socketserver.BaseRequestHandler):
 
 
 class EphemeralModelConnectProxy:
-    """Task-scoped loopback HTTP CONNECT proxy strictly allowing AGY model API hosts."""
+    """Serve a session-specific model allowlist over loopback or a private Unix socket."""
 
     def __init__(
         self,
         *,
+        socket_path: Path | None = None,
         upstream_proxy: tuple[str, int] = DEFAULT_UPSTREAM_MODEL_PROXY,
         allowed_hosts: frozenset[str] = AGY_MODEL_API_HOSTS,
         connect_timeout: float = 10.0,
         audit_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
+        self.socket_path = socket_path
         self.upstream_proxy = upstream_proxy
         self.allowed_hosts = allowed_hosts
         self.connect_timeout = connect_timeout
@@ -1395,16 +1407,18 @@ class EphemeralModelConnectProxy:
         self._thread: threading.Thread | None = None
 
     @property
+    def _tcp_address(self) -> tuple[str, int]:
+        if self._server is None or self.socket_path is not None:
+            raise RuntimeError("model proxy is not listening on TCP")
+        return self._server.server_address
+
+    @property
     def host(self) -> str:
-        if self._server is None:
-            raise RuntimeError("model proxy is not started")
-        return str(self._server.server_address[0])
+        return self._tcp_address[0]
 
     @property
     def port(self) -> int:
-        if self._server is None:
-            raise RuntimeError("model proxy is not started")
-        return int(self._server.server_address[1])
+        return self._tcp_address[1]
 
     @property
     def proxy_url(self) -> str:
@@ -1412,11 +1426,14 @@ class EphemeralModelConnectProxy:
 
     def start(self) -> EphemeralModelConnectProxy:
         self._server = _ModelConnectServer(
+            socket_path=self.socket_path,
             upstream_proxy=self.upstream_proxy,
             allowed_hosts=self.allowed_hosts,
             connect_timeout=self.connect_timeout,
             audit_callback=self.audit_callback,
         )
+        if self.socket_path is not None:
+            self.socket_path.chmod(0o600)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         return self
@@ -1426,6 +1443,8 @@ class EphemeralModelConnectProxy:
             self._server.stop_event.set()
             self._server.shutdown()
             self._server.server_close()
+            if self.socket_path is not None:
+                self.socket_path.unlink()
             self._server = None
         if self._thread is not None:
             self._thread.join(timeout=2.0)
@@ -1440,6 +1459,8 @@ class EphemeralModelConnectProxy:
 
 __all__ = [
     "AGY_MODEL_API_HOSTS",
+    "CODEX_MODEL_API_HOSTS",
+    "CODEX_REFRESH_HOST",
     "ALLOWED_METHODS",
     "ALLOWED_POST_CONTENT_TYPES",
     "DEFAULT_TIMEOUT_SECONDS",
@@ -1452,6 +1473,7 @@ __all__ = [
     "EgressPolicyError",
     "EphemeralEgressProxy",
     "EphemeralModelConnectProxy",
+    "domain_allowed",
     "perform_controlled_fetch",
     "validate_connect_target",
     "validate_egress_referer",

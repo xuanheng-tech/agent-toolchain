@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import select
 import socket
 import socketserver
@@ -16,7 +17,7 @@ BROKER = "/run/codex-responses.sock"
 
 
 class ModelRelay(socketserver.BaseRequestHandler):
-    """Connect namespace-local HTTP to the host's dedicated inference-only Unix socket."""
+    """Connect namespace-local HTTP to the host model CONNECT socket."""
 
     def handle(self) -> None:
         with socket.socket(socket.AF_UNIX) as upstream:
@@ -45,7 +46,7 @@ def run(client: str, model: str, effort: str, prompt: list[str]) -> int:
         relay.daemon_threads = True
         thread = threading.Thread(target=relay.serve_forever, daemon=True)
         thread.start()
-        url = f"http://127.0.0.1:{relay.server_address[1]}/v1"
+        proxy = f"http://127.0.0.1:{relay.server_address[1]}"
         args = [
             client,
             "--no-daemon",
@@ -66,13 +67,18 @@ def run(client: str, model: str, effort: str, prompt: list[str]) -> int:
             "-c",
             'model_provider="research"',
             "-c",
-            f'model_providers.research={{name="research",base_url="{url}",'
-            'wire_api="responses",requires_openai_auth=false,supports_websockets=false}',
+            'model_providers.research={name="research",base_url="https://chatgpt.com/backend-api/codex",'
+            'wire_api="responses",requires_openai_auth=true,supports_websockets=false}',
         ]
         if prompt:
             args.extend(["exec", "--skip-git-repo-check", "--ephemeral", "--", *prompt])
         try:
-            return subprocess.run(args, check=False).returncode
+            return subprocess.run(
+                args,
+                check=False,
+                stdin=subprocess.DEVNULL if prompt else None,
+                env={**os.environ, "HTTPS_PROXY": proxy, "HTTP_PROXY": proxy},
+            ).returncode
         finally:
             relay.shutdown()
             thread.join()

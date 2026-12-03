@@ -53,7 +53,7 @@ CLIENT_ADAPTER_CONTRACT = "client-adapters/v1"
 CLIENT_ADAPTER_SCHEMA_VERSION = 1
 
 SUPPORTED_MODES = ("canonical-readonly", "managed-worktree", "research-workspace")
-CODEX_RWS_BOUNDARY = "codex-outer-bwrap-responses-v2"
+CODEX_RWS_BOUNDARY = "codex-outer-bwrap-chatgpt-v3"
 CODEX_GUARD_LIMIT = "Codex requires host acceptance of the outer bwrap boundary and authenticated model-only transport"
 
 

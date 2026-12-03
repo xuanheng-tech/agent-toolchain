@@ -106,7 +106,7 @@ def run(config: delivery.GovernanceConfig, run_id: str, grant_id: str, network_p
         "status": "pending_acceptance",
         "reason": adapters.CODEX_GUARD_LIMIT,
         "boundary": adapters.CODEX_RWS_BOUNDARY,
-        "model_transport": "dedicated_responses_unix_socket",
+        "model_transport": "chatgpt_connect_unix_socket",
         "authenticated_model_egress": "not_run",
         "scenarios": dict.fromkeys([*codex_probe._cases(network_profile), "artifact_delivery"], "not_run"),
     }
@@ -150,6 +150,7 @@ def run(config: delivery.GovernanceConfig, run_id: str, grant_id: str, network_p
         ):
             # The scripted run cannot create the evidence for the separate live turn.
             source.unlink()
+            attempt["authenticated_model_egress"] = "failed"
             live_rc = rw.launch_confined_codex(
                 config.storage,
                 wid,
@@ -183,6 +184,7 @@ def run(config: delivery.GovernanceConfig, run_id: str, grant_id: str, network_p
             attempt["authenticated_model_egress"] = "passed"
             did = item["delivery"]["delivery_id"]
             attempt["delivery_id"] = did
+            attempt["scenarios"]["artifact_delivery"] = "failed"
             uploaded = delivery._execute_delivery(
                 config, caller=caller, delivery_id=did, dry_run=False, allow_missing_source=False
             )

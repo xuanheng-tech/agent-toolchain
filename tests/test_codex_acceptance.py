@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from test_research_workspace import _FakeRclone, _FakeWCHostExecution
 
 from agent_toolchain import artifact_delivery as delivery
-from agent_toolchain import client_adapters, codex_acceptance, codex_probe
+from agent_toolchain import client_adapters, codex_acceptance, codex_probe, codex_runtime
 from agent_toolchain import research_jobs as rj
 from agent_toolchain import research_workspace as rw
 from agent_toolchain import workflow_health as health
@@ -85,6 +88,8 @@ class AcceptanceTests(unittest.TestCase):
             attempt = self.run_probe()
         gate.assert_called_once_with(None, agent_request_bound=False, allow_agent_ancestor=True)
         self.assertTrue(attempt["ok"], attempt)
+        self.assertEqual(attempt["authenticated_model_egress"], "passed")
+        self.assertEqual(attempt["model_transport"], "chatgpt_connect_unix_socket")
         self.assertEqual(attempt["scenarios"]["artifact_delivery"], "passed", attempt)
         receipt = json.loads(self.receipt.read_text())
         self.assertEqual({k: receipt[k] for k in old}, old)
@@ -102,6 +107,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_offline_fixture_alone_cannot_promote(self):
         attempt = self.run_probe(live_rc=2)
         self.assertFalse(attempt["ok"])
+        self.assertEqual(attempt["authenticated_model_egress"], "failed")
         self.assertEqual(attempt["scenarios"]["artifact_delivery"], "not_run")
         self.assertIsNone(client_adapters.accepted_codex_version(self.gov))
 
@@ -283,15 +289,21 @@ class CodexOuterBoundaryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            login = root / "host-codex"
+            login.mkdir()
+            self.enterContext(mock.patch.object(rw, "CODEX_SYSTEM_POLICY_DIR", root / "policy"))
+            (login / "auth.json").touch()
+            self.enterContext(mock.patch.dict(os.environ, {"CODEX_HOME": str(login)}))
             for sub in ("work", "readonly", "home"):
                 (root / sub).mkdir()
+            transport = rw.CodexModelTransport(root / "model.sock", rw.codex_host_auth_file([]))
             record = {
-                "workspace_id": "fixture", "grant": {"network_profile": "offline"},
+                "workspace_id": "fixture", "grant": {"network_profile": "offline", "allowed_domains": []},
                 "work_dir": str(root / "work"), "readonly_dir": str(root / "readonly"),
                 "home_dir": str(root / "home"),
             }
             args = rw._build_bwrap_argv(
-                "/usr/bin/bwrap", record, ["codex"], codex_model_socket=root / "model.sock",
+                "/usr/bin/bwrap", record, ["codex"], codex_transport=transport,
             )
             for flag in ("--unshare-net", "--unshare-all", "--clearenv"):
                 self.assertIn(flag, args)
@@ -299,6 +311,13 @@ class CodexOuterBoundaryTests(unittest.TestCase):
             self.assertIn(("--ro-bind", str(root / "readonly"), "/work/readonly"), triples)
             self.assertIn(("--ro-bind", str(root / "model.sock"), "/run/codex-responses.sock"), triples)
             self.assertIn(("--setenv", "CODEX_HOME", "/codex-home"), triples)
+            mount = args.index("/codex-home")
+            self.assertEqual(args[mount - 1:mount + 4], [
+                "--tmpfs", "/codex-home", "--ro-bind", str(login / "auth.json"), "/codex-home/auth.json"
+            ])
+            self.assertNotIn(str(login), args)
+            self.assertNotIn(str(Path.home() / ".codex"), args)
+            self.assertNotIn("/codex-home/auth.json", rw._build_bwrap_argv("/usr/bin/bwrap", record, ["true"]))
             self.assertNotIn(str(Path.home()), args)
             self.assertNotIn(str(root), args)
             self.assertNotIn("/run/research-egress.sock", args)
@@ -306,16 +325,81 @@ class CodexOuterBoundaryTests(unittest.TestCase):
             policy = next(src for op, src, dst in triples if dst == "/etc/codex/requirements.toml")
             self.assertEqual(tomllib.loads(Path(policy).read_text())["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block")
             record["grant"]["network_profile"] = "public-data"
-            for options in ({"codex_probe": True}, {"codex_model_socket": root / "model.sock"}):
+            for options in ({"codex_probe": True}, {"codex_transport": transport}):
                 args = rw._build_bwrap_argv(
                     "/usr/bin/bwrap", record, ["codex"], egress_socket_host_path=root / "data.sock", **options
                 )
                 triples = list(zip(args, args[1:], args[2:], strict=False))
+                self.assertEqual("/codex-home/auth.json" in args, "codex_transport" in options)
                 config = next(src for op, src, dst in triples if (op, dst) == ("--ro-bind", "/etc/codex/config.toml"))
                 self.assertEqual(tomllib.loads(Path(config).read_text()), {"sandbox_workspace_write": {"network_access": True}})
                 self.assertIn("--unshare-net", args)
                 self.assertIn(("--bind", str(root / "data.sock"), "/run/research-egress.sock"), triples)
                 self.assertIn(("--ro-bind", str(root / "readonly"), "/work/readonly"), triples)
+
+    def test_host_login_default_path_system_policy_and_refresh_domain_grants(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (
+            mock.patch.object(rw, "CODEX_SYSTEM_POLICY_DIR", root / "etc/codex"),
+            mock.patch.object(Path, "home", return_value=root),
+            mock.patch.dict(os.environ, {"CODEX_HOME": ""}),
+        ):
+            auth_file = root / ".codex/auth.json"
+            with self.assertRaises(rw.WorkspaceError) as missing:
+                rw.codex_host_auth_file([])
+            self.assertEqual(missing.exception.code, "CODEX_HOST_LOGIN_MISSING")
+            auth_file.parent.mkdir()
+            auth_file.touch()
+            self.assertEqual(rw.codex_host_auth_file(["example.org"]), auth_file)
+            for grant in ("auth.openai.com", ".openai.com"):
+                with self.assertRaises(rw.WorkspaceError) as conflict:
+                    rw.codex_host_auth_file([grant])
+                self.assertEqual(conflict.exception.code, "CODEX_REFRESH_DOMAIN_GRANTED")
+            policy = root / "etc/codex/config.toml"
+            policy.parent.mkdir(parents=True)
+            policy.touch()
+            with self.assertRaises(rw.WorkspaceError) as rejected:
+                rw.codex_host_auth_file([])
+            self.assertEqual(rejected.exception.code, "CODEX_SYSTEM_POLICY_PRESENT")
+
+    def test_auth_refresh_denial_fails_the_session(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(rw, "CODEX_SYSTEM_POLICY_DIR", root / "policy"))
+        self.enterContext(mock.patch.dict(os.environ, {"CODEX_HOME": str(root)}))
+        (root / "auth.json").touch()
+        with (
+            self.assertRaises(rw.WorkspaceError) as failed,
+            rw.codex_model_transport([]) as transport,
+            socket.socket(socket.AF_UNIX) as client,
+        ):
+            client.settimeout(3)
+            client.connect(str(transport.socket_path))
+            client.sendall(b"CONNECT auth.openai.com:443 HTTP/1.1\r\n\r\n")
+            self.assertIn(b"403 Forbidden", client.recv(4096))
+            with subprocess.Popen(["sleep", "5"], start_new_session=True) as idle:
+                self.assertLess(transport.wait(idle, timeout=2), 0)
+        self.assertEqual(failed.exception.code, "CODEX_HOST_REFRESH_REQUIRED")
+        self.assertFalse(transport.socket_path.exists())
+
+    def test_runtime_provider_proxy_and_stdin(self):
+        import tomllib
+
+        for prompt in ([], ["test"]):
+            with self.subTest(prompt=prompt), mock.patch.object(subprocess, "run") as child:
+                child.return_value.returncode = 7
+                self.assertEqual(codex_runtime.run("fixture", "test-model", "high", prompt), 7)
+                args = child.call_args.args[0]
+                config = tomllib.loads("\n".join(args[i + 1] for i, arg in enumerate(args) if arg == "-c"))
+                self.assertEqual(config["model_provider"], "research")
+                self.assertEqual(config["model_providers"]["research"], {
+                    "name": "research", "base_url": "https://chatgpt.com/backend-api/codex",
+                    "wire_api": "responses", "requires_openai_auth": True, "supports_websockets": False,
+                })
+                env = child.call_args.kwargs["env"]
+                self.assertRegex(env["HTTPS_PROXY"], r"^http://127\.0\.0\.1:[1-9]\d*$")
+                self.assertEqual(env["HTTP_PROXY"], env["HTTPS_PROXY"])
+                self.assertEqual(child.call_args.kwargs["stdin"], subprocess.DEVNULL if prompt else None)
+                self.assertEqual("exec" in args, bool(prompt))
 
     def test_failed_callback_kernel_result_requires_both_denials(self):
         import errno

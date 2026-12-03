@@ -29,7 +29,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import fcntl
@@ -51,10 +51,18 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 from typing import Any
 
-from agent_toolchain import __version__, codex_gateway, codex_runtime
-from agent_toolchain.research_egress import EphemeralEgressProxy
+from agent_toolchain import __version__, codex_runtime
+from agent_toolchain.research_egress import (
+    CODEX_MODEL_API_HOSTS,
+    CODEX_REFRESH_HOST,
+    EphemeralEgressProxy,
+    EphemeralModelConnectProxy,
+    domain_allowed,
+)
 
 TOOL_VERSION = __version__
 SCHEMA_VERSION = 1
@@ -69,6 +77,7 @@ CANONICAL_SETTINGS_PREFIX = "crs-settings-"
 RWS_CLAUDE_SETTINGS_PREFIX = "rws-claude-"
 CRS_CLAUDE_SETTINGS_PREFIX = "crs-claude-"
 RWS_CODEX_SETTINGS_PREFIX = "rws-codex-"
+CODEX_SYSTEM_POLICY_DIR = Path("/etc/codex")
 CRS_CODEX_SETTINGS_PREFIX = "crs-codex-"
 RWS_GROK_SETTINGS_PREFIX = "rws-grok-"
 CRS_GROK_SETTINGS_PREFIX = "crs-grok-"
@@ -1284,45 +1293,65 @@ def resolve_codex_client() -> Path:
     return client
 
 
-def codex_model_transport() -> AbstractContextManager[Path]:
-    if any((Path("/etc/codex") / f).exists() for f in ("requirements.toml", "managed_config.toml", "config.toml", "hooks.json")):
+def codex_host_auth_file(allowed_domains: Sequence[str]) -> Path:
+    if any((CODEX_SYSTEM_POLICY_DIR / f).exists() for f in ("requirements.toml", "managed_config.toml", "config.toml", "hooks.json")):
         raise WorkspaceError(
             "CODEX_SYSTEM_POLICY_PRESENT",
             "the host Codex policy must be integrated into the research profile",
         )
-    # An existing dedicated gateway retains precedence. An invalid socket is an error.
-    broker = Path(f"/run/user/{os.getuid()}/agent-toolchain/codex-responses.sock")
-    try:
-        st = broker.lstat()
-    except FileNotFoundError:
-        pass  # A host curl profile can supply the Responses socket for this session.
-    else:
-        if (
-            not stat.S_ISSOCK(st.st_mode)
-            or st.st_uid not in (0, os.getuid())
-            or broker.resolve() != broker
-        ):
-            raise WorkspaceError("CODEX_MODEL_GATEWAY_INVALID", str(broker))
-        return nullcontext(broker)
-
-    config = Path.home() / ".config/agent-toolchain/codex-responses.curl"
-    try:
-        st = config.lstat()
-    except FileNotFoundError as exc:
+    if domain_allowed(CODEX_REFRESH_HOST, tuple(allowed_domains)):
         raise WorkspaceError(
-            "CODEX_MODEL_GATEWAY_UNAVAILABLE",
-            f"configure an inference-only socket at {broker} or a host HTTPS curl profile at {config}",
-        ) from exc
-    if (
-        not stat.S_ISREG(st.st_mode)
-        or st.st_uid != os.getuid()
-        or st.st_mode & 0o077
-        or config.resolve() != config
-    ):
-        raise WorkspaceError("CODEX_MODEL_GATEWAY_INVALID", f"expected private host curl profile: {config}")
-    if not os.access("/usr/bin/curl", os.X_OK):
-        raise WorkspaceError("CODEX_MODEL_GATEWAY_UNAVAILABLE", "the host HTTPS profile requires /usr/bin/curl")
-    return codex_gateway.serve(config)
+            "CODEX_REFRESH_DOMAIN_GRANTED",
+            "the public-data grant includes the host-only Codex refresh endpoint",
+        )
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    auth_file = home.expanduser().absolute() / "auth.json"
+    if not auth_file.is_file():
+        raise WorkspaceError("CODEX_HOST_LOGIN_MISSING", "Codex needs a file-backed ChatGPT login on the host")
+    return auth_file
+
+
+@dataclass(frozen=True)
+class CodexModelTransport:
+    socket_path: Path
+    auth_file: Path
+    refresh_denied: threading.Event = field(default_factory=threading.Event)
+
+    def wait(self, proc: subprocess.Popen[bytes], timeout: float | None) -> int:
+        # Interactive Codex can stay open after an authentication failure.
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        while proc.poll() is None:
+            interval = 0.25 if deadline is None else min(0.25, deadline - time.monotonic())
+            if interval <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            if self.refresh_denied.wait(interval):
+                _kill_process_group_quiet(proc.pid)
+                return proc.wait(timeout=5)
+        return proc.returncode
+
+
+@contextmanager
+def codex_model_transport(allowed_domains: Sequence[str]) -> Iterator[CodexModelTransport]:
+    auth_file = codex_host_auth_file(allowed_domains)
+
+    with tempfile.TemporaryDirectory(prefix="rws-codex-") as temp:
+        transport = CodexModelTransport(Path(temp) / "model.sock", auth_file)
+
+        def observe(entry: dict[str, Any]) -> None:
+            if entry.get("code") == "MODEL_PROXY_HOST_FORBIDDEN":
+                host = entry["target"].partition(":")[0].lower().rstrip(".")
+                if host == CODEX_REFRESH_HOST:
+                    transport.refresh_denied.set()
+
+        with EphemeralModelConnectProxy(
+            socket_path=transport.socket_path, allowed_hosts=CODEX_MODEL_API_HOSTS, audit_callback=observe
+        ):
+            yield transport
+    if transport.refresh_denied.is_set():
+        raise WorkspaceError(
+            "CODEX_HOST_REFRESH_REQUIRED",
+            "Codex attempted to refresh its login. Refresh the login on the host and start a new session.",
+        )
 
 
 def launch_confined_codex(
@@ -1359,7 +1388,7 @@ def launch_confined_codex(
         effort,
         *args,
     ]
-    with codex_model_transport() as broker:
+    with codex_model_transport(record["grant"]["allowed_domains"]) as transport:
         rc, _ = execute_in_workspace(
             storage,
             wid,
@@ -1367,7 +1396,7 @@ def launch_confined_codex(
             session_id=sid or f"codex-{secrets.token_hex(6)}",
             run_id=f"codex-{secrets.token_hex(8)}",
             timeout_seconds=timeout_seconds,
-            codex_model_socket=broker,
+            codex_transport=transport,
         )
     return rc
 
@@ -2939,7 +2968,7 @@ def _build_bwrap_argv(
     *,
     egress_socket_host_path: Path | None = None,
     rel_cwd: str | None = None,
-    codex_model_socket: Path | None = None,
+    codex_transport: CodexModelTransport | None = None,
     codex_probe: bool = False,
 ) -> list[str]:
     grant = record["grant"]
@@ -3058,14 +3087,16 @@ def _build_bwrap_argv(
             ]
         )
 
-    if codex_probe or codex_model_socket is not None:
+    if codex_probe or codex_transport is not None:
         runtime = Path(__file__).resolve().parent
         argv.extend([
             "--ro-bind", str(runtime / "codex_runtime.py"), "/work/runtime/codex_runtime.py",
             "--ro-bind", str(runtime / "codex_requirements.toml"), "/etc/codex/requirements.toml",
             "--tmpfs", "/codex-home",
-            "--setenv", "CODEX_HOME", "/codex-home",
         ])
+        if codex_transport is not None:
+            argv.extend(["--ro-bind", str(codex_transport.auth_file), "/codex-home/auth.json"])
+        argv.extend(["--setenv", "CODEX_HOME", "/codex-home"])
         if grant["network_profile"] == "public-data":
             argv.extend([
                 "--ro-bind", str(runtime / "codex_public_data.toml"), "/etc/codex/config.toml",
@@ -3073,8 +3104,8 @@ def _build_bwrap_argv(
 
     if codex_probe:
         argv.extend(["--ro-bind", str(readonly_dir / "fixture-hooks.json"), "/etc/codex/hooks.json"])
-    if codex_model_socket is not None:
-        argv.extend(["--ro-bind", str(codex_model_socket), "/run/codex-responses.sock"])
+    if codex_transport is not None:
+        argv.extend(["--ro-bind", str(codex_transport.socket_path), "/run/codex-responses.sock"])
 
     norm_rel_cwd = _validate_rel_cwd(rel_cwd, work_dir)
     sandbox_chdir = f"/work/research/{norm_rel_cwd}" if norm_rel_cwd else "/work/research"
@@ -3851,7 +3882,7 @@ def execute_in_workspace(
     timeout_seconds: float | None = None,
     rel_cwd: str | None = None,
     allowed_active_session_id: str | None = None,
-    codex_model_socket: Path | None = None,
+    codex_transport: CodexModelTransport | None = None,
     codex_probe: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     # Step 0: fail-closed bwrap probe BEFORE acquiring workspace claim or WC admission.
@@ -4023,7 +4054,7 @@ def execute_in_workspace(
             command,
             egress_socket_host_path=egress_sock,
             rel_cwd=rel_cwd,
-            codex_model_socket=codex_model_socket,
+            codex_transport=codex_transport,
             codex_probe=codex_probe,
         )
         proc = _spawn_synchronized_bwrap(bwrap_argv, request_id=request_id, config=config)
@@ -4042,7 +4073,10 @@ def execute_in_workspace(
                 _sign_and_write_manifest(manifest_path, cur, key)
 
         try:
-            child_rc = proc.wait(timeout=timeout_seconds)
+            if codex_transport is None:
+                child_rc = proc.wait(timeout=timeout_seconds)
+            else:
+                child_rc = codex_transport.wait(proc, timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill_process_group_quiet(proc.pid)
