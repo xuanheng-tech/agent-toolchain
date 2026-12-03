@@ -4,6 +4,10 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.16 - 2026-12-03
+
+- Enable the workspace data socket for Codex public-data commands inside the isolated network namespace. The native probe and production client use the same read-only system configuration.
+- Add a per-session Responses gateway for hosts with an authenticated HTTPS curl profile. The host retains the credentials. Keep support for dedicated inference sockets and require fresh host acceptance for the updated boundary.
 - Record the reviewed external Worktree Controller 1.41.6 patch.
 
 ## 1.4.15 - 2026-12-03

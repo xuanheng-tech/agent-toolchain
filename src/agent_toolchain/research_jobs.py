@@ -2885,7 +2885,7 @@ def _require_job_executor(config: JobStorageConfig, record: dict[str, Any]) -> N
     if not version:
         raise JobError("CODEX_RESEARCH_GUARD_UNAVAILABLE", client_adapters.CODEX_GUARD_LIMIT)
     try:
-        rw.codex_model_socket()
+        rw.codex_model_transport()
         current = subprocess.check_output([str(rw.resolve_codex_client()), "--version"], text=True, timeout=10)
     except rw.WorkspaceError as exc:
         raise JobError(exc.code, exc.reason) from exc

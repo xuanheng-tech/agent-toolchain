@@ -60,6 +60,8 @@ def run(client: str, model: str, effort: str, prompt: list[str]) -> int:
             "-c",
             'web_search="disabled"',
             "-c",
+            "features.image_generation=false",
+            "-c",
             "features.multi_agent=false",
             "-c",
             'model_provider="research"',

@@ -29,7 +29,7 @@ from __future__ import annotations
 import argparse
 import base64
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import fcntl
@@ -53,7 +53,7 @@ import tarfile
 import tempfile
 from typing import Any
 
-from agent_toolchain import __version__, codex_runtime
+from agent_toolchain import __version__, codex_gateway, codex_runtime
 from agent_toolchain.research_egress import EphemeralEgressProxy
 
 TOOL_VERSION = __version__
@@ -1284,27 +1284,45 @@ def resolve_codex_client() -> Path:
     return client
 
 
-def codex_model_socket() -> Path:
-    # The gateway authenticates upstream. No token or host client home enters the namespace.
-    broker = Path(f"/run/user/{os.getuid()}/agent-toolchain/codex-responses.sock")
-    try:
-        st = broker.lstat()
-    except FileNotFoundError as exc:
-        raise WorkspaceError(
-            "CODEX_MODEL_GATEWAY_UNAVAILABLE", f"missing inference-only socket: {broker}"
-        ) from exc
-    if (
-        not stat.S_ISSOCK(st.st_mode)
-        or st.st_uid not in (0, os.getuid())
-        or broker.resolve() != broker
-    ):
-        raise WorkspaceError("CODEX_MODEL_GATEWAY_INVALID", str(broker))
+def codex_model_transport() -> AbstractContextManager[Path]:
     if any((Path("/etc/codex") / f).exists() for f in ("requirements.toml", "managed_config.toml", "config.toml", "hooks.json")):
         raise WorkspaceError(
             "CODEX_SYSTEM_POLICY_PRESENT",
             "the host Codex policy must be integrated into the research profile",
         )
-    return broker
+    # An existing dedicated gateway retains precedence. An invalid socket is an error.
+    broker = Path(f"/run/user/{os.getuid()}/agent-toolchain/codex-responses.sock")
+    try:
+        st = broker.lstat()
+    except FileNotFoundError:
+        pass  # A host curl profile can supply the Responses socket for this session.
+    else:
+        if (
+            not stat.S_ISSOCK(st.st_mode)
+            or st.st_uid not in (0, os.getuid())
+            or broker.resolve() != broker
+        ):
+            raise WorkspaceError("CODEX_MODEL_GATEWAY_INVALID", str(broker))
+        return nullcontext(broker)
+
+    config = Path.home() / ".config/agent-toolchain/codex-responses.curl"
+    try:
+        st = config.lstat()
+    except FileNotFoundError as exc:
+        raise WorkspaceError(
+            "CODEX_MODEL_GATEWAY_UNAVAILABLE",
+            f"configure an inference-only socket at {broker} or a host HTTPS curl profile at {config}",
+        ) from exc
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_uid != os.getuid()
+        or st.st_mode & 0o077
+        or config.resolve() != config
+    ):
+        raise WorkspaceError("CODEX_MODEL_GATEWAY_INVALID", f"expected private host curl profile: {config}")
+    if not os.access("/usr/bin/curl", os.X_OK):
+        raise WorkspaceError("CODEX_MODEL_GATEWAY_UNAVAILABLE", "the host HTTPS profile requires /usr/bin/curl")
+    return codex_gateway.serve(config)
 
 
 def launch_confined_codex(
@@ -1331,7 +1349,6 @@ def launch_confined_codex(
     verify_workspace_no_customization_dirs(
         Path(record["work_dir"]), Path(record["readonly_dir"])
     )
-    broker = codex_model_socket()
     cmd = [
         "/usr/bin/python3",
         "-I",
@@ -1342,15 +1359,16 @@ def launch_confined_codex(
         effort,
         *args,
     ]
-    rc, _ = execute_in_workspace(
-        storage,
-        wid,
-        cmd,
-        session_id=sid or f"codex-{secrets.token_hex(6)}",
-        run_id=f"codex-{secrets.token_hex(8)}",
-        timeout_seconds=timeout_seconds,
-        codex_model_socket=broker,
-    )
+    with codex_model_transport() as broker:
+        rc, _ = execute_in_workspace(
+            storage,
+            wid,
+            cmd,
+            session_id=sid or f"codex-{secrets.token_hex(6)}",
+            run_id=f"codex-{secrets.token_hex(8)}",
+            timeout_seconds=timeout_seconds,
+            codex_model_socket=broker,
+        )
     return rc
 
 
@@ -3048,6 +3066,10 @@ def _build_bwrap_argv(
             "--tmpfs", "/codex-home",
             "--setenv", "CODEX_HOME", "/codex-home",
         ])
+        if grant["network_profile"] == "public-data":
+            argv.extend([
+                "--ro-bind", str(runtime / "codex_public_data.toml"), "/etc/codex/config.toml",
+            ])
 
     if codex_probe:
         argv.extend(["--ro-bind", str(readonly_dir / "fixture-hooks.json"), "/etc/codex/hooks.json"])

@@ -8,7 +8,7 @@ jobs and launch isolated research sessions.
 The repository is `agent-toolchain`. Its [PyPI package](https://pypi.org/project/coding-agent-toolchain/)
 is `coding-agent-toolchain`.
 
-Current source version: **1.4.15**.
+Current source version: **1.4.16**.
 
 ## Included CLIs
 
@@ -244,18 +244,29 @@ before recording the accepted client version and network profile. Check the resu
 The production launcher runs Codex CLI 0.173.0 or later and its children in the workspace
 bwrap namespace. The work directory is writable, staged inputs are read-only, the client
 gets a temporary CODEX_HOME, and network access follows the registered workspace profile.
-The research hook uses the synchronous `onFailure = "block"` setting. The host must
-provide a dedicated authenticated inference gateway at
-`/run/user/<uid>/agent-toolchain/codex-responses.sock`. Its contract is HTTP Responses
-inference only, with upstream credentials held by the gateway and remote tools disabled.
-The sandbox connects to this socket through namespace-local loopback. General proxies,
-shell services and Codex app-server control sockets have a different protocol and authority.
-A missing socket requires a configured host inference gateway. Proxy environment variables in the
-research-job service configure upstream connectivity and supply no Responses authentication.
-A changed Codex version requires a new host acceptance run. An offline
-fixture cannot authorize production. [Codex gateway configuration](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway)
+The research hook uses synchronous `onFailure = "block"`. Model requests use namespace-local
+loopback and a dedicated Unix socket. The host chooses one of two authenticated transports.
 
-For `public-data`, pass `--network-profile public-data` to acceptance. The broker binds a reserved test domain. The native client must receive its denied-domain response through the workspace data socket. With Codex 0.173.0 on Linux, the restricted seccomp policy denies `connect()` with `EPERM`. The native Linux managed-proxy test also verifies that a grant for an individual Unix socket stays restricted. This profile therefore remains pending on that client. An offline receipt only enables offline workspaces.
+- An installed inference-only Responses gateway at `/run/user/<uid>/agent-toolchain/codex-responses.sock`
+  takes precedence. Its operator authenticates upstream and disables provider-hosted tools.
+- On a host with an approved HTTPS Responses endpoint, install a private, user-owned curl profile at
+  `~/.config/agent-toolchain/codex-responses.curl` (mode `0600`). Configure a single complete
+  Responses URL and the endpoint's approved host-side authentication. For example, an mTLS endpoint
+  uses curl's `url`, `cert`, `key` and, when required, `cacert` options. AT starts a per-session
+  Unix listener and invokes `/usr/bin/curl` with this profile. The gateway accepts streamed text
+  inference and local tool calls, forces `store=false`, and filters inbound and outbound headers.
+  Only the socket is mounted in the workspace. The host removes it at session exit.
+
+The Codex 0.173.0 ChatGPT login belongs to the host client. A CONNECT allowlist or a proxy environment
+variable supplies connectivity alone. A host that has only this login still requires an authenticated
+inference transport. [Codex gateway authentication](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway)
+
+For `public-data`, pass `--network-profile public-data` to acceptance. Both native runs use
+`workspace-write` with `sandbox_workspace_write.network_access=true` inside the outer bwrap
+network namespace. Public data goes through the mounted Unix broker with the registered domain
+allowlist. The native probe must receive its denied-domain response and observe direct network denial.
+Offline runs retain Codex's restricted networking. Each profile requires a current host acceptance
+receipt for the installed Codex version and boundary.
 
 After a successful host acceptance for the requested profile, launch a workspace registered to Codex:
 

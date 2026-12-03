@@ -302,8 +302,20 @@ class CodexOuterBoundaryTests(unittest.TestCase):
             self.assertNotIn(str(Path.home()), args)
             self.assertNotIn(str(root), args)
             self.assertNotIn("/run/research-egress.sock", args)
+            self.assertNotIn("/etc/codex/config.toml", args)
             policy = next(src for op, src, dst in triples if dst == "/etc/codex/requirements.toml")
             self.assertEqual(tomllib.loads(Path(policy).read_text())["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block")
+            record["grant"]["network_profile"] = "public-data"
+            for options in ({"codex_probe": True}, {"codex_model_socket": root / "model.sock"}):
+                args = rw._build_bwrap_argv(
+                    "/usr/bin/bwrap", record, ["codex"], egress_socket_host_path=root / "data.sock", **options
+                )
+                triples = list(zip(args, args[1:], args[2:], strict=False))
+                config = next(src for op, src, dst in triples if (op, dst) == ("--ro-bind", "/etc/codex/config.toml"))
+                self.assertEqual(tomllib.loads(Path(config).read_text()), {"sandbox_workspace_write": {"network_access": True}})
+                self.assertIn("--unshare-net", args)
+                self.assertIn(("--bind", str(root / "data.sock"), "/run/research-egress.sock"), triples)
+                self.assertIn(("--ro-bind", str(root / "readonly"), "/work/readonly"), triples)
 
     def test_failed_callback_kernel_result_requires_both_denials(self):
         import errno

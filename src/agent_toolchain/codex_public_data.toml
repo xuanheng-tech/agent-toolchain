@@ -1,0 +1,3 @@
+# The outer network namespace has only loopback and the mounted workspace brokers.
+[sandbox_workspace_write]
+network_access = true
