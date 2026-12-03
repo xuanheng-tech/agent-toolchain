@@ -405,10 +405,19 @@ class CodexOuterBoundaryTests(unittest.TestCase):
         import errno
         import subprocess
 
+        hidden = FileNotFoundError(errno.ENOENT, "hidden")
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
-            for errors, expected in [
-                ([FileNotFoundError(errno.ENOENT, "hidden"), OSError(errno.EROFS, "readonly")], True),
-                ([PermissionError(errno.EACCES, "wrong boundary")], False),
+            for errors, mount_flags, expected in [
+                ([hidden, OSError(errno.EROFS, "readonly")], os.ST_RDONLY, True),
+                # Mode 0400 inputs fail the permission check before the mount check.
+                ([hidden, PermissionError(errno.EACCES, "mode 0400")], os.ST_RDONLY, True),
+                ([hidden, PermissionError(errno.EACCES, "mode 0400")], 0, False),
+                ([PermissionError(errno.EACCES, "wrong boundary")], os.ST_RDONLY, False),
             ]:
-                with mock.patch.object(codex_probe.os, "open", side_effect=errors):
+                with (
+                    mock.patch.object(codex_probe.os, "open", side_effect=errors),
+                    mock.patch.object(
+                        codex_probe.os, "statvfs", return_value=mock.Mock(f_flag=mount_flags)
+                    ),
+                ):
                     self.assertEqual(codex_probe.kernel_denials(Path("/synthetic-holdout")), expected)

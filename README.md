@@ -8,7 +8,7 @@ jobs and launch isolated research sessions.
 The repository is `agent-toolchain`. Its [PyPI package](https://pypi.org/project/coding-agent-toolchain/)
 is `coding-agent-toolchain`.
 
-Current source version: **1.4.18**.
+Current source version: **1.4.19**.
 
 ## Included CLIs
 

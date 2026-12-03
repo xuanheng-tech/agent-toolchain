@@ -4,6 +4,10 @@ All notable changes to `agent-toolchain` are documented in this file.
 
 ## Unreleased
 
+## 1.4.19 - 2026-12-04
+
+- Fix the Codex acceptance kernel-denial probe: mode-0400 sealed inputs fail the permission check (`EACCES`) before the read-only mount check (`EROFS`), so the probe never reached the live model turn. Accept either denial and prove the read-only mount with `statvfs`.
+
 ## 1.4.18 - 2026-12-04
 
 - Codex Research Workspace uses the host ChatGPT login through a read-only single-file mount. Research processes can read the host tokens. Model CONNECT traffic is limited to `chatgpt.com:443`, and login refresh is reserved for the host.

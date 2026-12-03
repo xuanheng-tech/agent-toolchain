@@ -31,7 +31,7 @@ class PackageAndCliContractTests(unittest.TestCase):
         self.assertEqual(data["build-system"]["build-backend"], "uv_build")
         project = data["project"]
         self.assertEqual(project["name"], "coding-agent-toolchain")
-        self.assertEqual(project["version"], "1.4.18")
+        self.assertEqual(project["version"], "1.4.19")
         self.assertEqual(project["version"], __version__)
         self.assertEqual(TOOL_NAME, "agent-toolchain")
         self.assertEqual(project["requires-python"], ">=3.12,<3.15")
@@ -258,6 +258,7 @@ class PackageAndCliContractTests(unittest.TestCase):
         self.assertIn("## 1.4.17 - 2026-12-04", changelog)
         self.assertIn("## 1.4.16 - 2026-12-03", changelog)
         self.assertIn("## 1.4.18 - 2026-12-04", changelog)
+        self.assertIn("## 1.4.19 - 2026-12-04", changelog)
         self.assertIn("## 1.4.13 - 2026-12-03", changelog)
         self.assertIn("## 1.4.12 - 2026-12-03", changelog)
         self.assertIn("## 1.4.11 - 2026-12-03", changelog)
@@ -310,14 +311,14 @@ class PackageAndCliContractTests(unittest.TestCase):
         from agent_toolchain import artifact_delivery as delivery_mod
         from agent_toolchain import research_jobs as jobs_mod
 
-        self.assertEqual(temp_tool.TOOL_VERSION, "1.4.18")
-        self.assertEqual(deliver_tool.TOOL_VERSION, "1.4.18")
-        self.assertEqual(research_tool.TOOL_VERSION, "1.4.18")
-        self.assertEqual(session_tool.TOOL_VERSION, "1.4.18")
-        self.assertEqual(delivery_mod.TOOL_VERSION, "1.4.18")
-        self.assertEqual(jobs_mod.TOOL_VERSION, "1.4.18")
-        self.assertEqual(sync.VERSION, "1.4.18")
-        self.assertEqual(json.loads(json.dumps({"v": __version__}))["v"], "1.4.18")
+        self.assertEqual(temp_tool.TOOL_VERSION, "1.4.19")
+        self.assertEqual(deliver_tool.TOOL_VERSION, "1.4.19")
+        self.assertEqual(research_tool.TOOL_VERSION, "1.4.19")
+        self.assertEqual(session_tool.TOOL_VERSION, "1.4.19")
+        self.assertEqual(delivery_mod.TOOL_VERSION, "1.4.19")
+        self.assertEqual(jobs_mod.TOOL_VERSION, "1.4.19")
+        self.assertEqual(sync.VERSION, "1.4.19")
+        self.assertEqual(json.loads(json.dumps({"v": __version__}))["v"], "1.4.19")
 
 
 if __name__ == "__main__":

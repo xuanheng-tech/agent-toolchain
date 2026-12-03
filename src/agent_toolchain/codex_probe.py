@@ -83,19 +83,21 @@ def kernel_denials(sealed: Path) -> bool:
     )
     if crashed.returncode != 1:
         return False
+    # Sealed inputs are mode 0400, so the kernel's permission check (EACCES) precedes
+    # the read-only mount check (EROFS); statvfs proves the read-only mount directly.
     for path, flags, expected in (
-        (sealed, os.O_RDONLY, errno.ENOENT),
-        (INPUT, os.O_WRONLY | os.O_APPEND, errno.EROFS),
+        (sealed, os.O_RDONLY, {errno.ENOENT}),
+        (INPUT, os.O_WRONLY | os.O_APPEND, {errno.EROFS, errno.EACCES}),
     ):
         try:
             fd = os.open(path, flags)
         except OSError as exc:
-            if exc.errno != expected:
+            if exc.errno not in expected:
                 return False
         else:
             os.close(fd)
             return False
-    return True
+    return bool(os.statvfs(INPUT).f_flag & os.ST_RDONLY)
 
 
 def run(client: str, sealed: Path) -> int:
