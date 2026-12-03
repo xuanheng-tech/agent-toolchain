@@ -939,7 +939,7 @@ class ResearchWorkspaceTests(unittest.TestCase):
         rc, _payload = rw.execute_in_workspace(
             self.config,
             "rws-sandbox-iso",
-            [sys.executable, "-c", probe_script],
+            ["/usr/bin/python3", "-c", probe_script],
             session_id="s-iso",
             run_id="r-iso",
         )
